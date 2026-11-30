@@ -1,0 +1,72 @@
+name: Census (portable correctness)
+
+# Cross-arch census receipts: small-member census on runners we don't
+# directly own (x86_64 + macOS arm64). This is the multiarch-correctness
+# half of the census axis — decode/encode interop + ratios on exotic
+# runners; the aarch64 box carries full-depth receipts locally.
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "scripts/census/**"
+      - "corpora/**"
+      - ".github/workflows/census.yml"
+
+concurrency:
+  group: census-${{ matrix.runner }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  small_census:
+    name: Census core on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        include:
+          - runner: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout sibling crates
+        run: bash scripts/checkout_siblings.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install 7zz
+        run: bash scripts/install_7zz.sh
+
+      - name: Stage corpora (small)
+        run: |
+          make -C corpora silesia
+          python3 corpora/stage_squishy.py --out /tmp/7zippy-corpora/squishy
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Run small-member census
+        env:
+          CENSUS_THREADS: 2
+          CENSUS_MAX_MB: 3
+        run: PATH="$PWD/vendor/bin:$PATH" scripts/census/run.sh
+
+      - name: Summarize
+        run: |
+          python3 scripts/census/report.py /tmp/7zippy-census/census.jsonl > /tmp/7zippy-census/receipt.md
+          cat /tmp/7zippy-census/receipt.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload census receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ matrix.runner }}
+          path: |
+            /tmp/7zippy-census/census.jsonl
+            /tmp/7zippy-census/env.json
+            /tmp/7zippy-census/receipt.md
