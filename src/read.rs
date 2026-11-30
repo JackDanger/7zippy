@@ -30,8 +30,11 @@ use crate::pipeline;
 pub struct Archive {
     /// Parsed container metadata (includes packed_streams inside).
     header: container::Header,
-    /// The raw packed data region (bytes 32..end-header-start of the file).
-    packed_data: Vec<u8>,
+    /// The owned archive bytes; `packed_data` is a view into them.
+    bytes: Vec<u8>,
+    /// Where the packed data region sits inside `bytes`.
+    packed_offset: usize,
+    packed_len: usize,
 }
 
 impl Archive {
@@ -47,8 +50,38 @@ impl Archive {
         let c = container::Archive::parse(bytes)?;
         Ok(Archive {
             header: c.header,
-            packed_data: c.packed_data.to_vec(),
+            bytes: c.packed_data.to_vec(),
+            packed_offset: 0,
+            packed_len: c.packed_data.len(),
         })
+    }
+
+    /// Parse a `.7z` archive from an owned byte vector, reusing its
+    /// allocation for the packed-data region (the zero-copy path the CLI
+    /// and census use).
+    ///
+    /// # Errors
+    ///
+    /// Propagates all errors from [`container::Archive::parse`].
+    pub fn from_vec(bytes: Vec<u8>) -> SevenZippyResult<Archive> {
+        let c = container::Archive::parse(&bytes)?;
+        let base = bytes.as_ptr() as usize;
+        let packed_ptr = c.packed_data.as_ptr() as usize;
+        let packed_len = c.packed_data.len();
+        let packed_offset = packed_ptr.checked_sub(base).ok_or_else(|| {
+            SevenZippyError::invalid_header("packed data outside the owned buffer")
+        })?;
+        Ok(Archive {
+            header: c.header,
+            bytes,
+            packed_offset,
+            packed_len,
+        })
+    }
+
+    /// The owned packed-data region as a slice.
+    fn packed_bytes(&self) -> &[u8] {
+        &self.bytes[self.packed_offset..self.packed_offset + self.packed_len]
     }
 
     /// Borrow an [`ArchiveReader`] that can extract file contents.
@@ -115,8 +148,7 @@ impl<'a> ArchiveReader<'a> {
         let folder = &ms.folders[idx];
 
         // Locate the packed bytes for this folder (one slice per packed stream).
-        let packed_slices = self.packed_slices_for_folder(folder, ms)?;
-        let packed_refs: Vec<&[u8]> = packed_slices.iter().map(|s| s.as_slice()).collect();
+        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
 
         pipeline::decode_folder(folder, &packed_refs)
     }
@@ -147,8 +179,7 @@ impl<'a> ArchiveReader<'a> {
         }
 
         let folder = &ms.folders[idx];
-        let packed_slices = self.packed_slices_for_folder(folder, ms)?;
-        let packed_refs: Vec<&[u8]> = packed_slices.iter().map(|s| s.as_slice()).collect();
+        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
 
         pipeline::decode_folder_with_password(folder, &packed_refs, password)
     }
@@ -177,20 +208,21 @@ impl<'a> ArchiveReader<'a> {
         &self,
         folder: &container::Folder,
         ms: &container::UnpackedStreams,
-    ) -> SevenZippyResult<Vec<Vec<u8>>> {
+    ) -> SevenZippyResult<Vec<&'a [u8]>> {
         // Build the global packed-stream offset table.
+        let fallback_sizes: Vec<u64>;
         let (pack_pos, pack_sizes) = if let Some(ps) = self.archive.header.packed_streams.as_ref() {
-            (ps.pack_pos as usize, ps.pack_sizes.clone())
+            (ps.pack_pos as usize, ps.pack_sizes.as_slice())
         } else {
             // Fall back: derive from folder unpack sizes (valid for Copy-only archives).
             // In this case there is exactly one packed stream per folder, and
             // packed_stream_indices is [0].
-            let sizes: Vec<u64> = ms
+            fallback_sizes = ms
                 .folders
                 .iter()
                 .map(|f| f.unpack_sizes.first().copied().unwrap_or(0))
                 .collect();
-            (0usize, sizes)
+            (0usize, fallback_sizes.as_slice())
         };
 
         // Build cumulative byte offsets into packed_data for each global packed stream.
@@ -199,12 +231,12 @@ impl<'a> ArchiveReader<'a> {
         let stream_count = pack_sizes.len();
         let mut stream_starts = Vec::with_capacity(stream_count);
         let mut running = pack_pos;
-        for &sz in &pack_sizes {
+        for &sz in pack_sizes {
             stream_starts.push(running);
             running += sz as usize;
         }
 
-        let full = self.archive.packed_data.as_slice();
+        let full = self.archive.packed_bytes();
         let mut result = Vec::with_capacity(folder.packed_stream_indices.len());
 
         // Determine the base stream index for this folder by counting how many
@@ -232,7 +264,7 @@ impl<'a> ArchiveReader<'a> {
                     full.len()
                 )));
             }
-            result.push(full[data_start..data_end].to_vec());
+            result.push(&full[data_start..data_end]);
         }
 
         Ok(result)

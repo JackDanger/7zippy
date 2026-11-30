@@ -347,7 +347,7 @@ fn parse_dict_size(spec: &str) -> SevenZippyResult<u32> {
 fn read_archive(archive: &Path) -> Result<Archive, String> {
     let bytes =
         std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    Archive::parse(&bytes).map_err(|e| format!("{}: {e}", archive.display()))
+    Archive::from_vec(bytes).map_err(|e| format!("{}: {e}", archive.display()))
 }
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing
