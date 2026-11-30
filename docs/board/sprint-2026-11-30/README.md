@@ -138,3 +138,20 @@ across uncompressed chunks (see xzippy#5).
 Data: `data/census-v2-native-decode.jsonl` + `env-v2.json` (the v1 wrapper-era
 rows stay alongside as `census-v1-wrapper-era.jsonl`).
 
+
+## Census v4 — stable baseline after the encode-axis ratchet (commit d4008a5+)
+
+The first native LZMA2 encode wire (census v3, kept as `data/` of this sprint's
+story via the xzippy headers: 1.25× encode wall) lost the ratio axis — 1.281
+geomean vs 0.977 — so the production default returned to the wrapper
+(xzippy PR #7) and the numbers re-baselined:
+
+- 30/30 cells OK, **zero failures**; interop both directions.
+- geomeans: **ratio 0.977, encode 1.42×, decode 1.43×** (LZMA2 at matched 1 MiB
+  dict, `-mx=5`).
+- The census encode cells keep the wrapper until the native orchestrator's
+  parse tier lifts its ratio row to ≤ 1.0; LZMA1 (not in the census score)
+  already runs the native engine at ratio parity (+0.08%) and 1.35× speed
+  (lazippy PR #6 receipt).
+
+Data: `data/census-v4-stable-baseline.jsonl` + `env-v4.json`.
