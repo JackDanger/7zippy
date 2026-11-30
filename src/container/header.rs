@@ -66,27 +66,38 @@ pub struct Header {
 
 // ── Top-level header parser ───────────────────────────────────────────────────
 
+/// Result of the initial header-block parse: either a plain header or the
+/// streams-info of an `0x17` encoded header awaiting decode.
+pub(crate) enum HeaderSource {
+    Plain(Header),
+    Encoded(EncodedHeaderStreams),
+}
+
 /// Parse the end-header block.
 ///
 /// The cursor must point at the first byte of the header block (the
 /// `Header` / `EncodedHeader` tag byte). The block is the slice that was
 /// located and CRC-validated by [`crate::container::Archive::parse`].
-///
-/// Returns [`SevenZippyError::not_yet_implemented`] if the header is encoded
-/// (compressed — tag 0x17). This is intentional for Phase C.
+/// Parse a plain (uncompressed) header block — errors on `0x17`, which the
+/// caller decodes first via [`container::Archive::parse_with_decoder`].
 pub(crate) fn parse(input: &[u8]) -> SevenZippyResult<Header> {
+    match parse_or_encoded(input)? {
+        HeaderSource::Plain(h) => Ok(h),
+        #[allow(unreachable_patterns)]
+        HeaderSource::Encoded(_) => Err(SevenZippyError::not_yet_implemented("encoded header")),
+    }
+}
+
+pub(crate) fn parse_or_encoded(input: &[u8]) -> SevenZippyResult<HeaderSource> {
     let mut cursor = input;
 
     let first_tag = read_u8(&mut cursor)?;
     match first_tag {
         0x01 => {} // plain Header — proceed
         0x17 => {
-            // EncodedHeader: the metadata itself is compressed inside a folder.
-            // Phase C only supports uncompressed headers. This case is reached
-            // when 7zz uses compression for the metadata block, which it
-            // normally does for large archives. Copy-only archives always use
-            // the plain Header.
-            return Err(SevenZippyError::not_yet_implemented("encoded header"));
+            // The metadata itself is compressed inside a folder.
+            let streams = parse_encoded_header_streams(&mut cursor)?;
+            return Ok(HeaderSource::Encoded(streams));
         }
         other => {
             return Err(SevenZippyError::invalid_header(format!(
@@ -123,16 +134,16 @@ pub(crate) fn parse(input: &[u8]) -> SevenZippyResult<Header> {
         }
     }
 
-    Ok(Header {
+    Ok(HeaderSource::Plain(Header {
         main_streams,
         packed_streams,
         files,
-    })
+    }))
 }
 
 // ── MainStreamsInfo ───────────────────────────────────────────────────────────
 
-fn parse_main_streams_info(
+pub(crate) fn parse_main_streams_info(
     input: &mut &[u8],
 ) -> SevenZippyResult<(PackedStreams, UnpackedStreams)> {
     let mut opt_pack: Option<PackedStreams> = None;
@@ -502,4 +513,55 @@ fn skip_archive_properties(input: &mut &[u8]) -> SevenZippyResult<()> {
         let _ = read_bytes(input, size)?;
     }
     Ok(())
+}
+
+// ── EncodedHeader (0x17) support ─────────────────────────────────────────────
+
+/// The streams-info of an `0x17 EncodedHeader`: the folder that decodes the
+/// real header bytes plus the packed-stream geometry feeding it.
+///
+/// The 7z spec places PackInfo + UnpackInfo (no FilesInfo) inside the
+/// encoded header; offsets in `pack_pos` are relative to byte 32 of the
+/// archive, the same convention as the archive's own pack info.
+pub(crate) struct EncodedHeaderStreams {
+    /// The single folder (usually one coder, e.g. LZMA) that decodes the
+    /// real header.
+    pub folder: Folder,
+    /// `PackedStreams` for the header's coder input streams.
+    pub packed_streams: PackedStreams,
+}
+
+/// Parse the `0x17` block once the caller has consumed the 0x17 tag byte:
+/// `0x17 MainStreamsInfo End`.
+///
+/// # Errors
+/// Returns [`SevenZippyError::InvalidHeader`] when the block is malformed
+/// or has more than one folder / no packed streams.
+pub(crate) fn parse_encoded_header_streams(
+    input: &mut &[u8],
+) -> SevenZippyResult<EncodedHeaderStreams> {
+    let (packed_streams, us) = parse_main_streams_info(input)?;
+
+    // Trailing End tag.
+    let end_tag = read_u8(input)?;
+    match PropertyId::from_u8(end_tag)? {
+        PropertyId::End => {}
+        other => {
+            return Err(SevenZippyError::invalid_header(format!(
+                "encoded header has trailing tag {other:?}"
+            )));
+        }
+    }
+
+    if us.folders.len() != 1 {
+        return Err(SevenZippyError::invalid_header(format!(
+            "encoded header must have exactly 1 folder, got {}",
+            us.folders.len()
+        )));
+    }
+    let folder = &us.folders[0];
+    Ok(EncodedHeaderStreams {
+        folder: folder.clone(),
+        packed_streams,
+    })
 }

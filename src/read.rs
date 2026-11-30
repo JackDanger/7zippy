@@ -47,7 +47,7 @@ impl Archive {
     ///
     /// Propagates all errors from [`container::Archive::parse`].
     pub fn parse(bytes: &[u8]) -> SevenZippyResult<Archive> {
-        let c = container::Archive::parse(bytes)?;
+        let c = container::Archive::parse_with_decoder(bytes, Some(&decode_encoded_header_folder))?;
         Ok(Archive {
             header: c.header,
             bytes: c.packed_data.to_vec(),
@@ -64,7 +64,8 @@ impl Archive {
     ///
     /// Propagates all errors from [`container::Archive::parse`].
     pub fn from_vec(bytes: Vec<u8>) -> SevenZippyResult<Archive> {
-        let c = container::Archive::parse(&bytes)?;
+        let c =
+            container::Archive::parse_with_decoder(&bytes, Some(&decode_encoded_header_folder))?;
         let base = bytes.as_ptr() as usize;
         let packed_ptr = c.packed_data.as_ptr() as usize;
         let packed_len = c.packed_data.len();
@@ -277,6 +278,19 @@ impl<'a> ArchiveReader<'a> {
 
         Ok(result)
     }
+}
+
+/// Decode an `0x17 EncodedHeader`'s embedded folder — the callback the
+/// container parser invokes through [`Archive::parse`]/[`Archive::from_vec`].
+///
+/// This is the single production decode route for header streams: the same
+/// `pipeline::decode_folder` the file data uses (so LZMA / chains / AES
+/// behaviors inside header folders match the corpus behavior).
+pub(crate) fn decode_encoded_header_folder(
+    folder: &container::Folder,
+    packed_refs: &[&[u8]],
+) -> SevenZippyResult<Vec<u8>> {
+    pipeline::decode_folder(folder, packed_refs)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
