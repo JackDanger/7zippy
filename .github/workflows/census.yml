@@ -15,23 +15,16 @@ on:
       - "corpora/**"
       - ".github/workflows/census.yml"
 
-concurrency:
-  group: census-${{ matrix.runner }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
 jobs:
   small_census:
-    name: Census core on ${{ matrix.runner }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest]
-        include:
-          - runner: ubuntu-latest
+    name: Census core on ubuntu-latest (x86_64)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: census-x86_64
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -65,7 +58,7 @@ jobs:
       - name: Upload census receipt
         uses: actions/upload-artifact@v4
         with:
-          name: census-${{ matrix.runner }}
+          name: census-x86_64
           path: |
             /tmp/7zippy-census/census.jsonl
             /tmp/7zippy-census/env.json
