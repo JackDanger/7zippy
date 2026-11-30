@@ -587,14 +587,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazippier"
-version = "0.0.1"
-dependencies = [
- "lzma-rust2",
- "thiserror",
-]
-
-[[package]]
 name = "lazippy"
 version = "0.0.1"
 dependencies = [
@@ -956,12 +948,12 @@ dependencies = [
  "gzippy",
  "jumpzippier",
  "jumpzippy",
- "lazippier",
  "lazippy",
  "lockzippy",
  "pippyzippy",
  "tempfile",
  "thiserror",
+ "xzippy",
 ]
 
 [[package]]
@@ -1332,6 +1324,14 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser",
+]
+
+[[package]]
+name = "xzippy"
+version = "0.1.0"
+dependencies = [
+ "lzma-rust2",
+ "thiserror",
 ]
 
 [[package]]
