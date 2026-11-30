@@ -1,0 +1,160 @@
+---
+project: 7zippy
+status: in-progress
+status_description: "Phase 1 complete (all codec rows Decode/Encode/Oracle green via wrapper crates); Phase 2 native rewrites start at lazippy; 7zippy-vs-7zz census over silesia + squishy is live."
+last_updated: 2026-11-30
+last_updated_by:
+  - human:termag
+wiki_schema_version: 1
+---
+
+# AGENTS.md — 7zippy
+
+## What This Is
+
+7zippy is a pure-Rust implementation of the 7z archive format: a Rust CLI and
+library (`a`/`x`/`e`/`l`/`t`) over an umbrella of algorithm-specific sibling
+crates (`lazippy` LZMA, `xzippy` LZMA2/.xz, `bzippy2`, `pippyzippy` PPMd,
+`jumpzippy` BCJ filters, `deltazippy`, `aeszippy`/`lockzippy` AES, …).
+The goal is the bar gzippy cleared for gzip: world-class on every axis
+(compression ratio + speed, decode speed, format coverage, thread scaling,
+CPU architecture), measured against the `7zz` oracle on a frozen census
+corpus (silesia + jackdanger's squishy).
+
+## Status
+
+- Phase 1 (2026-05): every codec row Decode=✅ Encode=✅ Oracle=✅, via
+  wrapper crates around existing Rust backends (lzma-rust2, flate2/gzippy,
+  bz2, …). Live matrix: `STATUS.md`.
+- Phase 2 (now): native rewrites replacing the wrappers, starting with
+  lazippy's own LZMA range coder; the census/bench loop
+  (`scripts/census/`) drives which improvements land next.
+- The CLI is real (`a` `x` `e` `l` `t`); chained filter folders decode
+  through the generic bond-graph path; every archive we write parses in
+  `7zz` (and vice versa) per the oracle tests.
+
+## Repository Layout
+
+```
+7zippy/
+├── src/container/            7z header/folder/coder byte-level parsing
+├── src/pipeline/             coder dispatch; one module per codec wrapper
+├── src/cli.rs                the 7zippy binary (drives the library paths)
+├── src/tests/                layer0..7 tests + oracle harness (7zz shelling)
+├── benches/                  criterion benches (fixtures, not the census)
+├── corpora/                  corpus fetcher + pinned fixtures; squishy shas
+│                             pinned in corpora/squishy/MANIFEST.json
+├── scripts/
+│   ├── census/run.sh         frozen 7zippy-vs-7zz census over the corpora
+│   ├── census/report.py      census JSONL -> markdown receipt
+│   ├── checkout_siblings.sh  clones the sibling crates to ../
+│   └── install_7zz.sh        7zz installer (sudo apt or local vendor/bin)
+├── docs/board/sprint-*/      census receipts and sprint records
+├── STATUS.md                 codec matrix — source of truth for position
+└── CLAUDE.md                 dev rules (oracle non-negotiable, STATUS in
+                              every src/ commit, one production path)
+```
+
+Sibling crates live at `../lazippy`, `../lazippier` (a clone of the renamed
+`xzippy`), `../bzippy2`, etc. — created by `scripts/checkout_siblings.sh`.
+Each has its own `STATUS.md` for piece-level state.
+
+## Architecture
+
+```
+CLI / library API (src/cli.rs, src/read.rs, src/write.rs)
+        │
+Container parser (src/container/): signature header, end header, folders,
+coder IDs, uint64 props, CRCs.
+        │
+Pipeline dispatch (src/pipeline/): method-ID -> Box<dyn Coder>
+   single-coder folders     -> one coder
+   chained folders          -> generic bond-graph decode (decode_chain)
+   AES folders / BCJ2 4-stream folders -> dedicated paths
+        │
+Codec sub-crates: lazippy (LZMA), xzippy (LZMA2), bzippy2, pippyzippy,
+jumpzippy filters, deltazippy, gzippy 0.8 (deflate/deflate64), aes
+```
+
+**Trade-off:** the archive writer emits one folder per file (Phase-1 shape)
+— simple, single-pass, byte-exact for the oracle / gives up solid archives
+and multi-stream packing for now; the parser already accepts both shapes
+for reading.
+
+## Build, Run, Verify
+
+```bash
+cargo build --release                    # binary at target/release/7zippy
+cargo test --workspace                   # fast suite
+make oracle-check                        # 7zz round-trips (vendor/bin/7zz)
+make corpora                             # silesia + enwik8 + calgary + squishy
+CENSUS_THREADS=4 scripts/census/run.sh   # ~10 min -> /tmp/7zippy-census
+python3 scripts/census/report.py /tmp/7zippy-census/census.jsonl
+make                                     # fmt + clippy + tests: local CI
+```
+
+Direct commits to main are allowed (policy 2026-11-30); batch remote
+pushes — the GitHub ruleset still requires a PR per push, so local main
+accumulates commits and pushes ride quick auto-merge PRs at slice
+boundaries.
+
+## Overlapping work
+
+On a termag box, read the `termag-overlap` skill (`~/.claude/skills/termag-overlap/SKILL.md`) when you
+start planning a task and before you open a PR. It lists open PRs and recent commits on the default
+branch that touch the same files, flags or names, so you can tell the user before building something twice.
+
+## Sharing files
+
+On a termag box, read the `termag-spaces` skill (`~/.claude/skills/termag-spaces/SKILL.md`) before sharing
+a file with a person, saving a plan that should outlive the session, handing files to another agent or box, or saving what you make (Project files, or My files).
+
+## Previewing changes
+
+On a termag box, read the `termag-local-preview` skill (`~/.claude/skills/termag-local-preview/SKILL.md`) when
+someone asks how to preview their changes, or says termag's Browser tab looks pixelated. It gives them the
+`termag gonfalon-attach` or `termag forward` command that opens this box's app in their own browser.
+
+## Gotchas
+
+1. **Sibling crates drift** — upstream renamed lazippier→xzippy,
+   jumpzippier→bcjzippy, lockzippy→aeszippy (GitHub redirects keep old URLs
+   alive). 7zippy's Cargo.toml aliases package `xzippy` as `lazippier` so
+   call sites stay stable.
+2. **7zz inserts filter chains by default at -mx≥5** — plain `7zz a`
+   archives often contain two-coder folders (BCJ/Delta before LZMA2). Any
+   new format feature must keep the generic bond-graph decoder honest.
+3. **mattmahoney.net flakiness** — calgary.tar and textdata.html 404 as of
+   2026-11-30; enwik8.zip's served bytes no longer match its long-published
+   sha. Census corpus = silesia + squishy; enwik8 stays out until resolved.
+4. **7zz option syntax** — official 7-Zip 25.x needs attached values
+   (`-oDIR`, `-md=1m`); the vendor binary and CI's apt binary behave the
+   same, so census commands port between boxes.
+5. **Oracle tests are `#[ignore]`d and gated on 7zz** — plain
+   `cargo test` skips them; run `make oracle-check` (or
+   `cargo test --workspace -- --include-ignored oracle`) after any codec or
+   pipeline change. The layer6_threads placeholders panic under a bare
+   `--include-ignored` run — threading is a Phase-2 deliverable.
+
+## Delegating work
+
+On a termag box, `termag ask <box>/<project>` runs a headless Claude Code turn on a clone
+of one of your own projects' pushed code, with your access, network and tools on its box (no
+sandbox), and hands back its reply and a draft PR. Run it on a new box
+(`termag project create … --new-box --from …`) unless the ask is small and mostly reads
+code; a `--thread` follow-up goes to the box and project its thread started on. Read the
+`agent-ask` skill (`~/.claude/skills/agent-ask/SKILL.md`) before spinning up a subagent or
+delegating work.
+
+## Related
+
+**Other projects:**
+- `gzippy` — the finished gzip sibling; the process template (censuses, receipts, one-encode rule) this project follows.
+- `xzippy` (formerly lazippier) — boxed as the LZMA2 side of the family.
+
+**Topics:**
+- _none yet_
+
+<!-- agent-wiki:backlinks-start -->
+_No incoming links yet._
+<!-- agent-wiki:backlinks-end -->
