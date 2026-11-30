@@ -279,28 +279,67 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
     Ok(ExitCode::SUCCESS)
 }
 
-/// Build a fresh `Box<dyn Coder>` for a CLI `-m` method name.
+/// Build a fresh `Box<dyn Coder>` for a CLI `-m` method spec.
 ///
-/// Each call yields a new instance so file iteration stays stateless.
+/// Spec form: `"<name>[:<dict-size>]"` — the optional size suffix uses the
+/// 7zz `-md` scale (`256k`, `64m`, `1g`) and is honored by the LZMA-family
+/// encoders. Each call yields a new instance so file iteration stays
+/// stateless.
 fn make_coder(method: &str) -> SevenZippyResult<Box<dyn Coder>> {
-    match method {
-        "copy" => Ok(Box::new(CopyCoder)),
+    let (name, dict_spec) = method.split_once(':').unwrap_or((method, ""));
+    let dict = if dict_spec.is_empty() {
+        None
+    } else {
+        Some(parse_dict_size(dict_spec)?)
+    };
+    match (name, dict) {
+        ("copy", _) => Ok(Box::new(CopyCoder)),
         #[cfg(feature = "lzma")]
-        "lzma" => Ok(Box::new(crate::pipeline::lzma::LzmaCoder::new())),
+        ("lzma", dict) => Ok(Box::new(match dict {
+            Some(d) => crate::pipeline::lzma::LzmaCoder::with_dict_size(d),
+            None => crate::pipeline::lzma::LzmaCoder::new(),
+        })),
         #[cfg(feature = "lzma2")]
-        "lzma2" => Ok(Box::new(crate::pipeline::lzma2::Lzma2Coder::new())),
+        ("lzma2", dict) => Ok(Box::new(match dict {
+            Some(d) => crate::pipeline::lzma2::Lzma2Coder::with_dict_size(d),
+            None => crate::pipeline::lzma2::Lzma2Coder::new(),
+        })),
         #[cfg(feature = "deflate")]
-        "deflate" => Ok(Box::new(crate::pipeline::deflate::DeflateCoder)),
+        ("deflate", _) => Ok(Box::new(crate::pipeline::deflate::DeflateCoder)),
         #[cfg(feature = "deflate64")]
-        "deflate64" => Ok(Box::new(crate::pipeline::deflate64::Deflate64Coder)),
+        ("deflate64", _) => Ok(Box::new(crate::pipeline::deflate64::Deflate64Coder)),
         #[cfg(feature = "bzip2")]
-        "bzip2" => Ok(Box::new(crate::pipeline::bzip2::Bzip2Coder)),
+        ("bzip2", _) => Ok(Box::new(crate::pipeline::bzip2::Bzip2Coder)),
         #[cfg(feature = "ppmd")]
-        "ppmd" => Ok(Box::new(crate::pipeline::ppmd::PpmdCoder::new())),
+        ("ppmd", _) => Ok(Box::new(crate::pipeline::ppmd::PpmdCoder::new())),
+        ("", _) => Err(SevenZippyError::not_yet_implemented(
+            "method; supported -m methods: \
+             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd",
+        )),
         _ => Err(SevenZippyError::not_yet_implemented(
-            "method; supported -m methods: copy, lzma, lzma2, deflate, deflate64, bzip2, ppmd",
+            "method; supported -m methods: \
+             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd",
         )),
     }
+}
+
+/// Parse a dictionary-size suffix (256k, 64m, 1g) or raw byte count.
+fn parse_dict_size(spec: &str) -> SevenZippyResult<u32> {
+    let spec_norm = spec.to_ascii_lowercase();
+    let (num_str, mult) = match spec_norm.chars().last() {
+        Some('k') => (spec_norm.trim_end_matches('k'), 1u64 << 10),
+        Some('m') => (spec_norm.trim_end_matches('m'), 1u64 << 20),
+        Some('g') => (spec_norm.trim_end_matches('g'), 1u64 << 30),
+        _ => (spec_norm.as_str(), 1),
+    };
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| SevenZippyError::Coder(format!("bad dict size '{spec}'").into()))?;
+    let total = n
+        .checked_mul(mult)
+        .ok_or_else(|| SevenZippyError::Coder(format!("dict size overflow: '{spec}'").into()))?;
+    u32::try_from(total)
+        .map_err(|_| SevenZippyError::Coder(format!("dict size exceeds u32: '{spec}'").into()))
 }
 
 // ── shared read helpers ──────────────────────────────────────────────────────
@@ -641,5 +680,44 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read(back_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn dict_size_suffix_parses() {
+        assert_eq!(parse_dict_size("64m").unwrap(), 64 << 20);
+        assert_eq!(parse_dict_size("1g").unwrap(), 1 << 30);
+        assert_eq!(parse_dict_size("262144").unwrap(), 262_144);
+        assert_eq!(parse_dict_size("256K").unwrap(), 262_144);
+        assert!(parse_dict_size("wow").is_err());
+        assert!(parse_dict_size("999999999999g").is_err());
+    }
+
+    #[test]
+    fn dict_size_round_trips_into_props_byte() {
+        // -mlzma2:1m must yield the canonical LZMA2 props byte 16 (1 MiB),
+        // matching 7zz's -md=1m; our own parser reads it back unchanged.
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.bin");
+        std::fs::write(&src, vec![7u8; 4096]).unwrap();
+        let archive = dir.path().join("a.7z");
+        exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src],
+            method: "lzma2:1m".to_string(),
+        })
+        .unwrap();
+
+        let bytes = std::fs::read(&archive).unwrap();
+        let parsed = Archive::parse(&bytes).unwrap();
+        let folder = &parsed.header().main_streams.as_ref().unwrap().folders[0];
+        assert_eq!(
+            folder.coders[0].method_id,
+            crate::container::MethodId::lzma2()
+        );
+        assert_eq!(folder.coders[0].properties, &[16]);
+
+        // decoding our archive through our pipeline must reproduce the bytes
+        let out = parsed.reader().extract(0).unwrap();
+        assert_eq!(out, vec![7u8; 4096]);
     }
 }

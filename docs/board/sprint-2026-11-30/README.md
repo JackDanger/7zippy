@@ -1,0 +1,111 @@
+# Sprint 2026-11-30 — 7zippy gets its census
+
+This sprint starts the gzippy-mode phase of 7zippy: frozen-box
+measurements, matched settings against the oracle (`7zz`), and a receipts
+culture for every claim. Corpus: **silesia** + the canonical
+[**squishy**](https://squishy.jackdanger.com/) core (19 members, sha-pinned
+in `corpora/squishy/MANIFEST.json`, from the Squishy-2026 edition). The
+`scale/*` tier (~15 GB) is intentionally out of scope until the per-member
+census is under control.
+
+## What landed
+
+1. **Corpus staging**
+   - `corpora/stage_squishy.py` downloads and sha256-verifies the 19 squishy
+     core members into `/tmp/7zippy-corpora/squishy/` (idempotent).
+   - `corpora/Makefile` gained a `squishy` target wired into `all`.
+   - `corpora/SHA256SUMS` now pins the silesia.zip mirror bytes; enwik8 is
+     excluded (mirror drifts from its long-published hash), calgary 404s.
+2. **Local 7zz without sudo**
+   - `scripts/install_7zz.sh` falls back to the official static 7-Zip binary
+     (x86_64 + arm64) into `vendor/bin/`; `make oracle-check` prepends it to
+     PATH. All 5 previously-ignored oracle suites now run locally.
+3. **Real CLI** (was a `--help` stub)
+   - `a` (with `-mMETHOD[:DICT]`), `x`, `e`, `l`, `t`; `un7zippy` alias works.
+     Every command runs the same one-shot library path the oracle tests
+     exercise, so census numbers are numbers-about-the-binary.
+4. **Chained-folder decode** (generic multi-coder folders)
+   - 7zz's `-mx=5` default inserts filter chains (e.g. `bcj → lzma2` for PE
+     files, `delta → lzma2` for wav-ish content). `decode_chain` resolves
+     the folder bond graph and reproduces the bytes. This was blocking
+     interop: before it, our decoder rejected some 7zz defaults outright.
+5. **Matched-set knobs**
+   - `-mlzma2:1m`/`-mlzma:64m` set the dictionary precisely, matching
+     `7zz -md=`. `LzmaCoder::with_dict_size`/`Lzma2Coder::with_dict_size`
+     added; props byte verified against 7zz semantics (1 MiB → `0x10`).
+
+## The census (v0)
+
+`scripts/census/run.sh` measures one cell per corpus member:
+`7zz a -t7z -m0=lzma2 -md=1m -mx=5 -mmt=1` vs `7zippy a -mlzma2:1m`,
+decode via CRC-verified `t` on each side (7zz decode measured at 1..N
+threads; our decode is single-threaded in Phase 1), plus interop checks in
+both directions (`7zz t` on our archive, ours on 7zz's). Wall-time via
+`date +%s%N` around the process, one run per cell (frozen-box census, not a
+rotting benchmark).
+
+Raw rows: `data/census.jsonl` (committed);
+
+## Where the numbers landed (summary)
+
+| member | bytes | ratio us/7zz | encode us/7zz | decode us/best-7zz |
+|---|---:|---:|---:|---:|
+| silesia/dickens | 9.7 MB | 0.999 | 1.13 | 1.43 |
+| silesia/mozilla | 48.8 MB | 0.997 | 1.36 | 1.45 |
+| silesia/mr | 9.5 MB | 1.000 | 1.36 | 1.45 |
+| silesia/nci | 32.0 MB | 0.883 | 2.46 | 1.40 |
+| silesia/ooffice | 5.9 MB | 1.000 | 1.21 | 1.40 |
+| silesia/osdb | 9.6 MB | 0.991 | 1.34 | 1.49 |
+| silesia/reymont | 6.3 MB | 0.989 | 1.25 | 1.35 |
+| silesia/samba | 20.6 MB | 0.984 | 1.58 | 1.46 |
+| silesia/sao | 6.9 MB | 1.000 | 1.19 | 1.47 |
+| silesia/webster | 39.5 MB | 0.976 | 1.49 | 1.42 |
+| silesia/x-ray | 8.1 MB | 1.001 | 1.15 | 1.52 |
+| silesia/xml | 5.1 MB | 0.937 | 1.89 | 1.33 |
+| squishy/access.log | 25.0 MB | 0.873 | 2.79 | 1.36 |
+| squishy/aozora.txt | 11.4 MB | 0.998 | 1.19 | 1.40 |
+| squishy/armexe.elf | 1.1 MB | 0.998 | 1.35 | 1.30 |
+| squishy/data.csv | 25.3 MB | 0.813 | 1.88 | 1.41 |
+| squishy/data.json | 13.6 MB | 0.937 | 2.25 | 1.35 |
+| squishy/data.parquet | 19.9 MB | 0.994 | 1.24 | 1.56 |
+| squishy/data.sqlite | 46.1 MB | 1.017 | 1.39 | 1.45 |
+| squishy/dickens | 11.6 MB | 0.997 | 1.14 | 1.41 |
+| squishy/ecoli.fastq | 25.0 MB | 0.995 | 1.36 | 1.56 |
+| squishy/engine.wasm | 847.9 kB | 1.001 | 1.22 | 1.25 |
+| squishy/markup.xml | 7.6 MB | 0.974 | 1.35 | 1.33 |
+| squishy/minjs.min.js | 3.4 MB | 0.994 | 1.36 | 1.32 |
+| squishy/monorepo.tar | 48.6 MB | 0.978 | 1.60 | 1.42 |
+| squishy/movie.mp4 | 12.3 MB | 1.000 | 1.18 | 1.66 |
+| squishy/photo.jpg | 6.2 MB | 1.000 | 1.19 | 1.51 |
+| squishy/symbols.dwarf | 1.0 MB | 0.998 | 1.32 | 1.25 |
+| squishy/tool.bin | 59.6 MB | 0.993 | 1.42 | 1.43 |
+| squishy/winexe.exe | 3.9 MB | 1.037 | 1.42 | 1.33 |
+
+**Geomeans over 30 OK cells:**
+
+- archive size (ours/7zz): 0.977
+- encode wall (ours/7zz): 1.43
+- decode wall (ours/best 7zz): 1.41
+
+_env: commit d3bb0881a75c, Neoverse-V1, 4 cores, aarch64, 7zz , dict 1m, levels [5], 2026-11-30T06:40:57+00:00_
+
+## What this census exposes (Phase-2 order of attack)
+
+The geomeans above are the baseline for the gzippy-style axes:
+
+- **decode** — ours ~1.4× slower than 7zz's single-thread decode. The native
+  rewrite (Phase 2, starting with lazippy's range coder per STATUS.md) is
+  the lever; wrapper overhead in lzma-rust2 shows up on every member.
+- **encode** — ours ~1.4× slower at matched dict with less tuning. 7zz's
+  `-mx=5` HC matchfinder is the reference; native LZMA golden replay is the
+  bar.
+- **ratio** — we already beat 7zz on most cells at matched settings (0.977
+  geomean) thanks to lzma-rust2's slightly different parameter choices; the
+  goal is to keep that at equal-or-better while the rewrite lands.
+- **threads** — decode axis recorded (7zz `-mmt` 1..4); our multi-thread
+  encode/decode (LZMA2 chunking, folder-level fan-out) is Phase-2 work.
+- **CPU arch** — this receipt is aarch64 (Neoverse-V1); a matching x86_64
+  receipt comes from CI or another box.
+- **file coverage** — chain decode widened real-file coverage; remaining
+  gaps tracked on STATUS.md (streaming, multi-file-per-folder solid
+  archives, encoded/compressed headers `0x17`).

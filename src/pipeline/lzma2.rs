@@ -40,6 +40,14 @@ impl Lzma2Coder {
         }
     }
 
+    /// Construct an LZMA2 coder for encoding with an explicit dictionary size.
+    pub fn with_dict_size(dict_size: u32) -> Self {
+        Self {
+            props_byte: None,
+            dict_size,
+        }
+    }
+
     /// Construct an LZMA2 coder from the 7z archive's properties bytes.
     ///
     /// `props_bytes` must be exactly 1 byte.
