@@ -10,6 +10,15 @@ census is under control.
 
 ## What landed
 
+> **Interim addendum (same sprint, after the v0 receipt):**
+> - **lazippy native decode landed in the suite** (merged lazippy PR #2): the `lzma-rust2` decode wrapper is replaced by lazippy's own range decoder + LZMA state machine + literal/match decoders + ring dictionary (encode stays on the wrapper for now). Umbrella suite green through the switch (215 pass, oracle 10/10).
+> - **lazippy LZMA2 chunk layer** also landed natively (control-byte taxonomy, per-chunk RC init, reset modes, exact-length stream with terminal `0x00`), validated against rust2-written multi-chunk streams with 512 KiB chunks including dict/state resets.
+> - **Real-cell decode timing** (LZMA radios: `-m0=lzma -md=1m` ↔ `-mlzma:1m`) moved from 1.41× (wrapper census row) to **~1.33×** of 7zz; bench A/B pins native v1 at 91 MB/s vs the reference wrapper 117 MB/s on a 2 MB sample (aarch64) — decode-v2 optimization is in flight.
+> - **7zippy read path**: zero-copy packed data when archives are parsed from an owned buffer (CLI + census path) — removes a full packed-region clone and per-stream slice clones on every `x`/`t`.
+> - Concurrent sprint subagents: lazippy decode-v2 optimization, xzippy native LZMA2 wiring (moves the census decode cell onto the native engine), and the lazippy native encoder prototype.
+
+## What landed (original sprint body)
+
 1. **Corpus staging**
    - `corpora/stage_squishy.py` downloads and sha256-verifies the 19 squishy
      core members into `/tmp/7zippy-corpora/squishy/` (idempotent).
