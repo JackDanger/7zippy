@@ -1,82 +1,645 @@
-//! 7zz-compatible argument parsing for the 7zippy CLI.
+//! 7zippy CLI: 7zz-compatible commands for single-folder 7z archives.
 //!
-//! Phase C: only `--version` and `--help` are handled. Everything else
-//! returns [`SevenZippyError::NotYetImplemented`].
+//! Commands run on the ONE production path (the same library functions the
+//! oracle tests exercise — `Archive::parse`/`ArchiveReader` for read commands,
+//! `ArchiveBuilder` for `a`):
+//!
+//! - `a`  — add files to a new archive (default: LZMA; one folder per file)
+//! - `x`  — extract all files with paths (into `-oDIR`, default `.`)
+//! - `e`  — extract all files flat (stored paths are flattened)
+//! - `l`  — list archive contents
+//! - `t`  — test archive integrity (extract + verify CRC32)
+//!
+//! Phase-1 archives store exactly one file per folder, so `x`/`e`/`t` reject
+//! archives that pack multiple files into one folder instead of mis-extracting.
+//!
+//! # Examples
+//!
+//! ```text
+//! 7zippy a out.7z file1.bin file2.log
+//! 7zippy l out.7z
+//! 7zippy t out.7z
+//! 7zippy x -o recv out.7z
+//! ```
 
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::error::SevenZippyError;
+use crate::container::crc::crc32;
+use crate::error::{SevenZippyError, SevenZippyResult};
+use crate::pipeline::{Coder, CopyCoder};
+use crate::read::Archive;
+use crate::ArchiveBuilder;
 
 const NAME: &str = "7zippy";
-const VERSION_STRING: &str = concat!("7zippy ", env!("CARGO_PKG_VERSION"));
 
 const HELP_STRING: &str = "\
-Usage: 7zippy [COMMAND] [OPTIONS] [ARCHIVE] [FILES...]
+Usage: 7zippy <COMMAND> [OPTIONS] [ARCHIVE] [FILES...]
 
 Pure-Rust 7z archive implementation.
 
-Commands (not yet implemented — coming in a later phase):
-  a   Add files to archive
-  x   Extract files with full paths
-  e   Extract files to current directory
+Commands:
+  a   Add files to a new archive (one folder per file)
+  x   Extract files with full paths (into -oDIR, default current dir)
+  e   Extract all files, flattening any stored paths
   l   List archive contents
-  t   Test archive integrity
-  d   Delete files from archive
+  t   Test archive integrity (extracts and verifies CRC32)
 
 Options:
-  --version   Print version and exit
-  --help      Print this help and exit
+  -mMETHOD   Compression method for `a`
+             (copy, lzma, lzma2, deflate, deflate64, bzip2, ppmd; default lzma)
+  -oDIR      Output directory for `x`/`e` (default: current directory)
+  -pPASS     Password (encrypted archives)
+  -h, --help Print this help
+  -V, --version
 
 Examples:
-  7zippy a archive.7z file.txt     Create archive (NYI)
-  7zippy x archive.7z              Extract archive (NYI)
-  un7zippy archive.7z              Alias for: 7zippy x archive.7z (NYI)
+  7zippy a big.7z big.tar
+  7zippy a -mcopy raw.7z data.bin      # no compression
+  7zippy t big.7z
+  7zippy x -o recv big.7z
+  un7zippy big.7z                      # alias for: 7zippy x big.7z
 ";
 
-/// Primary entry point — invoked when argv\[0\] is `7zippy` or `7zippya`.
+// ── Command model ─────────────────────────────────────────────────────────────
+
+enum Command {
+    Add {
+        archive: PathBuf,
+        files: Vec<PathBuf>,
+        method: String,
+    },
+    Extract {
+        archive: PathBuf,
+        out_dir: PathBuf,
+        flat: bool,
+        password: Option<String>,
+    },
+    List {
+        archive: PathBuf,
+    },
+    Test {
+        archive: PathBuf,
+        password: Option<String>,
+    },
+}
+
+fn usage_error(msg: &str) -> ExitCode {
+    eprintln!("{NAME}: {msg}");
+    eprintln!("Run `{NAME} --help` for usage.");
+    ExitCode::FAILURE
+}
+
+fn not_owner(flag: &str, cmd: &str) -> String {
+    format!("option {flag} is not valid for the {cmd} command")
+}
+
+fn take_value(
+    flag: &str,
+    inline: Option<&str>,
+    it: &mut std::vec::IntoIter<String>,
+) -> Result<String, String> {
+    match inline {
+        Some(v) => Ok(v.to_owned()),
+        None => it
+            .next()
+            .ok_or_else(|| format!("option {flag} requires a value")),
+    }
+}
+
+/// Parse CLI arguments into a [`Command`].
+fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String> {
+    let mut it: std::vec::IntoIter<String> = args.into_iter().collect::<Vec<_>>().into_iter();
+
+    let cmd = it
+        .next()
+        .filter(|s| !s.starts_with('-'))
+        .ok_or_else(|| "missing command (a, x, e, l, t)".to_string())?;
+
+    let mut method = "lzma".to_string();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut password: Option<String> = None;
+    let mut archive: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
+            let mut chars = rest.chars();
+            let flag = chars.next().unwrap_or_default();
+            let inline = {
+                let after = chars.as_str();
+                (!after.is_empty()).then_some(after)
+            };
+            match flag {
+                'm' => method = take_value("m", inline, &mut it)?,
+                'o' => out_dir = Some(PathBuf::from(take_value("o", inline, &mut it)?)),
+                'p' => password = Some(take_value("p", inline, &mut it)?),
+                'h' => return Err("use --help to print usage".to_string()),
+                _ => {
+                    return Err(format!("unknown option: -{flag}"));
+                }
+            }
+        } else if archive.is_none() {
+            archive = Some(PathBuf::from(arg));
+        } else {
+            files.push(PathBuf::from(arg));
+        }
+    }
+
+    match cmd.as_str() {
+        "a" => {
+            if out_dir.is_some() {
+                return Err(not_owner("-o", "a"));
+            }
+            let archive = archive.ok_or("`a` requires an archive filename")?;
+            if files.is_empty() {
+                return Err("`a` requires at least one input file".to_string());
+            }
+            Ok(Command::Add {
+                archive,
+                files,
+                method,
+            })
+        }
+        "x" | "e" => {
+            if !files.is_empty() {
+                return Err("extract supports only whole-archive extraction (Phase 1)".to_string());
+            }
+            if method != "lzma" {
+                return Err(not_owner("-m", &cmd));
+            }
+            let archive = archive.ok_or_else(|| format!("`{cmd}` requires an archive filename"))?;
+            Ok(Command::Extract {
+                archive,
+                out_dir: out_dir.unwrap_or_else(|| PathBuf::from(".")),
+                flat: cmd == "e",
+                password,
+            })
+        }
+        "l" => {
+            if out_dir.is_some() || password.is_some() {
+                return Err(not_owner("-o/-p", "l"));
+            }
+            let archive = archive.ok_or("`l` requires an archive filename")?;
+            Ok(Command::List { archive })
+        }
+        "t" => {
+            if out_dir.is_some() {
+                return Err(not_owner("-o", "t"));
+            }
+            let archive = archive.ok_or("`t` requires an archive filename")?;
+            Ok(Command::Test { archive, password })
+        }
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+// ── Execution ────────────────────────────────────────────────────────────────
+
+/// Primary entry point — invoked when argv\[0\] is `7zippy`.
 pub fn run() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match execute_inner(&args) {
+        Ok(code) => code,
+        Err(msg) => usage_error(&msg),
+    }
+}
 
-    // argv[0] is the binary name; real args start at index 1.
-    let flags: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+/// Extract entry point — invoked when argv\[0\] is `un7zippy` (alias for `x`).
+pub fn run_extract() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv = vec!["x".to_string()];
+    argv.extend(args);
+    match execute_inner(&argv) {
+        Ok(code) => code,
+        Err(msg) => usage_error(&msg),
+    }
+}
 
-    match flags.as_slice() {
-        ["--version"] | ["-V"] => {
-            println!("{VERSION_STRING}");
-            ExitCode::SUCCESS
+fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
+    let first = args.first().map(String::as_str).unwrap_or_default();
+    if first == "--help" || first == "-h" || first.is_empty() {
+        print!("{HELP_STRING}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "--version" || first == "-V" {
+        println!("7zippy {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match parse_args(args.iter().cloned())? {
+        Command::Add {
+            archive,
+            files,
+            method,
+        } => cmd_add(&archive, &files, &method),
+        Command::Extract {
+            archive,
+            out_dir,
+            flat,
+            password,
+        } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
+        Command::List { archive } => cmd_list(&archive),
+        Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
+    }
+}
+
+// ── a ────────────────────────────────────────────────────────────────────────
+
+fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, String> {
+    let mut bytes_in = 0u64;
+    let mut builder = ArchiveBuilder::new();
+    for path in files {
+        let content =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        bytes_in += content.len() as u64;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("{} has no filename", path.display()))?;
+        let coder = make_coder(method).map_err(|e| e.to_string())?;
+        builder.add_file(name, content, coder);
+    }
+
+    let bytes = builder
+        .build()
+        .map_err(|e| format!("archive build failed: {e}"))?;
+    std::fs::write(archive, &bytes)
+        .map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
+
+    println!("Creating archive: {}", archive.display());
+    for f in files {
+        println!("  - {}", f.display());
+    }
+    println!(
+        "Done: {} bytes in, {} bytes archive.",
+        bytes_in,
+        bytes.len()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Build a fresh `Box<dyn Coder>` for a CLI `-m` method name.
+///
+/// Each call yields a new instance so file iteration stays stateless.
+fn make_coder(method: &str) -> SevenZippyResult<Box<dyn Coder>> {
+    match method {
+        "copy" => Ok(Box::new(CopyCoder)),
+        #[cfg(feature = "lzma")]
+        "lzma" => Ok(Box::new(crate::pipeline::lzma::LzmaCoder::new())),
+        #[cfg(feature = "lzma2")]
+        "lzma2" => Ok(Box::new(crate::pipeline::lzma2::Lzma2Coder::new())),
+        #[cfg(feature = "deflate")]
+        "deflate" => Ok(Box::new(crate::pipeline::deflate::DeflateCoder)),
+        #[cfg(feature = "deflate64")]
+        "deflate64" => Ok(Box::new(crate::pipeline::deflate64::Deflate64Coder)),
+        #[cfg(feature = "bzip2")]
+        "bzip2" => Ok(Box::new(crate::pipeline::bzip2::Bzip2Coder)),
+        #[cfg(feature = "ppmd")]
+        "ppmd" => Ok(Box::new(crate::pipeline::ppmd::PpmdCoder::new())),
+        _ => Err(SevenZippyError::not_yet_implemented(
+            "method; supported -m methods: copy, lzma, lzma2, deflate, deflate64, bzip2, ppmd",
+        )),
+    }
+}
+
+// ── shared read helpers ──────────────────────────────────────────────────────
+
+fn read_archive(archive: &Path) -> Result<Archive, String> {
+    let bytes =
+        std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
+    Archive::parse(&bytes).map_err(|e| format!("{}: {e}", archive.display()))
+}
+
+/// Map a stored archive name to a filesystem path under `out_dir`, refusing
+/// absolute paths and `..` components (path traversal).
+fn safe_output_path(out_dir: &Path, stored: &str, flatten: bool) -> Option<PathBuf> {
+    let rel = Path::new(stored);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut out = out_dir.to_path_buf();
+    if flatten {
+        out.push(rel.file_name()?);
+        return Some(out);
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            _ => return None, // ParentDir / RootDir / Prefix — refuse
         }
-        ["--help"] | ["-h"] => {
-            print!("{HELP_STRING}");
-            ExitCode::SUCCESS
+    }
+    Some(out)
+}
+
+fn write_extracted_file(dest: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+    }
+    std::fs::write(dest, content).map_err(|e| format!("cannot write {}: {e}", dest.display()))
+}
+
+// ── x / e ────────────────────────────────────────────────────────────────────
+
+fn cmd_extract(
+    archive: &Path,
+    out_dir: &Path,
+    flat: bool,
+    password: Option<&str>,
+) -> Result<ExitCode, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let a = read_archive(archive)?;
+
+    let ms = a.header().main_streams.clone();
+    let Some(ms) = ms else {
+        // No streams at all: emit the empty files recorded in the header.
+        let mut n_empty = 0usize;
+        for f in &a.header().files {
+            let dest = safe_output_path(out_dir, &f.name, flat)
+                .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&dest, b"")
+                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            println!("  + {} (empty)", dest.display());
+            n_empty += 1;
         }
-        _ => {
-            let err = SevenZippyError::not_yet_implemented("CLI subcommands");
-            eprintln!("{NAME}: {err}");
-            eprintln!("Run `{NAME} --help` for usage.");
-            ExitCode::FAILURE
+        println!("Extracted {n_empty} empty file(s).");
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    if ms.num_unpack_streams.iter().any(|&n| n != 1) {
+        return Err(
+            "multi-file-per-folder archives are not supported yet (one file per folder)"
+                .to_string(),
+        );
+    }
+
+    let count = a.file_count();
+    for i in 0..count {
+        let stored = a.file_name(i).unwrap_or("unnamed").to_owned();
+        let dest = safe_output_path(out_dir, &stored, flat)
+            .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
+        let content = extract_bytes(&a, i, password).map_err(|e| format!("{stored}: {e}"))?;
+        write_extracted_file(&dest, &content)?;
+        println!("  + {stored} -> {}", dest.display());
+    }
+    println!("Extracted {count} file(s).");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Extract file `idx`, routing encrypted folders to the password path.
+///
+/// A password without the `aes` build feature returns a clear error.
+fn extract_bytes(a: &Archive, idx: usize, password: Option<&str>) -> SevenZippyResult<Vec<u8>> {
+    match password {
+        None => a.reader().extract(idx),
+        Some(_pass) => {
+            #[cfg(feature = "aes")]
+            {
+                a.reader().extract_with_password(idx, _pass)
+            }
+            #[cfg(not(feature = "aes"))]
+            {
+                Err(SevenZippyError::missing_coder("AES+SHA-256"))
+            }
         }
     }
 }
 
-/// Extract entry point — invoked when argv\[0\] is `un7zippy` or `7zippycat`.
-pub fn run_extract() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let flags: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+// ── l ────────────────────────────────────────────────────────────────────────
 
-    match flags.as_slice() {
-        ["--version"] | ["-V"] => {
-            println!("{VERSION_STRING}");
-            ExitCode::SUCCESS
+fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
+    let a = read_archive(archive)?;
+    let files = &a.header().files;
+    let ms = a.header().main_streams.as_ref();
+
+    // Sub-stream sizes: explicit SubStreamsInfo Size entries win; when absent
+    // (1 file per folder, the usual case) fall back to folder unpack sizes.
+    // CRCs come from SubStreamsInfo (files[].crc is not always populated).
+    let stream_sizes = ms.map(|s| &s.unpack_stream_sizes);
+    let folder_sizes = ms.map(|s| &s.folders);
+    let crcs = ms.map(|s| &s.unpack_stream_crcs);
+
+    println!("{} file(s) in {}", files.len(), archive.display());
+    println!("{:>13}  {:>8}  Name", "Size", "CRC");
+    for (i, f) in files.iter().enumerate() {
+        let size = f
+            .size
+            .filter(|&s| s > 0)
+            .or_else(|| stream_sizes.and_then(|v| v.get(i).filter(|&s| *s > 0).copied()))
+            .or_else(|| {
+                folder_sizes
+                    .and_then(|v| v.get(i))
+                    .and_then(|fd| fd.unpack_sizes.last().copied())
+            })
+            .unwrap_or(0);
+        let crc = crcs
+            .and_then(|v| v.get(i).copied().flatten())
+            .map(|c| format!("{c:08x}"))
+            .unwrap_or_else(|| "-".into());
+        println!("{:>13}  {:>8}  {}", size, crc, f.name);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ── t ────────────────────────────────────────────────────────────────────────
+
+fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
+    let a = read_archive(archive)?;
+    let crcs = a
+        .header()
+        .main_streams
+        .as_ref()
+        .map(|s| s.unpack_stream_crcs.clone());
+
+    let count = a.file_count();
+    let mut failed = 0;
+    for i in 0..count {
+        let name = a.file_name(i).unwrap_or("unnamed").to_owned();
+        let content = extract_bytes(&a, i, password).map_err(|e| format!("{name}: {e}"))?;
+        let expected = crcs.as_ref().and_then(|v| v.get(i).copied().flatten());
+        match expected {
+            Some(c) if crc32(&content) != c => {
+                println!("  CRC FAILED: {name}");
+                failed += 1;
+            }
+            _ => println!("  Ok: {name}"),
         }
-        ["--help"] | ["-h"] => {
-            print!("{HELP_STRING}");
-            ExitCode::SUCCESS
+    }
+    if failed > 0 {
+        println!("\n{failed} of {count} file(s) failed CRC verification.");
+        Ok(ExitCode::FAILURE)
+    } else {
+        println!("\nEverything is Ok ({count} file(s)).");
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// Run a parsed command directly (bypassing arg parsing).
+    fn exec_cmd(cmd: Command) -> Result<ExitCode, String> {
+        match cmd {
+            Command::Add {
+                archive,
+                files,
+                method,
+            } => cmd_add(&archive, &files, &method),
+            Command::Extract {
+                archive,
+                out_dir,
+                flat,
+                password,
+            } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
+            Command::List { archive } => cmd_list(&archive),
+            Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
         }
-        _ => {
-            let err = SevenZippyError::not_yet_implemented("extract subcommand");
-            eprintln!("un7zippy: {err}");
-            eprintln!("Run `{NAME} --help` for usage.");
-            ExitCode::FAILURE
+    }
+
+    fn add_copy(dir: &TempDir, name: &str, content: &[u8]) -> PathBuf {
+        let src = dir.path().join(name);
+        std::fs::write(&src, content).unwrap();
+        let archive = dir.path().join("out.7z");
+        exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src],
+            method: "copy".to_string(),
+        })
+        .unwrap();
+        archive
+    }
+
+    #[test]
+    fn parse_add_basic() {
+        let c = parse_args(["a", "out.7z", "one.txt"].map(String::from)).unwrap();
+        match c {
+            Command::Add {
+                archive,
+                files,
+                method,
+            } => {
+                assert_eq!(archive, PathBuf::from("out.7z"));
+                assert_eq!(files, vec![PathBuf::from("one.txt")]);
+                assert_eq!(method, "lzma");
+            }
+            _ => panic!("expected Add"),
         }
+    }
+
+    #[test]
+    fn parse_extract_inline_opts() {
+        let c = parse_args(["x", "-o/tmp/recv", "a.7z"].map(String::from)).unwrap();
+        match c {
+            Command::Extract {
+                archive, out_dir, ..
+            } => {
+                assert_eq!(archive, PathBuf::from("a.7z"));
+                assert_eq!(out_dir, PathBuf::from("/tmp/recv"));
+            }
+            _ => panic!("expected Extract"),
+        }
+
+        let c = parse_args(["t", "-phunter2", "sec.7z"].map(String::from)).unwrap();
+        match c {
+            Command::Test { password, .. } => assert_eq!(password.as_deref(), Some("hunter2")),
+            _ => panic!("expected Test"),
+        }
+    }
+
+    #[test]
+    fn extract_rejects_path_escape() {
+        // `x` must refuse to write outside the output dir
+        assert!(safe_output_path(Path::new("/out"), "../../../etc/passwd", false).is_none());
+        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false).is_none());
+        assert!(safe_output_path(Path::new("/out"), "sub/dir/file.txt", false).is_some());
+        assert!(safe_output_path(Path::new("/out"), "flat.bin", false).is_some());
+    }
+
+    #[test]
+    fn round_trip_add_list_test_extract_copy() {
+        let dir = TempDir::new().unwrap();
+        let archive = add_copy(&dir, "doc.txt", b"CRC-checked content");
+
+        exec_cmd(Command::List {
+            archive: archive.clone(),
+        })
+        .unwrap();
+
+        let code = exec_cmd(Command::Test {
+            archive: archive.clone(),
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let recv = dir.path().join("recv");
+        let code = exec_cmd(Command::Extract {
+            archive: archive.clone(),
+            out_dir: recv.clone(),
+            flat: false,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            std::fs::read(recv.join("doc.txt")).unwrap(),
+            b"CRC-checked content"
+        );
+    }
+
+    #[test]
+    fn test_detects_corrupted_crc() {
+        let dir = TempDir::new().unwrap();
+        let archive = add_copy(&dir, "a.bin", &[9u8; 100]);
+
+        let mut bytes = std::fs::read(&archive).unwrap();
+        // Copy coder: payload starts right after the 32-byte signature header.
+        bytes[32] ^= 0xFF;
+        std::fs::write(&archive, bytes).unwrap();
+
+        let code = exec_cmd(Command::Test {
+            archive,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::FAILURE, "corrupted archive must fail `t`");
+    }
+
+    #[test]
+    fn lzma_method_add_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let payload: Vec<u8> = b"compress me compress me compress me ".repeat(100);
+        let src = dir.path().join("data.log");
+        std::fs::write(&src, &payload).unwrap();
+        let archive = dir.path().join("data.7z");
+        exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src],
+            method: "lzma".to_string(),
+        })
+        .unwrap();
+        assert!(archive.metadata().unwrap().len() < payload.len() as u64);
+
+        let recv = dir.path().join("recv");
+        let back_path = recv.join("data.log");
+        exec_cmd(Command::Extract {
+            archive,
+            out_dir: recv,
+            flat: false,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(back_path).unwrap(), payload);
     }
 }
