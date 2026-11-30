@@ -64,7 +64,7 @@ impl<'a> Archive<'a> {
     /// - [`SevenZippyError::InvalidSignature`] if the magic or CRCs don't match.
     /// - [`SevenZippyError::InvalidHeader`] if the metadata is malformed.
     /// - [`SevenZippyError::NotYetImplemented`] if the header uses the
-    ///   compressed (`EncodedHeader`) form and no [`parse_with_decoder`] is used.
+    ///   compressed (`EncodedHeader`) form and no [`Archive::parse_with_decoder`] is used.
     pub fn parse(input: &'a [u8]) -> SevenZippyResult<Archive<'a>> {
         Self::parse_with_decoder(input, None)
     }
