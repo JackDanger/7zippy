@@ -91,3 +91,31 @@ fn crc32_of(data: &[u8]) -> u32 {
     h.update(data);
     h.finalize()
 }
+
+/// Parallel extraction must reproduce serial extraction byte-for-byte and
+/// preserve file order.
+#[test]
+fn parallel_extract_matches_serial_order() {
+    let mut b = ArchiveBuilder::new();
+    for i in 0..6u8 {
+        b.add_copy_file(format!("parallel-{i}.bin"), vec![i; 20_000]);
+    }
+    let archive_bytes = b.build().unwrap();
+    let archive_std = Archive::parse(&archive_bytes).unwrap();
+    let serial = archive_std
+        .reader()
+        .extract_all_parallel_with_threads(1)
+        .unwrap();
+
+    let archive_par = Archive::parse(&archive_bytes).unwrap();
+    let parallel = archive_par
+        .reader()
+        .extract_all_parallel_with_threads(4)
+        .unwrap();
+
+    for (s, p) in serial.iter().zip(parallel.iter()) {
+        assert_eq!(s.0, p.0, "order must be preserved");
+        assert_eq!(s.1, p.1, "content must match serial extraction");
+    }
+    assert_eq!(serial.len(), 6);
+}
