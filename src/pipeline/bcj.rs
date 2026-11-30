@@ -213,7 +213,7 @@ mod tests {
     fn from_arch_props_empty() {
         let coder = BcjCoder::from_arch_props(BcjArch::X86, &[]).unwrap();
         assert_eq!(coder.start_pos, 0);
-        assert_eq!(coder.properties(), vec![]);
+        assert_eq!(coder.properties(), Vec::<u8>::new());
     }
 
     #[test]

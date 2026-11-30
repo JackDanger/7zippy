@@ -10,7 +10,7 @@
 
 use super::fixtures;
 use super::oracle::require_7zz;
-use super::oracle::{seven_zip_compress, seven_zip_decompress, CoderSpec};
+use super::oracle::{seven_zip_compress, seven_zip_decompress, seven_zz_path, CoderSpec};
 use crate::{assert_slices_eq, Archive, ArchiveBuilder};
 
 fn fixture_path(name: &str) -> std::path::PathBuf {
@@ -973,4 +973,78 @@ fn seven_zip_reads_our_bcj2_archive_larger_payload() {
 
     let extracted = seven_zip_decompress(&archive_bytes);
     assert_slices_eq!(extracted, payload);
+}
+
+// ── multi-coder chains: generic bond-graph decode ────────────────────────────
+
+/// 7zz writes filter chains (`-m0=delta:4 -m1=lzma2`) for many real files;
+/// our decode path must walk the bond graph and reproduce the bytes.
+#[test]
+fn we_read_seven_zips_delta_lzma2_chain() {
+    require_7zz!();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let input = fixtures::random(0x005E_B14A, 20_000);
+    let src = dir.path().join("data.bin");
+    std::fs::write(&src, &input).unwrap();
+    let arc = dir.path().join("chain.7z");
+
+    let out = std::process::Command::new(seven_zz_path().unwrap())
+        .args([
+            "a",
+            "-t7z",
+            "-m0=delta:4",
+            "-m1=lzma2:d=1m",
+            "-mmt=1",
+            arc.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("7zz must run");
+    assert!(
+        out.status.success(),
+        "7zz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bytes = std::fs::read(&arc).unwrap();
+    let parsed = Archive::parse(&bytes).expect("chain archive must parse");
+    assert_eq!(parsed.file_count(), 1);
+    let extracted = parsed.reader().extract(0).unwrap();
+    assert_slices_eq!(extracted, input);
+}
+
+/// Same for the BCJ filter chain (`-m0=bcj -m1=lzma2`).
+#[test]
+fn we_read_seven_zips_bcj_lzma2_chain() {
+    require_7zz!();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let input = fixtures::random(0x0086_D511, 20_000);
+    let src = dir.path().join("data.bin");
+    std::fs::write(&src, &input).unwrap();
+    let arc = dir.path().join("chain.7z");
+
+    let out = std::process::Command::new(seven_zz_path().unwrap())
+        .args([
+            "a",
+            "-t7z",
+            "-m0=bcj",
+            "-m1=lzma2:d=1m",
+            "-mmt=1",
+            arc.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("7zz must run");
+    assert!(
+        out.status.success(),
+        "7zz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bytes = std::fs::read(&arc).unwrap();
+    let parsed = Archive::parse(&bytes).expect("chain archive must parse");
+    let extracted = parsed.reader().extract(0).unwrap();
+    assert_slices_eq!(extracted, input);
 }

@@ -18,17 +18,30 @@ pub struct LzmaCoder {
     /// The 5-byte properties blob: [props_byte(1)] [dict_size_le32(4)].
     /// Supplied when decoding (read from archive); computed when encoding.
     props: Option<Vec<u8>>,
+    /// Dictionary size used when encoding.
+    dict_size: u32,
 }
 
 impl LzmaCoder {
     /// Create a coder for encoding with the default properties.
     pub fn new() -> Self {
-        Self { props: None }
+        Self::with_dict_size(DEFAULT_DICT_SIZE)
+    }
+
+    /// Create a coder for encoding with an explicit dictionary size.
+    pub fn with_dict_size(dict_size: u32) -> Self {
+        Self {
+            props: None,
+            dict_size,
+        }
     }
 
     /// Create a coder for decoding, supplying the stored 5-byte properties.
     pub fn with_props(props: Vec<u8>) -> Self {
-        Self { props: Some(props) }
+        Self {
+            props: Some(props),
+            dict_size: DEFAULT_DICT_SIZE,
+        }
     }
 }
 
@@ -45,8 +58,8 @@ impl Coder for LzmaCoder {
     }
 
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
-        let (_props_blob, compressed) = lazippy::encode::encode_7z(unpacked, DEFAULT_DICT_SIZE)
-            .map_err(SevenZippyError::from)?;
+        let (_props_blob, compressed) =
+            lazippy::encode::encode_7z(unpacked, self.dict_size).map_err(SevenZippyError::from)?;
         Ok(compressed)
     }
 
@@ -65,7 +78,7 @@ impl Coder for LzmaCoder {
         const PROPS_BYTE: u8 = (2 * 5) * 9 + 3; // lc=3, lp=0, pb=2
         let mut props = Vec::with_capacity(5);
         props.push(PROPS_BYTE);
-        props.extend_from_slice(&DEFAULT_DICT_SIZE.to_le_bytes());
+        props.extend_from_slice(&self.dict_size.to_le_bytes());
         props
     }
 }
