@@ -84,6 +84,14 @@ impl Archive {
         &self.bytes[self.packed_offset..self.packed_offset + self.packed_len]
     }
 
+    /// The whole packed-data region (all folders' packed streams) for
+    /// debuggers, fuzz targets, and samplers; empty when the archive has no
+    /// stream region.
+    pub fn packed_region(&self) -> Option<&[u8]> {
+        (self.packed_len > 0)
+            .then_some(&self.bytes[self.packed_offset..self.packed_offset + self.packed_len])
+    }
+
     /// Borrow an [`ArchiveReader`] that can extract file contents.
     pub fn reader(&self) -> ArchiveReader<'_> {
         ArchiveReader { archive: self }
