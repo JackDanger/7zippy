@@ -155,3 +155,16 @@ geomean vs 0.977 — so the production default returned to the wrapper
   (lazippy PR #6 receipt).
 
 Data: `data/census-v4-stable-baseline.jsonl` + `env-v4.json`.
+
+## Census v5 — first x86_64 receipt (runner OS via CI)
+
+From the census CI job on an Intel Xeon Platinum 8573C (x86_64, 4 cores):
+3 smallest squishy members, census v4 harness at matched `-md=1m -mx=5`:
+
+- **decode wall 1.15×, encode wall 1.04×, ratio 0.999** vs 7-Zip **26.00 (x64)** — our
+  first runner-OS datapoint; the decode tier is materially closer on x86_64 than
+  the aarch64 rows (1.43×), worth a deeper look when the engine tier work lands.
+- multi-arch correctness: the CI matrix (ubuntu-x86_64 + arm64 + macOS) plus this
+  census job both pass on the same commit.
+
+Data: `data/census-v5-x86_64.jsonl` + `env-v5-x86_64.json`.
