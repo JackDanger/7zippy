@@ -24,6 +24,7 @@ pub mod streams;
 
 pub use coders::{Coder, MethodId};
 pub use folders::{Bond, Folder, UnpackSize};
+use header::HeaderSource;
 pub use header::{FileEntry, Header};
 pub use properties::PropertyId;
 pub use signature_header::SignatureHeader;
@@ -31,6 +32,10 @@ pub use streams::{PackedStreams, UnpackedStreams};
 
 use crate::container::crc::crc32;
 use crate::error::{SevenZippyError, SevenZippyResult};
+
+/// Decoder for an `0x17 EncodedHeader`'s embedded folder: takes the folder
+/// metadata and its packed slices, returns the decoded plain header bytes.
+pub type HeaderFolderDecoderFn = dyn Fn(&Folder, &[&[u8]]) -> SevenZippyResult<Vec<u8>>;
 
 // ── Archive ───────────────────────────────────────────────────────────────────
 
@@ -59,8 +64,28 @@ impl<'a> Archive<'a> {
     /// - [`SevenZippyError::InvalidSignature`] if the magic or CRCs don't match.
     /// - [`SevenZippyError::InvalidHeader`] if the metadata is malformed.
     /// - [`SevenZippyError::NotYetImplemented`] if the header uses the
-    ///   compressed (`EncodedHeader`) form (Phase C limitation).
+    ///   compressed (`EncodedHeader`) form and no [`Archive::parse_with_decoder`] is used.
     pub fn parse(input: &'a [u8]) -> SevenZippyResult<Archive<'a>> {
+        Self::parse_with_decoder(input, None)
+    }
+
+    /// Like [`Archive::parse`], with a decoder callback for `0x17`
+    /// EncodedHeader streams: when the header block is itself compressed,
+    /// `decoder` receives the folder metadata and its packed slices and must
+    /// return the plain header bytes. Inverting the dependency this way keeps
+    /// the container layer coder-free while enabling advertised header
+    /// decoding at the read layer.
+    pub fn parse_with_decoder(
+        input: &'a [u8],
+        header_decoder: Option<&HeaderFolderDecoderFn>,
+    ) -> SevenZippyResult<Archive<'a>> {
+        Self::parse_inner(input, header_decoder)
+    }
+
+    fn parse_inner(
+        input: &'a [u8],
+        header_decoder: Option<&HeaderFolderDecoderFn>,
+    ) -> SevenZippyResult<Archive<'a>> {
         // ── Step 1: signature header ──────────────────────────────────────────
         if input.len() < 32 {
             return Err(SevenZippyError::truncated(format!(
@@ -99,8 +124,37 @@ impl<'a> Archive<'a> {
             )));
         }
 
-        // ── Step 5: parse end-header ──────────────────────────────────────────
-        let header = header::parse(end_header_bytes)?;
+        // ── Step 5: parse end-header (with optional encoded-header decode) ────
+        let header = match header::parse_or_encoded(end_header_bytes)? {
+            HeaderSource::Plain(h) => h,
+            HeaderSource::Encoded(streams) => match header_decoder {
+                Some(decoder) => {
+                    // The encoded header's packed streams are positioned in
+                    // the same packed region (offsets relative to byte 32).
+                    let packed_data_region = &input[32..end_header_start];
+                    let pack_pos = streams.packed_streams.pack_pos as usize;
+                    let mut packed_refs: Vec<&[u8]> =
+                        Vec::with_capacity(streams.packed_streams.pack_sizes.len());
+                    let mut running = pack_pos;
+                    for sz in &streams.packed_streams.pack_sizes {
+                        let end = running + *sz as usize;
+                        if end > packed_data_region.len() {
+                            return Err(SevenZippyError::truncated(format!(
+                                "encoded-header packed stream [{running}..{}] exceeds the packed region",
+                                end
+                            )));
+                        }
+                        packed_refs.push(&packed_data_region[running..end]);
+                        running = end;
+                    }
+                    let decoded = decoder(&streams.folder, &packed_refs)?;
+                    header::parse(&decoded)?
+                }
+                None => {
+                    return Err(SevenZippyError::not_yet_implemented("encoded header"));
+                }
+            },
+        };
 
         // ── Step 6: packed data slice ─────────────────────────────────────────
         // The packed data lives between the end of the signature header (byte 32)
