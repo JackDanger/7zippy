@@ -1,6 +1,6 @@
 # 7zippy STATUS
 
-**Current focus:** Phase 1 closure COMPLETE. Every codec row has Decode=✅, Encode=✅, Oracle=✅. Phase 2 native rewrites begin: lazippy (LZMA range coder) is the first target — see `memory/7zippy-wrappers-then-native.md`.
+**Current focus:** Phase 2 decode stack landed natively (lazippy range coder + LZMA2 chunk walk; census v2 receipt in docs/board/sprint-2026-11-30). Encode wire-up in flight: LZMA1 encode moves to the native engine (feat/native-lzma-encode-wire), LZMA2 next (feat/native-lzma2-encode-wire); thread axis lives in the CLI (parallel multi-file encode + extraction) while single-stream chunk-parallel decode is a tracked Phase-2 item.
 
 **Phase 1 exit criterion** (user-set, 2026-05-13): every codec row reaches **Decode=✅, Encode=✅, Oracle=✅**. Streaming, Bench, and Fuzz columns are not part of the Phase 1 gate.
 
