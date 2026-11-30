@@ -62,20 +62,233 @@ pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyRes
     }
 
     // ── Single-coder folder (all other codecs) ───────────────────────────────
-    if folder.coders.len() != 1 || !folder.bonds.is_empty() {
-        return Err(SevenZippyError::not_yet_implemented(
-            "multi-coder folder pipeline",
-        ));
+    if folder.coders.len() == 1 && folder.bonds.is_empty() {
+        let packed = packed_streams.first().copied().unwrap_or(&[]);
+        let coder_meta = &folder.coders[0];
+        let coder = coder_for(coder_meta)?;
+        let unpack_size = folder
+            .unpack_sizes
+            .first()
+            .copied()
+            .unwrap_or(packed.len() as u64);
+        return coder.decode(packed, unpack_size);
     }
-    let packed = packed_streams.first().copied().unwrap_or(&[]);
-    let coder_meta = &folder.coders[0];
-    let coder = coder_for(coder_meta)?;
-    let unpack_size = folder
-        .unpack_sizes
-        .first()
-        .copied()
-        .unwrap_or(packed.len() as u64);
-    coder.decode(packed, unpack_size)
+
+    // ── Multi-coder chain (e.g. BCJ → LZMA2, Delta → LZMA2) ─────────────────
+    decode_chain(folder, packed_streams)
+}
+
+/// Decode a multi-coder folder by walking the bond graph from its final
+/// output stream.
+///
+/// A 7z folder is a small dataflow graph: every coder input is either one of
+/// the folder's packed streams (an unbound in-stream) or another coder's
+/// output, via a bond. We number in/out streams globally in coder order, find
+/// the output stream that feeds no bond, and materialize coder outputs from
+/// the packed bytes in dependency order.
+///
+/// Only single-input single-output coders are supported inside chains; the
+/// four-input BCJ2 case is handled by its dedicated path before this runs.
+fn decode_chain(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
+    // Global in/out stream numbering (coder order).
+    let mut out_cursor = 0usize;
+    let mut in_cursor = 0usize;
+    let mut coder_out_base = Vec::with_capacity(folder.coders.len());
+    let mut coder_in_base = Vec::with_capacity(folder.coders.len());
+    for c in &folder.coders {
+        coder_out_base.push(out_cursor);
+        out_cursor += c.num_out_streams as usize;
+        coder_in_base.push(in_cursor);
+        in_cursor += c.num_in_streams as usize;
+    }
+    let total_out = out_cursor;
+    let total_in = in_cursor;
+
+    if folder.unpack_sizes.len() != total_out {
+        return Err(SevenZippyError::invalid_header(format!(
+            "folder unpack sizes ({}) do not match coder outputs ({total_out})",
+            folder.unpack_sizes.len()
+        )));
+    }
+
+    // Map every input slot to its source: a bonded output (Some(out)) or a
+    // packed stream (None).
+    let mut bonded_out = vec![false; total_out];
+    let mut in_src: Vec<Option<usize>> = vec![None; total_in];
+    for b in &folder.bonds {
+        let i = b.in_index as usize;
+        let o = b.out_index as usize;
+        if i >= total_in || o >= total_out {
+            return Err(SevenZippyError::invalid_header(format!(
+                "bond ({i},{o}) outside folder streams({total_in} in, {total_out} out)"
+            )));
+        }
+        in_src[i] = Some(o);
+        bonded_out[o] = true;
+    }
+
+    // Packed streams feed the remaining in slots via packed_stream_indices.
+    // Per spec the indices are omitted when the folder has one packed stream,
+    // which then implicitly feeds in slot 0.
+    let psi: Vec<usize> = if folder.packed_stream_indices.is_empty() {
+        if packed_streams.len() != 1 {
+            return Err(SevenZippyError::invalid_header(format!(
+                "a folder with implicit packed stream indices must have exactly 1 packed stream, got {}",
+                packed_streams.len()
+            )));
+        }
+        vec![0]
+    } else {
+        folder
+            .packed_stream_indices
+            .iter()
+            .map(|&v| v as usize)
+            .collect()
+    };
+
+    let mut packed_at: std::collections::HashMap<usize, &[u8]> =
+        std::collections::HashMap::with_capacity(psi.len());
+    for (k, &slot) in psi.iter().enumerate() {
+        if slot >= total_in {
+            return Err(SevenZippyError::invalid_header(format!(
+                "packed stream {k} targets in stream {slot} outside folder ({total_in} in)"
+            )));
+        }
+        packed_at.insert(slot, packed_streams[k]);
+    }
+
+    // Every slot that is neither bonded nor fed by a packed stream is broken.
+    for (slot, source) in in_src.iter().enumerate() {
+        if source.is_none() && !packed_at.contains_key(&slot) {
+            return Err(SevenZippyError::invalid_header(format!(
+                "in stream {slot} has neither a bond nor a packed stream"
+            )));
+        }
+    }
+    let unbound = in_src.iter().filter(|s| s.is_none()).count();
+    if unbound != packed_streams.len() {
+        return Err(SevenZippyError::invalid_header(format!(
+            "{unbound} unbound in stream(s) but {} packed stream(s)",
+            packed_streams.len()
+        )));
+    }
+
+    // Final output = an output slot no bond consumes; sizes are per output.
+    let final_out = (0..total_out)
+        .find(|&o| !bonded_out[o])
+        .ok_or_else(|| SevenZippyError::invalid_header("folder has no final output structure"))?;
+    let final_size = folder.unpack_sizes[final_out] as usize;
+
+    // Which coder produces each output slot (outputs are numbered in order).
+    let mut coder_of_out = vec![usize::MAX; total_out];
+    for (ci, &base) in coder_out_base.iter().enumerate() {
+        let count = folder.coders[ci].num_out_streams as usize;
+        coder_of_out
+            .iter_mut()
+            .enumerate()
+            .skip(base)
+            .take(count)
+            .for_each(|(o, slot)| {
+                let _ = o;
+                *slot = ci;
+            });
+    }
+
+    // One decode box per coder (props pre-attached, e.g. filter settings).
+    let boxes: Vec<Box<dyn Coder>> = folder
+        .coders
+        .iter()
+        .map(coder_for)
+        .collect::<SevenZippyResult<Vec<_>>>()?;
+
+    let mut ctx = ChainCtx {
+        coder_in_base: &coder_in_base,
+        coder_out_base: &coder_out_base,
+        coder_of_out: &coder_of_out,
+        in_src: &in_src,
+        packed_at: &packed_at,
+        in_flight: vec![false; folder.coders.len()],
+    };
+
+    let mut cache: Vec<Option<Vec<u8>>> = vec![None; total_out];
+    let final_coder = coder_of_out[final_out];
+    eval_coder(final_coder, folder, &boxes, &mut ctx, &mut cache)?;
+    let bytes = cache[final_out].take().ok_or_else(|| {
+        SevenZippyError::not_yet_implemented("multi-coder folder pipeline (final stream missing)")
+    })?;
+
+    if bytes.len() != final_size {
+        return Err(SevenZippyError::invalid_header(format!(
+            "final stream is {} bytes, header says {final_size}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Carries the bond-graph state across the recursive chain decode.
+struct ChainCtx<'a, 'p> {
+    coder_in_base: &'a [usize],
+    coder_out_base: &'a [usize],
+    coder_of_out: &'a [usize],
+    in_src: &'a [Option<usize>],
+    packed_at: &'a std::collections::HashMap<usize, &'p [u8]>,
+    in_flight: Vec<bool>,
+}
+
+/// Decode the coder that produces output `coder_idx`, depth-first: its
+/// input is either a packed stream or an upstream decoded output.
+#[allow(clippy::too_many_arguments)]
+fn eval_coder<'a, 'p>(
+    coder_idx: usize,
+    folder: &'a Folder,
+    boxes: &[Box<dyn Coder>],
+    ctx: &mut ChainCtx<'a, 'p>,
+    cache: &mut [Option<Vec<u8>>],
+) -> SevenZippyResult<()> {
+    if ctx.in_flight[coder_idx] {
+        return Err(SevenZippyError::invalid_header("cycle in coder bond graph"));
+    }
+    ctx.in_flight[coder_idx] = true;
+
+    let in_slot = ctx.coder_in_base[coder_idx];
+    let input: Vec<u8> = match ctx.in_src[in_slot] {
+        None => ctx
+            .packed_at
+            .get(&in_slot)
+            .copied()
+            .ok_or_else(|| {
+                SevenZippyError::invalid_header(format!("in stream {in_slot} has no packed bytes"))
+            })?
+            .to_vec(),
+        Some(dep_out) => {
+            if dep_out >= cache.len() {
+                return Err(SevenZippyError::invalid_header(format!(
+                    "bond targets output stream {dep_out} outside folder"
+                )));
+            }
+            if cache[dep_out].is_none() {
+                let dep_coder = ctx.coder_of_out[dep_out];
+                eval_coder(dep_coder, folder, boxes, ctx, cache)?;
+            }
+            cache[dep_out]
+                .clone()
+                .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
+        }
+    };
+
+    let out_slot = ctx.coder_out_base[coder_idx];
+    let expected = folder.unpack_sizes[out_slot];
+    let bytes = boxes[coder_idx].decode(&input, expected)?;
+    if bytes.len() as u64 != expected {
+        return Err(SevenZippyError::invalid_header(format!(
+            "coder {coder_idx} produced {} bytes, header says {expected}",
+            bytes.len()
+        )));
+    }
+    cache[out_slot] = Some(bytes);
+    ctx.in_flight[coder_idx] = false;
+    Ok(())
 }
 
 /// Decode an AES-encrypted folder using the supplied password.
@@ -286,8 +499,9 @@ mod tests {
     }
 
     #[test]
-    fn multi_coder_folder_is_not_yet_implemented() {
+    fn two_coder_copy_chain_decodes() {
         use crate::container::{Bond, Coder as CoderMeta};
+        // packed → coder0 (Copy) → coder1 (Copy) → final output
         let folder = Folder {
             coders: vec![
                 CoderMeta {
@@ -304,15 +518,52 @@ mod tests {
                 },
             ],
             bonds: vec![Bond {
-                in_index: 0,
-                out_index: 1,
+                in_index: 1,
+                out_index: 0,
             }],
             packed_stream_indices: vec![0],
-            unpack_sizes: vec![5],
+            unpack_sizes: vec![5, 5],
             unpack_crc: None,
         };
         let result = decode_folder(&folder, &[b"hello" as &[u8]]);
-        assert!(matches!(result, Err(SevenZippyError::NotYetImplemented(_))));
+        assert_eq!(result.unwrap(), b"hello");
+    }
+
+    #[test]
+    fn chained_bond_cycle_is_an_invalid_header() {
+        use crate::container::{Bond, Coder as CoderMeta};
+        // Two bonds referencing each other's outputs: no final output stream.
+        let folder = Folder {
+            coders: vec![
+                CoderMeta {
+                    method_id: MethodId::copy(),
+                    num_in_streams: 1,
+                    num_out_streams: 1,
+                    properties: vec![],
+                },
+                CoderMeta {
+                    method_id: MethodId::copy(),
+                    num_in_streams: 1,
+                    num_out_streams: 1,
+                    properties: vec![],
+                },
+            ],
+            bonds: vec![
+                Bond {
+                    in_index: 0,
+                    out_index: 1,
+                },
+                Bond {
+                    in_index: 1,
+                    out_index: 0,
+                },
+            ],
+            packed_stream_indices: vec![],
+            unpack_sizes: vec![5, 5],
+            unpack_crc: None,
+        };
+        let result = decode_folder(&folder, &[b"hello" as &[u8]]);
+        assert!(matches!(result, Err(SevenZippyError::InvalidHeader(_))));
     }
 
     /// Verify that `encode_aes_lzma2_folder` produces a folder with the correct
