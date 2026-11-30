@@ -8,5 +8,7 @@ target-criterion/
 # Python bytecode from scripts/
 **/__pycache__/
 *.pyc
+# Locally-installed tools (7zz etc.) — re-installed by scripts/install_7zz.sh
+/vendor/
 # Local agent worktrees (these are per-machine; the codebase doesn't ship them)
 .claude/worktrees/

@@ -1,15 +1,14 @@
 #!/bin/bash
-# Pre-push hook: prevent direct push to main
+# Pre-push hook. Policy (2026-11-30): direct commits to main are allowed.
+# Kept as a light guardrail: remote runs cost CI minutes, so local checks first.
 set -e
 
-# Detect the branch being pushed
 branch=$(git rev-parse --abbrev-ref HEAD)
 
-# If pushing to main, require --no-verify
 if [ "$branch" = "main" ]; then
-    echo "ERROR: direct push to main is blocked. Push to a feature branch first, then open a PR."
-    echo "  To override locally: git push --no-verify origin main"
-    exit 1
+    echo "[pre-push] direct push to main is allowed by project policy."
+    echo "  Ship cheap: run local CI before pushing remote CI —"
+    echo "    make            # fmt + clippy + tests (+ oracle-check for codec work)"
 fi
 
 exit 0

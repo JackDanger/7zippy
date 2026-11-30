@@ -1,0 +1,199 @@
+{
+  "edition": "Squishy-2026",
+  "schema_version": "1.0",
+  "pinned_from": "squishy-corpus build/meta/edition.json, generated 2026-06-25T19:21:57Z",
+  "base_url": "https://squishy.jackdanger.com",
+  "n_files": 19,
+  "files": [
+    {
+      "name": "access.log",
+      "size_bytes": 26214398,
+      "sha256": "82994588b2ee67f6ad032aa90fa1ad04906f5671755b1462230436dc50c915df",
+      "key": "corpus/access.log",
+      "url": "https://squishy.jackdanger.com/corpus/access.log",
+      "category": "Structured",
+      "license": "Public-Domain",
+      "origin": "upstream"
+    },
+    {
+      "name": "aozora.txt",
+      "size_bytes": 12003648,
+      "sha256": "c12106e76b22b238f43bcc62b26d6426192425e5f819d7406e2c2af7f8ef0237",
+      "key": "corpus/aozora.txt",
+      "url": "https://squishy.jackdanger.com/corpus/aozora.txt",
+      "category": "Prose",
+      "license": "Public-Domain",
+      "origin": "minted"
+    },
+    {
+      "name": "armexe.elf",
+      "size_bytes": 1176560,
+      "sha256": "36b694487054adb4bd239fcff2d7cff6fdc96105bfcc6715dc5e7a60f8a21138",
+      "key": "corpus/armexe.elf",
+      "url": "https://squishy.jackdanger.com/corpus/armexe.elf",
+      "category": "Binary & Media",
+      "license": "MIT",
+      "origin": "upstream"
+    },
+    {
+      "name": "data.csv",
+      "size_bytes": 26500039,
+      "sha256": "17820a52b15fc5e81047ccef24c868f514b7ea75e61eba17bd2d66d5c2e1e913",
+      "key": "corpus/data.csv",
+      "url": "https://squishy.jackdanger.com/corpus/data.csv",
+      "category": "Tabular / DB",
+      "license": "Public-Domain-USGov",
+      "origin": "minted"
+    },
+    {
+      "name": "data.json",
+      "size_bytes": 14215394,
+      "sha256": "0ad6eb1190815f4eff7fc07420c50b424ce9aca3312202816c907894cb32cdae",
+      "key": "corpus/data.json",
+      "url": "https://squishy.jackdanger.com/corpus/data.json",
+      "category": "Structured",
+      "license": "Public-Domain",
+      "origin": "minted"
+    },
+    {
+      "name": "data.parquet",
+      "size_bytes": 20859349,
+      "sha256": "9bb667a7fdcf9d3e6211368fd79c6628990c5d128ed1a30e285b1d55f99b6601",
+      "key": "corpus/data.parquet",
+      "url": "https://squishy.jackdanger.com/corpus/data.parquet",
+      "category": "Tabular / DB",
+      "license": "Public-Domain-USGov",
+      "origin": "minted"
+    },
+    {
+      "name": "data.sqlite",
+      "size_bytes": 48308224,
+      "sha256": "21a73d3d7af4f82d688054348eea72965bdc4128f23524b5c60698e1b67c2634",
+      "key": "corpus/data.sqlite",
+      "url": "https://squishy.jackdanger.com/corpus/data.sqlite",
+      "category": "Tabular / DB",
+      "license": "Public-Domain-USGov",
+      "origin": "minted"
+    },
+    {
+      "name": "dickens",
+      "size_bytes": 12174519,
+      "sha256": "7312e776a3d7e5e25b7415116d3777c934f3c9c47fc153356ca16608d6428bc0",
+      "key": "corpus/dickens",
+      "url": "https://squishy.jackdanger.com/corpus/dickens",
+      "category": "Prose",
+      "license": "Public-Domain",
+      "origin": "minted"
+    },
+    {
+      "name": "ecoli.fastq",
+      "size_bytes": 26214271,
+      "sha256": "96493a50bfbd57769b4f35764741605b70d96be01680052ae898850d23c190c0",
+      "key": "corpus/ecoli.fastq",
+      "url": "https://squishy.jackdanger.com/corpus/ecoli.fastq",
+      "category": "Structured",
+      "license": "Public-Domain",
+      "origin": "upstream"
+    },
+    {
+      "name": "engine.wasm",
+      "size_bytes": 868202,
+      "sha256": "ae1cd941deaa3e6a4880e6f1287a5354cfab9e8dfbbb389158e94026f364da49",
+      "key": "corpus/engine.wasm",
+      "url": "https://squishy.jackdanger.com/corpus/engine.wasm",
+      "category": "Binary & Media",
+      "license": "Public Domain",
+      "origin": "upstream"
+    },
+    {
+      "name": "markup.xml",
+      "size_bytes": 7974912,
+      "sha256": "e8861c1cc6bc0fddcc4bfc2a7d6dae265bcd400e8782be9371e6f4ca30731aec",
+      "key": "corpus/markup.xml",
+      "url": "https://squishy.jackdanger.com/corpus/markup.xml",
+      "category": "Code & Web",
+      "license": "Freely-distributable",
+      "origin": "minted"
+    },
+    {
+      "name": "minjs.min.js",
+      "size_bytes": 3598158,
+      "sha256": "7f4930eba8f8541dbec28dca5bd5f787f8eef1cde0369ac9657b70bed230b3e0",
+      "key": "corpus/minjs.min.js",
+      "url": "https://squishy.jackdanger.com/corpus/minjs.min.js",
+      "category": "Code & Web",
+      "license": "MIT",
+      "origin": "upstream"
+    },
+    {
+      "name": "monorepo.tar",
+      "size_bytes": 50915328,
+      "sha256": "0dd50d07b0147211144cf696ed8c16418b8b34c0c064df82c7ac352cc640f509",
+      "key": "corpus/monorepo.tar",
+      "url": "https://squishy.jackdanger.com/corpus/monorepo.tar",
+      "category": "Code & Web",
+      "license": "Apache-2.0-LLVM",
+      "origin": "upstream"
+    },
+    {
+      "name": "movie.mp4",
+      "size_bytes": 12942257,
+      "sha256": "66a42e9789020213c4b3ebd86a471aeba4fc0d31fde9cea4fc09bd3c65b67619",
+      "key": "corpus/movie.mp4",
+      "url": "https://squishy.jackdanger.com/corpus/movie.mp4",
+      "category": "Binary & Media",
+      "license": "CC-BY-3.0",
+      "origin": "upstream"
+    },
+    {
+      "name": "photo.jpg",
+      "size_bytes": 6511067,
+      "sha256": "51049ed4e34514880bfbe39d34e2dd2c56e31f55919e7f4f0b34ef1698cb9f50",
+      "key": "corpus/photo.jpg",
+      "url": "https://squishy.jackdanger.com/corpus/photo.jpg",
+      "category": "Binary & Media",
+      "license": "Public-Domain",
+      "origin": "minted"
+    },
+    {
+      "name": "symbols.dwarf",
+      "size_bytes": 1077965,
+      "sha256": "9f3b57ebf4c2e5ad963c38e32a4fffa66fb7f4ab364901ad33ecc907323e4a08",
+      "key": "corpus/symbols.dwarf",
+      "url": "https://squishy.jackdanger.com/corpus/symbols.dwarf",
+      "category": "Binary & Media",
+      "license": "MIT",
+      "origin": "minted"
+    },
+    {
+      "name": "tool.bin",
+      "size_bytes": 62480352,
+      "sha256": "c50474410d63d60e6addd259d4310eac4bc67ed16248c69017c68cc0280ed5f9",
+      "key": "corpus/tool.bin",
+      "url": "https://squishy.jackdanger.com/corpus/tool.bin",
+      "category": "Binary & Media",
+      "license": "Apache-2.0",
+      "origin": "upstream"
+    },
+    {
+      "name": "weights.safetensors",
+      "size_bytes": 269060552,
+      "sha256": "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c",
+      "key": "corpus/weights.safetensors",
+      "url": "https://squishy.jackdanger.com/corpus/weights.safetensors",
+      "category": "Binary & Media",
+      "license": "Apache-2.0",
+      "origin": "upstream"
+    },
+    {
+      "name": "winexe.exe",
+      "size_bytes": 4060672,
+      "sha256": "4c9d082ee20f0d9e44881ac4e92adf765efc314d82103c53d7f576bd78dc5761",
+      "key": "corpus/winexe.exe",
+      "url": "https://squishy.jackdanger.com/corpus/winexe.exe",
+      "category": "Binary & Media",
+      "license": "MIT OR Apache-2.0",
+      "origin": "upstream"
+    }
+  ]
+}

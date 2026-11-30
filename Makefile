@@ -22,9 +22,10 @@ ship:
 	@$(MAKE) oracle-check
 	@echo "✓ ship ready"
 
-## oracle-check: run oracle tests (7zz round-trip)
+## oracle-check: run oracle tests (7zz round-trip). Uses ./vendor/bin/7zz when
+## installed locally via scripts/install_7zz.sh (no sudo), else the system PATH.
 oracle-check:
-	@cargo test --workspace -- --include-ignored oracle
+	@PATH="$(CURDIR)/vendor/bin:$(PATH)" cargo test --workspace -- --include-ignored oracle
 
 ## status: print current focus and next task
 status:

@@ -30,3 +30,4 @@
 - `make status` → runs `scripts/status.sh` which extracts the "Current focus" line and the next ⬜ row.
 - Pre-commit hook warns if a PR touches `src/` but not `STATUS.md`.
 - Each sibling crate ships its own internal `STATUS.md` for piece-level state (range coder, literal decoder, etc.) — the umbrella table is codec-level only so it stays scannable.
+- Upstream sibling renames 2026-05-18: lazippier→xzippy, jumpzippier→bcjzippy, lockzippy→aeszippy (repo dirs keep their old URL via redirect). Sevenzippy depends on package `xzippy` aliased as `lazippier`; the bcj/aes renames still land in PR #14's direction when resumed.
