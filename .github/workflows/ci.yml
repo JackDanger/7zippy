@@ -43,14 +43,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: |
-          set -o pipefail
-          if ! cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log; then
-            grep -E "^error" /tmp/clippy.log | sort -u | head -10 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
         run: cargo test --workspace --release

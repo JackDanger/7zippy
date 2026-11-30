@@ -550,12 +550,13 @@ mod tests {
         let src = dir.path().join(name);
         std::fs::write(&src, content).unwrap();
         let archive = dir.path().join("out.7z");
-        exec_cmd(Command::Add {
+        let code = exec_cmd(Command::Add {
             archive: archive.clone(),
             files: vec![src],
             method: "copy".to_string(),
         })
         .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "add_copy must succeed");
         archive
     }
 
@@ -610,10 +611,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let archive = add_copy(&dir, "doc.txt", b"CRC-checked content");
 
-        exec_cmd(Command::List {
+        let code = exec_cmd(Command::List {
             archive: archive.clone(),
         })
         .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
 
         let code = exec_cmd(Command::Test {
             archive: archive.clone(),
@@ -662,23 +664,25 @@ mod tests {
         let src = dir.path().join("data.log");
         std::fs::write(&src, &payload).unwrap();
         let archive = dir.path().join("data.7z");
-        exec_cmd(Command::Add {
+        let code = exec_cmd(Command::Add {
             archive: archive.clone(),
             files: vec![src],
             method: "lzma".to_string(),
         })
         .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
         assert!(archive.metadata().unwrap().len() < payload.len() as u64);
 
         let recv = dir.path().join("recv");
         let back_path = recv.join("data.log");
-        exec_cmd(Command::Extract {
+        let code = exec_cmd(Command::Extract {
             archive,
             out_dir: recv,
             flat: false,
             password: None,
         })
         .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(std::fs::read(back_path).unwrap(), payload);
     }
 
@@ -700,12 +704,13 @@ mod tests {
         let src = dir.path().join("a.bin");
         std::fs::write(&src, vec![7u8; 4096]).unwrap();
         let archive = dir.path().join("a.7z");
-        exec_cmd(Command::Add {
+        let code = exec_cmd(Command::Add {
             archive: archive.clone(),
             files: vec![src],
             method: "lzma2:1m".to_string(),
         })
         .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
 
         let bytes = std::fs::read(&archive).unwrap();
         let parsed = Archive::parse(&bytes).unwrap();
