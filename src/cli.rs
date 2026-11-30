@@ -511,15 +511,34 @@ fn cmd_extract(
     }
 
     let count = a.file_count();
-    for i in 0..count {
-        let stored = a.file_name(i).unwrap_or("unnamed").to_owned();
-        let dest = safe_output_path(out_dir, &stored, flat)
+
+    // Fan the decode out across cores when there is real work to overlap
+    // (several single-file folders) and no password to thread through; each
+    // folder is an independent decode job.
+    let pairs = if password.is_none() && count > 1 {
+        a.reader()
+            .extract_all_parallel_with_threads(
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            )
+            .map_err(|e| e.to_string())?
+    } else {
+        (0..count)
+            .map(|i| {
+                let stored = a.file_name(i).unwrap_or("unnamed").to_owned();
+                let content =
+                    extract_bytes(&a, i, password).map_err(|e| format!("{stored}: {e}"))?;
+                Ok((stored, content))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+
+    for (stored, content) in &pairs {
+        let dest = safe_output_path(out_dir, stored, flat)
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
-        let content = extract_bytes(&a, i, password).map_err(|e| format!("{stored}: {e}"))?;
-        write_extracted_file(&dest, &content)?;
+        write_extracted_file(&dest, content)?;
         println!("  + {stored} -> {}", dest.display());
     }
-    println!("Extracted {count} file(s).");
+    println!("Extracted {} file(s).", pairs.len());
     Ok(ExitCode::SUCCESS)
 }
 

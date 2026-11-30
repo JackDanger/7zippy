@@ -194,14 +194,78 @@ impl<'a> ArchiveReader<'a> {
     }
 
     /// Extract all files, returning `(name, bytes)` pairs.
-    pub fn extract_all(&self) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
-        (0..self.archive.file_count())
-            .map(|i| {
-                let name = self.archive.file_name(i).unwrap_or("").to_string();
-                let bytes = self.extract(i)?;
-                Ok((name, bytes))
-            })
-            .collect()
+    ///
+    /// Archives store one folder per file, so files are independent decode
+    /// jobs; `extract_all_parallel_with_threads` fans the decodes out over a
+    /// scoped worker pool and reassembles results in file order.
+    pub fn extract_all_parallel_with_threads(
+        &self,
+        threads: usize,
+    ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        let file_count = self.archive.file_count();
+        if file_count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = threads
+            .max(1)
+            .min(file_count)
+            .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+
+        let per_worker = file_count.div_ceil(workers);
+        type SlotResult = Option<(String, Vec<u8>)>;
+        let mut slots: Vec<Option<SlotResult>> = (0..file_count).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk_start in (0..file_count).step_by(per_worker) {
+                let chunk_end = (chunk_start + per_worker).min(file_count);
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk_end - chunk_start);
+                    for idx in chunk_start..chunk_end {
+                        let outcome = (|| {
+                            let name = self.archive.file_name(idx).unwrap_or("").to_string();
+                            let bytes = self.extract(idx)?;
+                            Ok((name, bytes))
+                        })();
+                        out.push((idx, outcome));
+                    }
+                    out
+                }));
+            }
+            /// Per-thread result chunks: file index, decode outcome.
+            type ChunkResults = Vec<(usize, SevenZippyResult<(String, Vec<u8>)>)>;
+            let mut joined: Vec<ChunkResults> = Vec::with_capacity(handles.len());
+            for handle in handles {
+                joined.push(handle.join().unwrap_or_else(|panicked| {
+                    panic!("decode thread crashed: {panicked:?}");
+                }));
+            }
+            for chunk in joined {
+                for (idx, outcome) in chunk.into_iter() {
+                    match outcome {
+                        Ok(pair) => slots[idx] = Some(Some(pair)),
+                        Err(e) => {
+                            // Any decode failure aborts the whole extraction
+                            // with the original error.
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let mut out = Vec::with_capacity(file_count);
+        for slot in slots {
+            match slot {
+                Some(Some(pair)) => out.push(pair),
+                _ => {
+                    return Err(SevenZippyError::invalid_argument(
+                        "a file was never decoded",
+                    ))
+                }
+            }
+        }
+        Ok(out)
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────────
