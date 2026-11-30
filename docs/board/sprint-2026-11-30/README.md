@@ -44,7 +44,10 @@ both directions (`7zz t` on our archive, ours on 7zz's). Wall-time via
 `date +%s%N` around the process, one run per cell (frozen-box census, not a
 rotting benchmark).
 
-Raw rows: `data/census.jsonl` (committed);
+Raw rows: `data/census.jsonl` (committed). All 30 cells pass: zero FAIL
+rows across 270 measurements and interop checks green in both directions.
+Reference oracle on this box: **7-Zip 25.01 (arm64)** vendor binary;
+`7zippy` at commit `d3bb0881a75c`.
 
 ## Where the numbers landed (summary)
 
