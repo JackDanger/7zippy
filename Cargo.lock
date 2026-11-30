@@ -1330,6 +1330,7 @@ dependencies = [
 name = "xzippy"
 version = "0.1.0"
 dependencies = [
+ "lazippy",
  "lzma-rust2",
  "thiserror",
 ]

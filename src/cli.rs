@@ -27,6 +27,7 @@ use std::process::ExitCode;
 
 use crate::container::crc::crc32;
 use crate::error::{SevenZippyError, SevenZippyResult};
+use crate::pipeline;
 use crate::pipeline::{Coder, CopyCoder};
 use crate::read::Archive;
 use crate::ArchiveBuilder;
@@ -247,8 +248,11 @@ fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
 // ── a ────────────────────────────────────────────────────────────────────────
 
 fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, String> {
+    use std::thread;
+
     let mut bytes_in = 0u64;
-    let mut builder = ArchiveBuilder::new();
+    let mut names: Vec<String> = Vec::with_capacity(files.len());
+    let mut contents: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for path in files {
         let content =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -257,8 +261,78 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or_else(|| format!("{} has no filename", path.display()))?;
-        let coder = make_coder(method).map_err(|e| e.to_string())?;
-        builder.add_file(name, content, coder);
+        names.push(name);
+        contents.push(content);
+    }
+
+    // Encode in parallel — one folder per file makes each file an
+    // independent encode job, so a plain scoped fan-out over the inputs
+    // scales with the machine (deterministic result order regardless of
+    // thread scheduling).
+    let worker_count = files
+        .len()
+        .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let per_worker = files.len().div_ceil(worker_count);
+
+    let chunks = (0..files.len())
+        .step_by(per_worker)
+        .map(|chunk_start| (chunk_start, (chunk_start + per_worker).min(files.len())))
+        .collect::<Vec<_>>();
+
+    let encoded: Vec<Vec<(usize, SevenZippyResult<EncodedJob>)>> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (chunk_start, chunk_end) in &chunks {
+            let contents = &contents;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(*chunk_end - *chunk_start);
+                #[allow(clippy::needless_range_loop)]
+                for idx in *chunk_start..*chunk_end {
+                    let outcome = (|| {
+                        let coder = make_coder(method)?;
+                        let (packed_streams, folder, crc) =
+                            encode_job(&contents[idx], coder.as_ref())?;
+                        Ok(EncodedJob {
+                            packed_streams,
+                            folder,
+                            unpacked_crc: crc,
+                        })
+                    })();
+                    out.push((idx, outcome));
+                }
+                out
+            }));
+        }
+        let mut joined = Vec::with_capacity(handles.len());
+        for handle in handles {
+            joined.push(handle.join().unwrap_or_else(|panicked| {
+                panic!("encoder thread crashed: {panicked:?}");
+            }));
+        }
+        joined
+    });
+
+    let mut slots: Vec<Option<SevenZippyResult<EncodedJob>>> =
+        (0..files.len()).map(|_| None).collect();
+    for chunk in encoded {
+        for (idx, outcome) in chunk {
+            slots[idx] = Some(outcome);
+        }
+    }
+
+    let mut builder = ArchiveBuilder::new();
+    for (idx, result) in slots.into_iter().enumerate() {
+        match result {
+            Some(Ok(job)) => {
+                builder.add_encoded_file(
+                    &names[idx],
+                    job.packed_streams,
+                    job.folder,
+                    job.unpacked_crc,
+                );
+            }
+            Some(Err(e)) => return Err(format!("{}: {e}", files[idx].display())),
+            None => return Err(format!("{} was never encoded", files[idx].display())),
+        }
     }
 
     let bytes = builder
@@ -272,11 +346,28 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
         println!("  - {}", f.display());
     }
     println!(
-        "Done: {} bytes in, {} bytes archive.",
+        "Done: {} bytes in, {} bytes archive ({} encode thread(s)).",
         bytes_in,
-        bytes.len()
+        bytes.len(),
+        worker_count
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// One finished encode job, ready for [`ArchiveBuilder::add_encoded_file`].
+struct EncodedJob {
+    packed_streams: Vec<Vec<u8>>,
+    folder: crate::container::Folder,
+    unpacked_crc: u32,
+}
+
+/// Encode one file through the single-coder folder pipeline plus CRC.
+fn encode_job(
+    content: &[u8],
+    coder: &dyn Coder,
+) -> SevenZippyResult<(Vec<Vec<u8>>, crate::container::Folder, u32)> {
+    let (packed, folder) = pipeline::encode_single_coder_folder(coder, content)?;
+    Ok((vec![packed], folder, crate::container::crc::crc32(content)))
 }
 
 /// Build a fresh `Box<dyn Coder>` for a CLI `-m` method spec.
@@ -347,7 +438,7 @@ fn parse_dict_size(spec: &str) -> SevenZippyResult<u32> {
 fn read_archive(archive: &Path) -> Result<Archive, String> {
     let bytes =
         std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    Archive::parse(&bytes).map_err(|e| format!("{}: {e}", archive.display()))
+    Archive::from_vec(bytes).map_err(|e| format!("{}: {e}", archive.display()))
 }
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing

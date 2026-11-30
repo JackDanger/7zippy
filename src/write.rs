@@ -55,6 +55,12 @@ enum BuildEntry {
         content: Vec<u8>,
         coder: Box<dyn Coder>,
     },
+    Encoded {
+        name: String,
+        packed_streams: Vec<Vec<u8>>,
+        folder: Folder,
+        unpacked_crc: u32,
+    },
     #[cfg(feature = "aes")]
     Encrypted {
         name: String,
@@ -82,6 +88,29 @@ impl ArchiveBuilder {
             name: name.into(),
             content,
             coder,
+        });
+        self
+    }
+
+    /// Add an already-encoded file: the packed streams plus folder metadata
+    /// as produced by [`pipeline::encode_single_coder_folder`], together
+    /// with the file's own CRC32 and original name.
+    ///
+    /// This is the pre-encoded fan-out path: workers may encode files on
+    /// separate threads (folder-per-file archives make each file
+    /// independent) and hand the finished pieces here in order.
+    pub fn add_encoded_file(
+        &mut self,
+        name: impl Into<String>,
+        packed_streams: Vec<Vec<u8>>,
+        folder: Folder,
+        unpacked_crc: u32,
+    ) -> &mut Self {
+        self.files.push(BuildEntry::Encoded {
+            name: name.into(),
+            packed_streams,
+            folder,
+            unpacked_crc,
         });
         self
     }
@@ -149,6 +178,19 @@ impl ArchiveBuilder {
                         packed_streams: vec![packed],
                         folder,
                         unpacked_crc,
+                    });
+                }
+                BuildEntry::Encoded {
+                    name,
+                    packed_streams,
+                    folder,
+                    unpacked_crc,
+                } => {
+                    encoded_files.push(EncodedFile {
+                        name: name.clone(),
+                        packed_streams: packed_streams.clone(),
+                        folder: folder.clone(),
+                        unpacked_crc: *unpacked_crc,
                     });
                 }
                 #[cfg(feature = "aes")]
