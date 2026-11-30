@@ -6,23 +6,20 @@
 #   Silesia:  http://mattmahoney.net/dc/silesia.zip
 #   enwik8:   http://mattmahoney.net/dc/enwik8.zip
 #   Calgary:  http://mattmahoney.net/dc/calgary.tar
+#   Squishy:  corpora/squishy/MANIFEST.json (pin from JackDanger/squishy-corpus)
 #
-# To re-verify a local copy:
-#   shasum -a 256 /tmp/8z-corpora/silesia.zip
-#   shasum -a 256 /tmp/8z-corpora/enwik8.zip
-#   shasum -a 256 /tmp/8z-corpora/calgary.tar
+# NOTE: mattmahoney.net currently 404s on calgary.tar (and textdata.html);
+# Calgary stays a TODO until a canonical mirror is chosen.
 
-# TODO: replace the placeholder hashes below with values confirmed by
-# downloading from the canonical URLs above and running shasum -a 256.
-# The hashes cannot be auto-verified at code-write time (no network in this
-# agent session); they are intentionally left as TODOs rather than guessed.
+# silesia.zip — sha of the tarball actually served on 2026-11-30 (67,633,896 B);
+# downloaded via the corpora Makefile and used to stage /tmp/7zippy-corpora/silesia/.
+7d1dd71bfecda66a0ca30d863ed031809f67ecf12717a60fe72c1cc39e28434e  silesia.zip
 
-# silesia.zip — ~76 MB compressed Silesia benchmark suite
-# TODO: confirm hash by downloading from http://mattmahoney.net/dc/silesia.zip
-TODO_VERIFY_silesia.zip
-
-# enwik8.zip — 100 MB Wikipedia text (first 10^8 bytes of enwiki)
-# Published SHA-256 from http://mattmahoney.net/dc/textdata.html
+# enwik8.zip — 100 MB Wikipedia text.
+# The file served on 2026-11-30 hashes to 547994d9… while textdata.html has long
+# published 2b87008c…; the mirror's bytes no longer match the published pin, so
+# this entry intentionally keeps the published value and enwik8 is NOT part of
+# the census until the discrepancy is resolved.
 2b87008c52deba3496d5da6cbfe2b6d7f8e9c99da5c54b80be4f1f87b748dbdb  enwik8.zip
 
 # calgary.tar — classic Calgary corpus (~3 MB)

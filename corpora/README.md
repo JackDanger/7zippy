@@ -60,6 +60,7 @@ make -C corpora clean     # rm -rf /tmp/7zippy-corpora/
 | Silesia | http://mattmahoney.net/dc/silesia.zip | ~76 MB (zip), ~270 MB uncompressed |
 | enwik8 | http://mattmahoney.net/dc/enwik8.zip | ~36 MB (zip), 100 MB uncompressed |
 | Calgary | http://mattmahoney.net/dc/calgary.tar | ~3 MB |
+| Squishy core | https://squishy.jackdanger.com/corpus/* | 19 members, ~580 MB (sha-pinned in `squishy/MANIFEST.json`, from the [squishy-corpus](https://github.com/JackDanger/squishy-corpus) Squishy-2026 edition) |
 
 The Silesia corpus was assembled by Przemyslaw Skibinski.  enwik8 is a
 100-million-byte subset of the English Wikipedia prepared by Matt Mahoney.

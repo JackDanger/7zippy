@@ -25,10 +25,10 @@ SHA_CMD := $(shell if command -v shasum >/dev/null 2>&1; then echo "shasum -a 25
 # Path to SHA256SUMS relative to the Makefile (same directory)
 SHASUMS := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))SHA256SUMS
 
-.PHONY: all silesia enwik8 calgary verify list clean help
+.PHONY: all silesia enwik8 calgary squishy verify list clean help
 
-## all: download all three corpora (silesia, enwik8, calgary)
-all: silesia enwik8 calgary
+## all: download the main corpora (silesia, enwik8, calgary) + squishy core
+all: silesia enwik8 calgary squishy
 
 ## silesia: download Silesia corpus to /tmp/7zippy-corpora/silesia/
 silesia: $(CORPORA_DIR)/silesia/.extracted
@@ -116,6 +116,12 @@ $(CORPORA_DIR)/calgary/.extracted: $(CORPORA_DIR)/calgary.tar
 	tar -xf $(CORPORA_DIR)/calgary.tar -C $(CORPORA_DIR)/calgary && \
 	touch $(CORPORA_DIR)/calgary/.extracted && \
 	echo "    extracted to $(CORPORA_DIR)/calgary/"
+
+## squishy: download + verify the 19 squishy core members (~580 MB)
+## Manifest: corpora/squishy/MANIFEST.json (pinned sha256s from the
+## squishy-corpus edition above; scale/* members are intentionally not staged).
+squishy:
+	@python3 $(dir $(abspath $(lastword $(MAKEFILE_LIST))))stage_squishy.py
 
 ## verify: re-check SHA-256 of all already-downloaded corpus archives
 verify:

@@ -62,29 +62,21 @@ We validate against Igor Pavlov's 7-Zip (`7zz`) in every round-trip test. If our
 | `src/tests/oracle.rs` | 7zz harness: `seven_zip_compress()`, `seven_zip_decompress()`. |
 | `docs/ARCHITECTURE.md` | Pipeline diagram and layer descriptions. |
 
-## Branch and PR Workflow
+## Commit Workflow
 
-**main is protected** — no direct pushes. Every change goes through a PR (enforced by pre-push hook).
+**Direct commits to main are allowed** (policy set 2026-11-30, via termag). No PR ritual on the way in; local CI is the gate.
 
 ```bash
-# Start work
-git checkout -b feat/my-feature   # or fix/, refactor/, etc.
-
 # Iterate
 cargo test --workspace --release
-make
+make                     # fmt + clippy + tests; add oracle-check for codec work
 
-# Before push: update STATUS.md if touching src/
-# Commit and push
-git push origin feat/my-feature
-gh pr create --fill               # title + body from commits
-# CI runs → merge when green
+# Update STATUS.md when touching src/, then commit and push
+git push origin main     # don't push too often — local CI over remote CI
 ```
 
-Emergency bypass (never for correctness issues):
-```bash
-git push --no-verify origin feat/my-feature   # skip local hook only
-```
+Trust the local gate (`make`); push at a sensible cadence — end of a working slice, not per commit.
+
 
 ## Verification Checklist
 
