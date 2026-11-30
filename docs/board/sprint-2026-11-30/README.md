@@ -121,3 +121,20 @@ The geomeans above are the baseline for the gzippy-style axes:
 - **file coverage** — chain decode widened real-file coverage; remaining
   gaps tracked on STATUS.md (streaming, multi-file-per-folder solid
   archives, encoded/compressed headers `0x17`).
+
+## Census v2 — native decode era (same box, commit 7cb9525)
+
+After landing the native decode engine (lazippy PR #2 + #4, xzippy PR #4 + #5)
+the census re-run holds **30/30 cells OK, zero failures** — the interop regressions
+the bisect found (`data.parquet`, `tool.bin`, `movie.mp4`) are gone; the
+resolved root cause was the LZMA2 walker's missing `window_pos` advancement
+across uncompressed chunks (see xzippy#5).
+
+- geomeans: ratio 0.977, encode 1.42×, decode 1.42× (LZMA2 cells at matched 1 MiB
+  dict, `-mx=5`, single encode thread).
+- aggregate decode bandwidth across every member: ours 79.7 MB/s vs 7zz's
+  best-per-member 116.8 MB/s (aarch64 Neoverse-V1, 4 cores).
+
+Data: `data/census-v2-native-decode.jsonl` + `env-v2.json` (the v1 wrapper-era
+rows stay alongside as `census-v1-wrapper-era.jsonl`).
+
