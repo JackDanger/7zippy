@@ -498,3 +498,24 @@ The dedicated box's fan-out receipt (8 smallest members, 27.5 MB in →
   here; both rows now have receipts pointing at exactly what to fix.
 
 Data: `data/census-v11-box-thread-curve.jsonl` + `data/env-v11-box-thread-curve.json`.
+## Census v13 — aarch64 box, bundled curve after the #50 fix
+
+Same flow as v11 (same bundle, taskset 1..4, member cap 9 MB, 12/12 OK),
+re-run at main `ff3176` with the full-parallelism batch decode:
+
+| CPU count | encode 7zz (s) | encode us (s) | us/7zz |
+|---:|---:|---:|---:|
+| 1 | 5.99 | 8.38 | 1.40 |
+| 2 | 2.81 | 4.56 | 1.62 |
+| 3 | 2.78 | 3.87 | 1.39 |
+| 4 | 1.68 | 3.25 | 1.93 |
+
+- **Bundled decode 616 → 277 ms (2.2×) at 4 CPUs — now 1.83× of 7zz
+  (was 3.95×); the decode-engine tier (per-member 1.26–1.56×, geomean
+  1.36×) is the entire residual on this axis.**
+- Encode fan-out also improved (4-CPU wall 4.01 → 3.25 s; partially box
+  state, mostly the largest-first claim interacting with our
+  folder-per-file jobs).
+- geomeans: ratio 0.994 / encode 1.32× / decode 1.36×.
+
+Data: `data/census-v13-box-post-fix.jsonl` + `data/env-v13-box-post-fix.json`.
