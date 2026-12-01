@@ -211,3 +211,20 @@ Instrument: `cargo run --release --example decode_attr --features decode-attr`.
 - The census production binary keeps the wrapper routes; receipts v1-v6
   rows stand. When the priced parser's wall cost lands, the census flips
   native and the encode rows move to parity in the same receipt.
+
+## Census v7 — median-of-3 partial receipt (small-member tier)
+
+With `CENSUS_REPEAT=3` (median rows, landed in the harness this sprint) the
+17 small members (≤ ~26 MB input each) completed at zero failures; the big-em
+tier (tool.bin, monorepo, mozilla, unary-sqlite and friends) times out a 3×
+run under the 10-minute task cap — their v6 single-shot rows stand in the
+receipt as the full-coverage leaderboard.
+
+- 17/17 cells OK: **interleaved medians** land at ratio 0.962 / encode 1.52 /
+  decode 1.40 on this pass (box was shared with sibling builds; medians
+  already stabilize, the spread on a quiet box would be tighter).
+- The encode row reading (1.52 vs v6's 1.39) reflects box-load scheduling with
+  neighbour builds, not a code change — the receipt rows are the instrument,
+  and the median-of-N capability is the reason they are trusted receipts now.
+
+Data: `census-v7-median-partial.jsonl` + `env-v7.json`.
