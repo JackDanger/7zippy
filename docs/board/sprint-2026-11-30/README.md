@@ -498,6 +498,26 @@ The dedicated box's fan-out receipt (8 smallest members, 27.5 MB in →
   here; both rows now have receipts pointing at exactly what to fix.
 
 Data: `data/census-v11-box-thread-curve.jsonl` + `data/env-v11-box-thread-curve.json`.
+
+## Census v12 — bundled decode reaches parity on the runner thread cell
+
+Post-#50 (t uses full parallelism + largest-first folder claim + the
+zero-copy whole-folder member fast path), the x86_64 runner receipt at
+main `ff3176`:
+
+- **Bundled decode 1.00× of 7zz** (388 ms vs 389 ms at 2 CPUs) — the
+  thread axis's decode row matches on the runner shape; the remaining
+  per-engine gap lives in the decode-engine tier itself (per-member
+  rows 1.18–1.26× here).
+- encode fan-out rows improved too (us/7zz 1.34×→1.53× at 1→2 CPUs,
+  from 1.42×/1.75× in v10).
+- Per-member rows all OK, interop both directions, ratio 0.999,
+  encode geomean 0.85× (faster than 7zz).
+
+Data: `data/census-v12-par-extract.jsonl` + `data/env-v12-par-extract.json`.
+
+
+
 ## Census v13 — aarch64 box, bundled curve after the #50 fix
 
 Same flow as v11 (same bundle, taskset 1..4, member cap 9 MB, 12/12 OK),
@@ -520,22 +540,28 @@ re-run at main `ff3176` with the full-parallelism batch decode:
 
 Data: `data/census-v13-box-post-fix.jsonl` + `data/env-v13-box-post-fix.json`.
 
-## Census v12 — bundled decode reaches parity on the runner thread cell
+## PGO tier (perf/pgo-decode, record-not-land)
 
-Post-#50 (t uses full parallelism + largest-first folder claim + the
-zero-copy whole-folder member fast path), the x86_64 runner receipt at
-main `ff3176`:
+Rustc 1.100 profile-use PGO, trained on ~2.5 min of real decode traffic
+(the census bundle ×60, per-member cells, a bench-shaped profile; 182
+profraws merged with rustup's matching llvm-tools):
 
-- **Bundled decode 1.00× of 7zz** (388 ms vs 389 ms at 2 CPUs) — the
-  thread axis's decode row matches on the runner shape; the remaining
-  per-engine gap lives in the decode-engine tier itself (per-member
-  rows 1.18–1.26× here).
-- encode fan-out rows improved too (us/7zz 1.34×→1.53× at 1→2 CPUs,
-  from 1.42×/1.75× in v10).
-- Per-member rows all OK, interop both directions, ratio 0.999,
-  encode geomean 0.85× (faster than 7zz).
+- Engine bench: native **+1.9%** (6.0775 → 5.9600 ms mean, bands
+  disjoint, noise floors 0.53%/0.29%; wrapper control +0.66% drift) —
+  ~105.3 → ~107.2 MiB/s.
+- End-to-end bundle decode −2.2% (0.278 → 0.272 s) at identical outputs
+  (`diff -r` clean); zero stale-profile warnings; merged .profdata kept
+  at /tmp/pgo-data/merged.profdata.
+- Decision: control-stable but an order below the +5% bar — recorded,
+  not landed. With the LTO-tier receipt (profile-tier.md), codegen and
+  profile-layout levers are measured out for this decoder; the residual
+  ~10% wrapper gap sits in body-level codegen, and the wrapper's
+  two-level literal-decoder boundary vs our inline monolith was measured
+  dead earlier — PGO was optimized with the compiler's own thresholds,
+  so the decay to asm is the only remaining named lever.
 
-Data: `data/census-v12-par-extract.jsonl` + `data/env-v12-par-extract.json`.
+Instrument + reproduction commands live in the unpushed
+`perf/pgo-decode` branch receipt (NOTES.md `/tmp/h2-pgo`).
 
 ## Gated asm on the probability-bit lane — feasibility verdict (perf/asm-decode-bit, STOP)
 
@@ -572,5 +598,6 @@ and asm lane — all with receipts.
 Instrument used for the lane census cross-check: the in-tree
 `examples/decode_attr.rs` reproduces every counter on a bit-exact
 decode.
+
 
 
