@@ -25,6 +25,7 @@ jobs:
     concurrency:
       group: census-x86_64
       cancel-in-progress: false
+
     steps:
       - uses: actions/checkout@v4
 
@@ -59,6 +60,50 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: census-x86_64
+          path: |
+            /tmp/7zippy-census/census.jsonl
+            /tmp/7zippy-census/env.json
+            /tmp/7zippy-census/receipt.md
+  small_census_mac:
+    name: Census core on macos-latest (arm64)
+    runs-on: macos-14
+    concurrency:
+      group: census-macos-arm64
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout sibling crates
+        run: bash scripts/checkout_siblings.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install 7zz
+        run: bash scripts/install_7zz.sh
+
+      - name: Stage corpora (small)
+        run: |
+          make -C corpora silesia
+          python3 corpora/stage_squishy.py --out /tmp/7zippy-corpora/squishy
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Run small-member census
+        env:
+          CENSUS_THREADS: 2
+          CENSUS_MAX_MB: 3
+        run: PATH="/opt/homebrew/bin:$PATH" scripts/census/run.sh
+
+      - name: Summarize
+        run: |
+          python3 scripts/census/report.py /tmp/7zippy-census/census.jsonl > /tmp/7zippy-census/receipt.md
+          cat /tmp/7zippy-census/receipt.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload census receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-macos-arm64
           path: |
             /tmp/7zippy-census/census.jsonl
             /tmp/7zippy-census/env.json

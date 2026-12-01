@@ -23,7 +23,9 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${CENSUS_OUT:-/tmp/7zippy-census}"
 CORPORA="${CORPORA_ROOT:-/tmp/7zippy-corpora}"
-THREADS="${CENSUS_THREADS:-$(nproc)}"
+# Linux speaks nproc, macOS speaks sysctl.
+cpu_count() { nproc 2>/dev/null || sysctl -n hw.ncpu; }
+THREADS="${CENSUS_THREADS:-$(cpu_count)}"
 MAX_MB="${CENSUS_MAX_MB:-64}"
 LEVELS="${CENSUS_LEVELS:-5}"
 Z7ZIPPY="${Z7ZIPPY:-$REPO/target/release/7zippy}"
@@ -40,8 +42,12 @@ mkdir -p "$OUT"
 commit=$(git -C "$REPO" rev-parse HEAD)
 arch=$(uname -m)
 kernel=$(uname -r)
-cpu=$(lscpu 2>/dev/null | awk -F': *' '/Model name/ {print $2; exit}')
-cores=$(nproc)
+# CPU model: lscpu on Linux, sysctl on macOS; receipt tolerates "unknown".
+cpu=$(lscpu 2>/dev/null | awk -F': *' '/Model name/ {print $2; exit}') || true
+if [ -z "$cpu" ]; then
+    cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)
+fi
+cores=$(cpu_count)
 zz_ver=$("$ZZ" 2>&1 | grep -F "7-Zip" | head -1 || true)
 zip_ver=$("$Z7ZIPPY" --version)
 
@@ -58,12 +64,25 @@ cat > "$ENVF" <<EOF
   "levels": [$LEVELS],
   "7zz": "$zz_ver",
   "7zippy": "$zip_ver",
-  "date": "$(date -Iseconds)"
+  "date": "$(date -Iseconds 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
 }
 EOF
 echo "== census env: $(tr -d '\n' < "$ENVF")"
 
-need_bytes() { stat -c %s "$1"; }
+need_bytes() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+
+# Nanosecond timestamps: GNU date has %N, BSD date prints a literal "N"
+# (and exits 0), so quality-check the output — anything non-numeric falls
+# back to python3's time.time_ns().
+now_ns() {
+    local t
+    t="$(date +%s%N 2>/dev/null)"
+    case "$t" in
+        *[!0-9]*) python3 -c 'import time; print(time.time_ns())' ;;
+        '') python3 -c 'import time; print(time.time_ns())' ;;
+        *) printf '%s\n' "$t" ;;
+    esac
+}
 
 # Median-of-N timing (CENSUS_REPEAT, default 1): single-shot wall times on a
 # shared box bounce ±6%, which used to bury real moves; the receipt's rows
@@ -71,9 +90,9 @@ need_bytes() { stat -c %s "$1"; }
 timed() {
     local r median=() t0 t1
     for _ in $(seq 1 "${CENSUS_REPEAT:-1}"); do
-        t0=$(date +%s%N)
+        t0=$(now_ns)
         "$@" >/dev/null 2>"$OUT/last-err"
-        t1=$(date +%s%N)
+        t1=$(now_ns)
         median+=($((t1 - t0)))
     done
     printf '%s\n' "${median[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'
