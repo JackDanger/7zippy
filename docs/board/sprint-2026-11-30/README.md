@@ -397,3 +397,31 @@ instead of the carried hypothesis:
 
 The depth-sweep census experiment (depth 8..64 × census bands) is the
 follow-up that can flip the census encode rows native.
+
+## Depth-sweep verdict: no census-flip depth exists (exp/depth-sweep-census)
+
+The priced tier's depth knob was swept end to end (d8→d512, census-shaped
+mixed + real-text, wall + bytes + census-band gates):
+
+- **Mixed: depth-insensitive in output** (±3 bytes across the whole
+  sweep, 0.9993× vs the true wrapper — depth-flat better-than-wrapper).
+- **Real text: the ratio bands only clear at depth ≳380–400**; at d8–32
+  (where the wall is 1.4–2.2× the wrapper) the dickens cells blow their
+  bands (1.18–1.28×+).
+- At the bands-pass depth (512) the wall is **24–34× the wrapper** —
+  unshippable. **Verdict: no census-flip depth exists.** The census
+  encode route stays the wrapper; `PRICED_PARSE_DEPTH=512` holds for
+  ratio-critical paths.
+- **Attribution correction:** the earlier "priced = 1.0063× wrapper"
+  bytes figure actually compared priced vs the native greedy tier (it
+  routes through `lazippy::encode::encode`); against the true
+  lzma-rust2 wrapper priced is 0.9993× (mixed) / 1.0369× (dickens).
+
+The instrument itself landed (lazippy PR #12, measurement-only:
+`depth_sweep_5mib`/`depth_sweep_text_5mib` groups, `LAZIPPY_BYTES_ONLY`
+mode with gate-band constants, `LAZIPPY_EXTRA_DEPTHS` brackets). The
+remaining encode unlock is the tier's per-position match-finder shape —
+candidate-list-changing work, a different experiment family with its own
+ratio-band gating. Caveat recorded: gate cells were proxied through
+lazippy's persistent drive; xzippy re-runs owed before any future flip
+decision.
