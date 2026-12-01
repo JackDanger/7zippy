@@ -516,6 +516,8 @@ main `ff3176`:
 
 Data: `data/census-v12-par-extract.jsonl` + `data/env-v12-par-extract.json`.
 
+
+
 ## Census v13 — aarch64 box, bundled curve after the #50 fix
 
 Same flow as v11 (same bundle, taskset 1..4, member cap 9 MB, 12/12 OK),
@@ -597,3 +599,7 @@ Instrument used for the lane census cross-check: the in-tree
 `examples/decode_attr.rs` reproduces every counter on a bit-exact
 decode.
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> origin/main

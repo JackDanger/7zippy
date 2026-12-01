@@ -204,7 +204,12 @@ if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
           && st7=ok || st7=FAIL
         sf7zz=$(need_bytes "$f7zz" 2>/dev/null || echo 0)
         row "{\"corpus\":\"$mf\",\"kind\":\"encode_threadscal_7zz\",\"level\":$level,\"thread\":$t,\"ns\":$tf7zz,\"status\":\"$st7\",\"bytes_out\":$sf7zz,\"bytes_in\":$multi_bytes}"
-        tfus=$(timed taskset -c "$mask" "$Z7ZIPPY" a -mlzma2:$DICT "$fus" "$MULTI_IN"/*) \
+        # Our fan-out cell rides xzippy's chunk-parallel LZMA2 encode
+        # (xzippy #11): same taskset cap for both engines, but ours also
+        # threads INSIDE each file through XZIPPY_PAR_THREADS, matching
+        # what 7zz's -mmt does. Knob-off stays byte-identical legacy.
+        tfus=$(timed env XZIPPY_PAR_THREADS=$t XZIPPY_PAR_CHUNK=3145728 \
+              taskset -c "$mask" "$Z7ZIPPY" a -mlzma2:$DICT "$fus" "$MULTI_IN"/*) \
           && stu=ok || stu=FAIL
         sfus=$(need_bytes "$fus" 2>/dev/null || echo 0)
         row "{\"corpus\":\"$mf\",\"kind\":\"encode_threadscal_us\",\"level\":$level,\"thread\":$t,\"ns\":$tfus,\"status\":\"$stu\",\"bytes_out\":$sfus,\"bytes_in\":$multi_bytes}"
