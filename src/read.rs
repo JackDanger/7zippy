@@ -17,9 +17,18 @@
 //! let content = reader.extract(0).unwrap();
 //! ```
 
+use std::time::Instant;
+
 use crate::container;
 use crate::error::{SevenZippyError, SevenZippyResult};
 use crate::pipeline;
+
+/// Whether the `7ZIPPY_DEBUG_EXTRACT` knob is set: per-phase extraction
+/// timings print to stderr for the overhead receipts. Unset, the only cost
+/// is one env lookup per extract call.
+pub(crate) fn debug_extract() -> bool {
+    std::env::var_os("7ZIPPY_DEBUG_EXTRACT").is_some_and(|v| !v.is_empty())
+}
 
 // ── Archive ───────────────────────────────────────────────────────────────────
 
@@ -299,6 +308,7 @@ impl<'a> ArchiveReader<'a> {
                 SevenZippyError::invalid_header("archive has no main-streams info")
             })?;
         let slots = self.archive.header.file_substream_slots()?;
+        let debug = debug_extract();
 
         // One decode job per folder; consecutive sub-streams of a folder fold
         // into the same job (folders are consumed in order).
@@ -324,30 +334,63 @@ impl<'a> ArchiveReader<'a> {
         }
 
         // Decode a job's folder once, then slice each member's range out.
-        let run_job = |job: &FolderJob| -> SevenZippyResult<Vec<(usize, String, Vec<u8>)>> {
+        // Errors carry the job's first member file index so reassembly below
+        // can surface the first (file-order) failure regardless of which
+        // worker claimed the job.
+        type JobOutcome = Result<Vec<(usize, String, Vec<u8>)>, (usize, SevenZippyError)>;
+        let run_job = |job: &FolderJob| -> JobOutcome {
+            let first_member = job.members.first().map_or(0, |&(idx, ..)| idx);
+            let fail = |err: SevenZippyError| (first_member, err);
             let folder = ms.folders.get(job.folder_idx).ok_or_else(|| {
-                SevenZippyError::invalid_header(format!(
+                fail(SevenZippyError::invalid_header(format!(
                     "folder index {} out of range ({} folders)",
                     job.folder_idx,
                     ms.folders.len()
-                ))
+                )))
             })?;
-            let packed_refs = self.packed_slices_for_folder(folder, ms)?;
-            let decoded = decode_folder_route(folder, &packed_refs, password)?;
+            let t_job = debug.then(Instant::now);
+            let packed_refs = self.packed_slices_for_folder(folder, ms).map_err(&fail)?;
+            let t_refs = t_job.map(|t| t.elapsed());
+            let decoded = decode_folder_route(folder, &packed_refs, password).map_err(&fail)?;
+            let t_decode = t_job.map(|t| t.elapsed());
+            if let (Some(refs), Some(decode)) = (t_refs, t_decode) {
+                eprintln!(
+                    "[extract] folder {} ({} MB packed): refs {:.2} ms, decode {:.2} ms",
+                    job.folder_idx,
+                    packed_refs.iter().map(|p| p.len()).sum::<usize>() / (1 << 20),
+                    refs.as_secs_f64() * 1e3,
+                    decode.as_secs_f64() * 1e3,
+                );
+            }
+            // Fast path: a member spanning the whole folder (the one-folder-
+            // per-file shape `a` writes) hands over the decode buffer instead
+            // of copying it into a fresh allocation.
+            if job.members.len() == 1 {
+                let &(idx, offset, size) = &job.members[0];
+                let end = offset.checked_add(size).ok_or_else(|| {
+                    fail(SevenZippyError::invalid_header("sub-stream size overflow"))
+                })? as usize;
+                if offset == 0 && decoded.len() == end {
+                    return Ok(vec![(
+                        idx,
+                        self.archive.file_name(idx).unwrap_or("").to_string(),
+                        decoded,
+                    )]);
+                }
+            }
             let mut out = Vec::with_capacity(job.members.len());
             for &(idx, offset, size) in &job.members {
-                let end = offset
-                    .checked_add(size)
-                    .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
-                let end = end as usize;
+                let end = offset.checked_add(size).ok_or_else(|| {
+                    fail(SevenZippyError::invalid_header("sub-stream size overflow"))
+                })? as usize;
                 if decoded.len() < end {
-                    return Err(SevenZippyError::truncated(format!(
+                    return Err(fail(SevenZippyError::truncated(format!(
                         "folder {} decoded to {} bytes but sub-stream {} needs \
                          bytes {offset}..{end}",
                         job.folder_idx,
                         decoded.len(),
                         idx
-                    )));
+                    ))));
                 }
                 out.push((
                     idx,
@@ -358,20 +401,42 @@ impl<'a> ArchiveReader<'a> {
             Ok(out)
         };
 
+        let t_spawn = debug.then(Instant::now);
         let workers = threads.max(1).min(jobs.len().max(1));
+        // Shared job tail: workers claim the next unclaimed folder decode.
+        // Claims go out largest-folder-first: folder decode walls grow with
+        // member size and content, so starting the oversized folders at t=0
+        // is the closest a shared queue gets to a longest-first schedule.
+        let mut claim_order: Vec<usize> = (0..jobs.len()).collect();
+        claim_order.sort_by_key(|&j| {
+            std::cmp::Reverse(
+                ms.folders[jobs[j].folder_idx]
+                    .unpack_sizes
+                    .iter()
+                    .sum::<u64>(),
+            )
+        });
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
         let chunks = std::thread::scope(|scope| {
-            let per_worker = jobs.len().div_ceil(workers);
-            let mut handles = Vec::new();
-            for chunk_start in (0..jobs.len()).step_by(per_worker) {
-                let chunk = &jobs[chunk_start..(chunk_start + per_worker).min(jobs.len())];
+            // Dynamic dispatch: folder decode walls are far from uniform
+            // (member size and content dominate), so each worker takes the
+            // next unclaimed job instead of a fixed equal-count slice — no
+            // worker idles while another drains an oversized slice.
+            let next_job = &next_job;
+            let jobs = &jobs;
+            let claim_order = &claim_order;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for job in chunk {
-                        // Errors ride along per job; chunk order below
-                        // surfaces the first (file-order) failure.
-                        match run_job(job) {
+                    let mut out = Vec::new();
+                    loop {
+                        let claim = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if claim >= jobs.len() {
+                            break;
+                        }
+                        match run_job(&jobs[claim_order[claim]]) {
                             Ok(members) => out.push(Ok(members)),
-                            Err(e) => out.push(Err(e)),
+                            Err(failed) => out.push(Err(failed)),
                         }
                     }
                     out
@@ -385,14 +450,35 @@ impl<'a> ArchiveReader<'a> {
             }
             Ok::<_, SevenZippyError>(joined)
         })?;
-
+        let t_join = t_spawn.map(|t| t.elapsed());
         let mut slots: Vec<Option<(String, Vec<u8>)>> = (0..file_count).map(|_| None).collect();
-        for chunk in chunks {
-            for outcome in chunk {
-                for (idx, name, bytes) in outcome? {
-                    slots[idx] = Some((name, bytes));
+        let mut first_err: Option<(usize, SevenZippyError)> = None;
+        for worker_out in chunks {
+            for outcome in worker_out {
+                match outcome {
+                    Ok(members) => {
+                        for (idx, name, bytes) in members {
+                            slots[idx] = Some((name, bytes));
+                        }
+                    }
+                    Err((order, err)) => {
+                        if first_err.as_ref().is_none_or(|(first, _)| order < *first) {
+                            first_err = Some((order, err));
+                        }
+                    }
                 }
             }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        if let Some(window) = t_join {
+            eprintln!(
+                "[extract] {} job(s) over {} worker(s): spawn+decode+join {:.2} ms",
+                jobs.len(),
+                workers,
+                window.as_secs_f64() * 1e3,
+            );
         }
 
         let mut out = Vec::with_capacity(file_count);

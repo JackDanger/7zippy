@@ -498,3 +498,56 @@ The dedicated box's fan-out receipt (8 smallest members, 27.5 MB in →
   here; both rows now have receipts pointing at exactly what to fix.
 
 Data: `data/census-v11-box-thread-curve.jsonl` + `data/env-v11-box-thread-curve.json`.
+
+## Census v12 — bundled decode reaches parity on the runner thread cell
+
+Post-#50 (t uses full parallelism + largest-first folder claim + the
+zero-copy whole-folder member fast path), the x86_64 runner receipt at
+main `ff3176`:
+
+- **Bundled decode 1.00× of 7zz** (388 ms vs 389 ms at 2 CPUs) — the
+  thread axis's decode row matches on the runner shape; the remaining
+  per-engine gap lives in the decode-engine tier itself (per-member
+  rows 1.18–1.26× here).
+- encode fan-out rows improved too (us/7zz 1.34×→1.53× at 1→2 CPUs,
+  from 1.42×/1.75× in v10).
+- Per-member rows all OK, interop both directions, ratio 0.999,
+  encode geomean 0.85× (faster than 7zz).
+
+Data: `data/census-v12-par-extract.jsonl` + `data/env-v12-par-extract.json`.
+
+## Gated asm on the probability-bit lane — feasibility verdict (perf/asm-decode-bit, STOP)
+
+The last named decode lever was resolved at feasibility, measured against
+the actual codegen (aarch64 `--emit asm` of the release build on the
+Neoverse box):
+
+- The emitted literal walk already reads as the hand-written shape: **19
+  instructions per bit, no spills, no per-bit bounds checks left** (the
+  slot check folds into the loop test); the one flagged mov turned out
+  to be structural (store address must use the pre-advance node).
+- The per-bit serial chain (flags → node advance → address → ldrh →
+  mul → compare ≈ 9–10 cycles on a ~4-wide core against ~19 instr ≈
+  ~4.5–5 c of work) is **latency-bound** — only off-chain deletions
+  were available, and they land in stall slack.
+- Soundness finding: a probability-lane asm must store the updated prob
+  back into `probs[node]`, so unlike `decode_direct_bits` it cannot
+  promise `options(pure)`/`readonly` — per-literal memory-clobber
+  instantiation of that block, whose blunting cost the boundary
+  experiment measured at −2.25%, is plausibly net-negative.
+- Triangulation: PGO measured +1.9% on the identical bench; call
+  boundaries −2.25%; the wrapper's advantage is not codegen-texture
+  reachable in this design; a rescue would need a different decoder
+  structure (e.g. multi-symbol table decode), a rewrite-scale family,
+  not a lane.
+
+Verdict: recorded at the feasibility stage (WIP commit `89e5e11` on the
+unpushed `perf/asm-decode-bit` branch; `NOTES.md`/`body.md` in
+/tmp/h2-asm-bit hold the full lesson incl. the paper asm for both
+arches). The decode-lever ledger is complete: eight levers measured —
+structural family (4), write/byte-source (2), profile family (LTO/PGO),
+and asm lane — all with receipts.
+
+Instrument used for the lane census cross-check: the in-tree
+`examples/decode_attr.rs` reproduces every counter on a bit-exact
+decode.
