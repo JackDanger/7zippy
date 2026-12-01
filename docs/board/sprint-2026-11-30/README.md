@@ -263,3 +263,26 @@ tier lands) via the census workflow, runner 4 cores, 7zz 26.00 (x64):
   the aarch64 rows by a wide margin.
 
 Data: `data/census-v8-x86_64.jsonl` + `data/env-v8-x86_64.json`.
+
+## Census v9 — first macOS-arm64 receipt + same-commit three-arch row (runner)
+
+Push-triggered census at main `8efa875` with the new `small_census_mac` job
+(macos-latest, Apple M1 virtual, 3 cores, 7zz 26.06 (z) arm64 — the
+`macos-14` label itself turned out to be unsupported on this host and the
+job moves to `macos-latest`):
+
+| receipt | arch | ratio | encode | decode (us/best-7zz) |
+|---|---|---:|---:|---:|
+| v9 x86_64 (EPYC 7763, 4 cores) | x86_64 | 0.999 | **0.91×** | 1.19× |
+| v9 macOS (M1 virtual, 3 cores) | arm64 | 0.999 | 1.12× | 1.30× |
+| v6 aarch64 box (Neoverse-V1)    | aarch64 | 0.977 | 1.39× | 1.41× |
+
+- Same commit on three arch/family combos, interop both directions, all
+  cells OK — the multi-arch correctness half of the census axis is
+  evidenced against real runners, not just CI builds.
+- The x86_64 encode row (0.91× vs 7zz) is our first encode-faster-than-7zz
+  geomean in the receipts; the decode tier on x86 (1.19×) remains the
+  obvious next member of the decode bar to close.
+
+Data: `data/census-v9-x86_64.jsonl` + `data/env-v9-x86_64.json`,
+`data/census-v9-macos-arm64.jsonl` + `data/env-v9-macos-arm64.json`.
