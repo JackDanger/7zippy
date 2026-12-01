@@ -195,9 +195,31 @@ feature `decode-attr`, merged into lazippy main):
   removal hurts — the epilogue is off the critical path) — recorded so it is
   never re-attempted blind.
 - Honest verdict: the remaining decode gap sits in the rc bit-loop codegen
-  texture; levers are (a) adopting the wrapper's complete literal-loop
-  decision structure, (b) rc/asm boundary work, or (c) at-silence parity via
-  the wrapper path with the native engine's other wins intact.
+  texture; levers are (b) rc/asm boundary work, or (c) at-silence parity via
+  the wrapper path with the native engine's other wins intact. Lever (a) —
+  adopting the wrapper's complete literal-loop decision structure — was
+  measured dead (below).
+
+## Literal-loop adoption experiment (perf/literal-loop-adopt, not landed)
+
+The wrapper's complete literal-chain structure was adopted into
+`src/decode/engine.rs::decode_literal` in a throwaway clone (c326abb+):
+exact `[u16; 0x300]` inline rows, unconditional sub-coder index, bottom-tested
+`loop` bikewalk, borrow structure mirrored (33+/36−, no asm/unsafe). All gates
+green (in-crate 72/72, differential asm gate, 7zippy 217 + oracle). Bench
+A/B with the wrapper row as control (stable to 0.03% across runs):
+
+- native row: **−4.7%** (6.1010 → 6.3900 ms on the 2 MB sample, ~107 →
+  ~103 MiB/s) — far past the ≤ +2% dead bar, in the wrong direction.
+- variables ruled out simultaneously: lp_mask==0 branch, `literal_sub_stride`
+  field, row padding + re-slice, loop control-flow shape, borrow placement.
+- remaining un-adopted structural candidates: the dict/out write shape
+  (wrapper: single ring store + bulk flush; ours: per-literal Vec push +
+  bookkeeping) and the rc byte source (wrapper: buffered reader; ours:
+  slice with zero padding).
+
+Branch kept unpushed (`fa6aefd` in /tmp/h2-decode-loop, notes in its
+`NOTES.md`); the theory is closed with a receipt, not a guess.
 
 Instrument: `cargo run --release --example decode_attr --features decode-attr`.
 

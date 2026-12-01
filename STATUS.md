@@ -1,6 +1,6 @@
 # 7zippy STATUS
 
-**Current focus:** Phase 2 decode stack landed natively (lazippy range coder + LZMA2 chunk walk; census v2 receipt in docs/board/sprint-2026-11-30). Encode wire-up in flight: LZMA1 encode moves to the native engine (feat/native-lzma-encode-wire), LZMA2 next (feat/native-lzma2-encode-wire); thread axis lives in the CLI (parallel multi-file encode + extraction) while single-stream chunk-parallel decode is a tracked Phase-2 item.
+**Current focus:** Census receipts v6–v8 (aarch64 median-of-N + x86_64 runner) are the instrument; the literal-loop shape lever on decode is closed with a receipt (perf/literal-loop-adopt measured −4.7% with wrapper control stable; not landed). Remaining decode levers: dict/out write shape, rc byte source. Native LZMA1 encode is production (+0.08% ratio, 1.35× speed); LZMA2 native encode is ratio-parity behind `native-lzma2-encode` but ~9× wall — priced-tier wall-cost reduction is the encode lever. Thread axis: CLI fan-out live; chunk-parallel decode stays a tracked Phase-2 item.
 
 **Phase 1 exit criterion** (user-set, 2026-05-13): every codec row reaches **Decode=✅, Encode=✅, Oracle=✅**. Streaming, Bench, and Fuzz columns are not part of the Phase 1 gate.
 

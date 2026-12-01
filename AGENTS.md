@@ -130,11 +130,14 @@ someone asks how to preview their changes, or says termag's Browser tab looks pi
 4. **7zz option syntax** — official 7-Zip 25.x needs attached values
    (`-oDIR`, `-md=1m`); the vendor binary and CI's apt binary behave the
    same, so census commands port between boxes.
-5. **Oracle tests are `#[ignore]`d and gated on 7zz** — plain
-   `cargo test` skips them; run `make oracle-check` (or
-   `cargo test --workspace -- --include-ignored oracle`) after any codec or
-   pipeline change. The layer6_threads placeholders panic under a bare
-   `--include-ignored` run — threading is a Phase-2 deliverable.
+5. **Oracle tests are gated on 7zz at runtime, not by name filters** — the
+   live cross-engine rows in `src/tests/layer5_cross.rs` call `require_7zz!()`,
+   which silently skips when `7zz` is not on PATH (bare dev machines), and run
+   for real otherwise. `make oracle-check` now runs the whole workspace
+   battery with the vendor binary guaranteed on PATH (`--skip layer7` keeps
+   the informational layer7_perf wall-bounds out). The old name-filter form
+   (`cargo test -- --include-ignored oracle`) matched only 5 BCJ round-trips
+   + 4 spec-string unit tests — do not go back to name-filter scoping.
 
 ## Delegating work
 

@@ -22,10 +22,13 @@ ship:
 	@$(MAKE) oracle-check
 	@echo "✓ ship ready"
 
-## oracle-check: run oracle tests (7zz round-trip). Uses ./vendor/bin/7zz when
-## installed locally via scripts/install_7zz.sh (no sudo), else the system PATH.
+## oracle-check: run the full workspace battery with the vendor 7zz
+## guaranteed on PATH (no-7zz machines install it via scripts/install_7zz.sh).
+## Every live 7zz cross-engine row in src/tests/layer5_cross.rs (and the BCJ
+## oracle round-trips) runs here; layer7's informational perf bounds are
+## skipped — they belong to `benches/`.
 oracle-check:
-	@PATH="$(CURDIR)/vendor/bin:$(PATH)" cargo test --workspace -- --include-ignored oracle
+	@PATH="$(CURDIR)/vendor/bin:$(PATH)" cargo test --workspace -- --include-ignored --skip layer7
 
 ## status: print current focus and next task
 status:
