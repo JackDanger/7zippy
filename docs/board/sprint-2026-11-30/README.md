@@ -228,3 +228,16 @@ receipt as the full-coverage leaderboard.
   and the median-of-N capability is the reason they are trusted receipts now.
 
 Data: `census-v7-median-partial.jsonl` + `env-v7.json`.
+
+## Census v8 — x86_64 receipt at current main (runner, EPYC 9V74)
+
+Dispatched on main head `5d3443d` (post median-of-N harness + priced-parse
+tier lands) via the census workflow, runner 4 cores, 7zz 26.00 (x64):
+
+- 3 smallest squishy members, all OK, interop both directions.
+- geomeans: **ratio 0.999, encode wall 1.03×, decode wall 1.17×** vs
+  best-7zz — the decode tier on runner x86_64 with today's decode engine
+  sits close to the v5 reading (1.15×); the encode row (1.03) again beats
+  the aarch64 rows by a wide margin.
+
+Data: `data/census-v8-x86_64.jsonl` + `data/env-v8-x86_64.json`.
