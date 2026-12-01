@@ -342,3 +342,30 @@ clamp; fixed with a ≥1-byte pad + clamp/serve-mask split.
 
 Branch kept unpushed (`8c08d89` in /tmp/h2-rc-byte; NOTES.md/body.md hold
 the record).
+
+## Call-boundary/inlining experiment (perf/inline-boundary, not landed)
+
+The wrapper audit first confirmed the premise (its decode-side boundaries
+are real calls, rc `decode_bit` is `#[inline(always)]`), then variant A
+mirrored exactly that: the three symbol-level decoders dropped
+`#[inline(always)]` and became real boundaries, everything else kept
+inlined. Gates all green (72/0, asm differential 3/0, fmt/clippy, 7zz
+oracle full battery 217/0 at 6529976).
+
+- Bench: base ~105.2 MiB/s vs variant ~102.8 MiB/s, wrapper control
+  ≤0.12% drift plus an alternating base/variant same-window recheck
+  reproducing the split — mean **−2.25% native** (control-stable
+  regression, disjoint bands).
+- Decision: dead. Per-symbol real calls push rc/engine state through
+  memory on every symbol; the wrapper's structure does not explain its
+  advantage either.
+- **The cheap structural-lever family is closed** (all four measured
+  with receipts): literal-loop −4.7%, dict/out bulk +0.45%, rc byte
+  source +0.60%, call boundaries −2.25%. The ~10% gap points at codegen
+  detail inside the bodies — instruction mix, register pinning, the
+  1536 B vs 2048 B literal-row layout — the heavier-work family
+  (gated asm on the probability-bit lane, PGO/LTO profile on the census
+  binary).
+
+Branch kept unpushed (`2386759` in /tmp/h2-inline-boundary; NOTES.md/
+body.md hold the record).
