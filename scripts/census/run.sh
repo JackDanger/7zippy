@@ -65,12 +65,18 @@ echo "== census env: $(tr -d '\n' < "$ENVF")"
 
 need_bytes() { stat -c %s "$1"; }
 
+# Median-of-N timing (CENSUS_REPEAT, default 1): single-shot wall times on a
+# shared box bounce ±6%, which used to bury real moves; the receipt's rows
+# get the same discipline criterion gives benches.
 timed() {
-    local t0 t1
-    t0=$(date +%s%N)
-    "$@" >/dev/null 2>"$OUT/last-err"
-    t1=$(date +%s%N)
-    echo $((t1 - t0))
+    local r median=() t0 t1
+    for _ in $(seq 1 "${CENSUS_REPEAT:-1}"); do
+        t0=$(date +%s%N)
+        "$@" >/dev/null 2>"$OUT/last-err"
+        t1=$(date +%s%N)
+        median+=($((t1 - t0)))
+    done
+    printf '%s\n' "${median[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'
 }
 
 row() { echo "$1" >> "$JSONL"; }
