@@ -369,3 +369,31 @@ oracle full battery 217/0 at 6529976).
 
 Branch kept unpushed (`2386759` in /tmp/h2-inline-boundary; NOTES.md/
 body.md hold the record).
+
+## Priced-tier wall attribution (perf/priced-wall-refresh-skip, cleanups landed)
+
+The priced encode tier's wall input was re-attributed with real counters
+instead of the carried hypothesis:
+
+- **Rejected (pos_state-refresh hypothesis):** priced length rows refresh
+  ~43k times per 2 MiB run against 2.78M walked positions; the never-coded
+  pos_state rows refresh exactly once (startup, not a per-symbol
+  multiplier). What looked like "all 16 pos-states × 272 lengths × every
+  symbol" was arithmetic that never happened.
+- **Confirmed (depth is the wall):** priced@8 = 1.42× wrapper wall (and
+  **0.39× on real-text dickens** — beats the wrapper), @32 = 2.13×,
+  @128 = 8.3–8.5× (the origin of the old "~9×" reading — a depth-128
+  shaped observation), @512 = 47.8×. The wall is
+  `walk-positions × chain-depth × per-step compare`, not price work.
+  The census flip lever is the depth knob, pending a sweep; ratio at
+  depth 512 measured 1.0063× vs wrapper bytes (priced ≈ 0.98× of 7zz).
+- **Landed as cleanup** (lazippy PR #11, byte-identical outputs,
+  FNV-1a 11/11): price rows sized to the live pos-state count (`1 << pb`)
+  and the consultable length span (with `debug_assert`s pinning all six
+  consult sites); high-tree row entries −69%; `census_5mib` criterion
+  group landed for reproducibility. Bench −2.9% paired wall on the priced
+  rows; gates incl. xzippy 62/0 (feature) and the 7zz oracle battery
+  217/0.
+
+The depth-sweep census experiment (depth 8..64 × census bands) is the
+follow-up that can flip the census encode rows native.
