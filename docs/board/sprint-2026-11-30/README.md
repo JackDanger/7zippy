@@ -286,3 +286,28 @@ job moves to `macos-latest`):
 
 Data: `data/census-v9-x86_64.jsonl` + `data/env-v9-x86_64.json`,
 `data/census-v9-macos-arm64.jsonl` + `data/env-v9-macos-arm64.json`.
+
+## Dict/out bulk-flush experiment (perf/dict-bulk-flush, not landed)
+
+The wrapper's write shape was adopted engine-path-only: literal and match
+writes stop committing per byte (`output.push` dropped, per-match tail
+memmove dropped) into ring-only stores with commits at ring wraps plus a
+single `flush_tail` at `decode_exact`/`decode_to_marker` end; the public
+per-byte `Dict` API stayed byte-for-byte because xzippy's LZMA2 walker
+progresses on `output.len()` (an intermediate version without it passed
+lazippy's 72 but broke a 7zippy fixture test and 18 xzippy tests — caught
+by baseline-differential stashing). Gates: in-crate 74/0 (72 + 2 new bulk
+tests), asm differential 3/3, xzippy child suite 57/0, 7zz oracle battery
+217/0 (frozen at 0c2102a).
+
+- Bench (3+3, wrapper control ≤0.09% drift): native run-by-run +0.37% /
+  +0.17% / +0.82%, mean **+0.45%** (~105.0 → ~105.5 MiB/s), bands overlap.
+- Decision: far under the +5% bar → not landed; the per-byte Vec push and
+  per-match tail flush were already effectively free.
+- Decode-lever scoreboard after this: literal-loop shape −4.7% (dead),
+  dict/out write shape +0.45% (dead), remaining named: rc byte source
+  (wrapper's buffered `RangeReader` pull vs our slice padding zero) and
+  the general rc bit-loop codegen texture.
+
+Branch kept unpushed (`ee7f231` in /tmp/h2-dict-bulk; NOTES.md/body.md
+hold the full record).

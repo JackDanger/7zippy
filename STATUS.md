@@ -1,6 +1,6 @@
 # 7zippy STATUS
 
-**Current focus:** Census receipts v6–v8 (aarch64 median-of-N + x86_64 runner) are the instrument; the literal-loop shape lever on decode is closed with a receipt (perf/literal-loop-adopt measured −4.7% with wrapper control stable; not landed). Remaining decode levers: dict/out write shape, rc byte source. Native LZMA1 encode is production (+0.08% ratio, 1.35× speed); LZMA2 native encode is ratio-parity behind `native-lzma2-encode` but ~9× wall — priced-tier wall-cost reduction is the encode lever. Thread axis: CLI fan-out live; chunk-parallel decode stays a tracked Phase-2 item.
+**Current focus:** Census receipts v6–v9 (aarch64 median-of-N + x86_64 + macOS-arm64 runner rows, same-commit three-arch anchor) are the instrument; two decode levers are closed with receipts (literal-loop shape −4.7%, dict/out bulk-flush +0.45%, both not landed). Remaining decode levers: rc byte source, then rc bit-loop codegen texture. Native LZMA1 encode is production (+0.08% ratio, 1.35× speed); LZMA2 native encode is ratio-parity behind `native-lzma2-encode` but ~9× wall — priced-tier wall-cost reduction is the encode lever. Thread axis: CLI fan-out live; chunk-parallel decode stays a tracked Phase-2 item.
 
 **Phase 1 exit criterion** (user-set, 2026-05-13): every codec row reaches **Decode=✅, Encode=✅, Oracle=✅**. Streaming, Bench, and Fuzz columns are not part of the Phase 1 gate.
 
