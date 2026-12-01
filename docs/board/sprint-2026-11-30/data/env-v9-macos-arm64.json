@@ -1,0 +1,14 @@
+{
+  "commit": "8efa875c8a8dce023193c0255ab2dd69e322a8a2",
+  "dirty": "       0",
+  "arch": "arm64",
+  "kernel": "25.6.0",
+  "cpu": "Apple M1 (Virtual)",
+  "cores": 3,
+  "threads_recorded": 2,
+  "dict": "1m",
+  "levels": [5],
+  "7zz": "7-Zip (z) 26.06 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06",
+  "7zippy": "7zippy 0.0.1",
+  "date": "2026-12-01T08:17:00+00:00"
+}
