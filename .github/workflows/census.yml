@@ -49,6 +49,7 @@ jobs:
         env:
           CENSUS_THREADS: 2
           CENSUS_MAX_MB: 3
+          CENSUS_MULTI: "1"
         run: PATH="$PWD/vendor/bin:$PATH" scripts/census/run.sh
 
       - name: Summarize

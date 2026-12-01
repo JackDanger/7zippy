@@ -169,4 +169,63 @@ for level in $LEVELS; do
   done
 done
 
+# ── optional: thread-scaling fan-out cell (CENSUS_MULTI=1) ────────────────
+# One multi-file archive per engine; encode wall measured per CPU count.
+# Linux-only taskset cap: available_parallelism honors the affinity mask,
+# so `-c 0-(t-1)` gives an honest 1..N-core curve for both engines (ours
+# via the CLI's encode fan-out, 7zz via -mmt). Guarded so the per-member
+# census runs stay byte-identical when the cell is off.
+if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
+  MULTI_IN="$WORK/multi-in"
+  mkdir -p "$MULTI_IN"
+  n_multi=0
+  multi_bytes=0
+  collect | sort |
+  while IFS=$'\t' read -r corpus src; do
+    [ "$n_multi" -ge 8 ] && break
+    [ -f "$src" ] || continue
+    sz=$(need_bytes "$src")
+    [ "$sz" -gt $((MAX_MB * 1024 * 1024)) ] && continue
+    cp "$src" "$MULTI_IN/$(basename "$src")" 2>/dev/null || true
+    n_multi=$((n_multi + 1))
+  done
+  n_multi=$(ls "$MULTI_IN" 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$n_multi" -ge 4 ]; then
+    mf="fanout/${n_multi}files"
+    in_sum=0
+    for f in "$MULTI_IN"/*; do
+        bs=$(need_bytes "$f")
+        multi_bytes=$((multi_bytes + bs))
+    done
+    echo "  [bundle] $MULTI_IN: $n_multi files, ${multi_bytes}B"
+    for t in $(seq 1 $THREADS); do
+        mask="0-$((t-1))"
+        f7zz="$WORK/multi.7zz.7z"
+        fus="$WORK/multi.us.7z"
+        rm -f "$f7zz" "$fus"
+        tf7zz=$(timed taskset -c "$mask" "$ZZ" a -t7z -m0=lzma2 -md=$DICT -mmt=$t -mx=$level "$f7zz" "$MULTI_IN") \
+          && st7=ok || st7=FAIL
+        sf7zz=$(need_bytes "$f7zz" 2>/dev/null || echo 0)
+        row "{\"corpus\":\"$mf\",\"kind\":\"encode_threadscal_7zz\",\"level\":$level,\"thread\":$t,\"ns\":$tf7zz,\"status\":\"$st7\",\"bytes_out\":$sf7zz,\"bytes_in\":$multi_bytes}"
+        tfus=$(timed taskset -c "$mask" "$Z7ZIPPY" a -mlzma2:$DICT "$fus" "$MULTI_IN"/*) \
+          && stu=ok || stu=FAIL
+        sfus=$(need_bytes "$fus" 2>/dev/null || echo 0)
+        row "{\"corpus\":\"$mf\",\"kind\":\"encode_threadscal_us\",\"level\":$level,\"thread\":$t,\"ns\":$tfus,\"status\":\"$stu\",\"bytes_out\":$sfus,\"bytes_in\":$multi_bytes}"
+        echo "    [t=$t] 7zz=$tf7zz ns ($st7)  us=$tfus ns ($stu)"
+    done
+    # decode + interop on the full-width configs (one row each).
+    mb=$THREADS
+    t_d7zz=$(timed taskset -c "0-$((mb-1))" "$ZZ" t -mmt=$mb "$f7zz") && st=ok || st=FAIL
+    row "{\"corpus\":\"$mf\",\"kind\":\"decode_threadscal_7zz\",\"level\":$level,\"thread\":$mb,\"ns\":$t_d7zz,\"status\":\"$st\",\"bytes_out\":$multi_bytes,\"bytes_in\":$sf7zz}"
+    t_dus=$(timed taskset -c "0-$((mb-1))" "$Z7ZIPPY" t "$fus") && st=ok || st=FAIL
+    row "{\"corpus\":\"$mf\",\"kind\":\"decode_threadscal_us\",\"level\":$level,\"thread\":$mb,\"ns\":$t_dus,\"status\":\"$st\",\"bytes_out\":$multi_bytes,\"bytes_in\":$sfus}"
+    "$ZZ" t "$fus" >/dev/null 2>&1 && xc=ok || xc=FAIL
+    row "{\"corpus\":\"$mf\",\"kind\":\"cross_7zz_reads_us\",\"level\":$level,\"status\":\"$xc\"}"
+    "$Z7ZIPPY" t "$f7zz" >/dev/null 2>&1 && xc=ok || xc=FAIL
+    row "{\"corpus\":\"$mf\",\"kind\":\"cross_us_reads_7zz\",\"level\":$level,\"status\":\"$xc\"}"
+  else
+    echo "  [bundle skip] fewer than 4 staged members — no thread-scaling cell"
+  fi
+fi
+
 echo "census complete -> $JSONL"
