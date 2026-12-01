@@ -425,3 +425,47 @@ candidate-list-changing work, a different experiment family with its own
 ratio-band gating. Caveat recorded: gate cells were proxied through
 lazippy's persistent drive; xzippy re-runs owed before any future flip
 decision.
+
+## Solid archives: the fleet gap the thread cell exposed (fixed, #46)
+
+The thread cell's first clean-shape finding: `7zippy` could not read what
+`7zz a <dir>` writes by default — a **solid bundle** (one packed stream,
+several unpack streams, a directory entry). Two independent root causes:
+
+1. **Encoded-header EOF (the crash):** for `0x17` encoded headers 7zz
+   emits `MainStreamsInfo End` and stops — no second `End`. Our parser
+   demanded two; every stock `-mhcf=on` archive hit
+   `truncated input: expected 1 byte`, invisible to the battery because
+   our writer's plain-header shape never produced it.
+2. **SubStreamsInfo parsed but unused:** `read.rs` mapped file→folder 1:1
+   while 7zz packs N files per folder; `t` CRC'd a *directory* entry
+   against substream 0; multi-file extraction was hard-rejected.
+
+The fix (#46, gates: full battery **226/0** + the pinned 782-byte
+`solid_multi_lzma2.7z` fixture, `diff -r` clean against `7zz x` in both
+modes, writer shape unchanged) teaches the container parser the real
+substreams-info bookkeeping (`kNumUnpackStream`, last-stream size
+inference, empty-file/dir vectors) and wires `l`/`t`/`x`/`e` to
+file→substream slots. STATUS.md/AGENTS.md's "parser already accepts both
+shapes for reading" claim was corrected — it is true now, measured.
+
+## Census v10 — thread-scaling cell receipts (x86_64 runner, c570d1f)
+
+First committed thread-scaling receipts. Per-member rows: all OK,
+interop both directions, ratio 0.999, encode 1.07×, decode 1.21×. The
+fan-out cell (8 smallest members, 27.5 MB in → 11.9 MB archive), both
+engines capped per CPU count:
+
+| CPU count | encode 7zz (ms) | encode us (ms) | us/7zz |
+|---|---:|---:|---:|
+| 1 | 5,499 | 7,784 | 1.42 |
+| 2 | 3,792 | 6,652 | 1.75 |
+
+- decode bundled full-width: 7zz 390 ms vs us 612 ms (1.57×) — inflated
+  by the solid extraction path decoding the shared folder once **per
+  member**; folder-decode sharing is the named next slice and should
+  move the row well below 1× (4 sub-streams share one folder decode).
+- honest note: 2-CPU width is the runner ceiling; the dedicated aarch64
+  box carries the full 1–4 CPU curve in local receipts.
+
+Data: `data/census-v10-thread-cell.jsonl` + `data/env-v10-thread-cell.json`.
