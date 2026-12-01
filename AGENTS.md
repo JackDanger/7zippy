@@ -78,8 +78,9 @@ jumpzippy filters, deltazippy, gzippy 0.8 (deflate/deflate64), aes
 
 **Trade-off:** the archive writer emits one folder per file (Phase-1 shape)
 — simple, single-pass, byte-exact for the oracle / gives up solid archives
-and multi-stream packing for now; the parser already accepts both shapes
-for reading.
+and multi-stream packing for now; the reader handles both shapes (solid
+bundles route through SubStreamsInfo sub-stream bookkeeping, one folder per
+file through the legacy 1:1 path).
 
 ## Build, Run, Verify
 

@@ -42,8 +42,12 @@ pub struct FileEntry {
     /// Modification timestamp as a Windows FILETIME
     /// (100-nanosecond ticks since 1601-01-01 00:00:00 UTC).
     pub mtime: Option<u64>,
-    /// Whether this entry represents an empty file.
+    /// Whether this entry carries no packed data: either an empty file or a
+    /// directory entry. Distinguish via `is_dir`.
     pub is_empty: bool,
+    /// Whether this entry represents a directory (an empty-stream item without
+    /// the empty-file bit). Only meaningful when `is_empty` is true.
+    pub is_dir: bool,
     /// Whether this is an anti-item (used for incremental archive updates).
     pub is_anti: bool,
     /// Windows file attributes, if recorded.
@@ -62,6 +66,52 @@ pub struct Header {
     pub packed_streams: Option<PackedStreams>,
     /// One entry per logical file stored in the archive.
     pub files: Vec<FileEntry>,
+}
+
+impl Header {
+    /// Map each file entry to the flat sub-stream index it is fed by.
+    ///
+    /// Real folders commonly carry several files ("solid" packing): the
+    /// unpacked data of folder *k* is split into `num_unpack_streams[k]`
+    /// sub-streams, flattened folder-major into the sub-stream table. File
+    /// entries without packed data (directories, empty files, anti-items)
+    /// claim no sub-stream; every other entry consumes the next slot in file
+    /// order.
+    ///
+    /// Returns one `Option<usize>` per file entry: `None` for entries with no
+    /// stream, `Some(slot)` otherwise. Errors when the header declares fewer
+    /// sub-streams than there are files that want one (or vice versa — the
+    /// 7z format requires the two counts to match exactly).
+    pub fn file_substream_slots(&self) -> SevenZippyResult<Vec<Option<usize>>> {
+        let total_streams = self
+            .main_streams
+            .as_ref()
+            .map(|ms| {
+                ms.num_unpack_streams
+                    .iter()
+                    .map(|&n| n as usize)
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+
+        let mut slots: Vec<Option<usize>> = Vec::with_capacity(self.files.len());
+        let mut next = 0usize;
+        for entry in &self.files {
+            if entry.is_empty || entry.is_anti {
+                slots.push(None);
+            } else {
+                slots.push(Some(next));
+                next += 1;
+            }
+        }
+        if next != total_streams {
+            return Err(SevenZippyError::invalid_header(format!(
+                "{next} file entries claim packed sub-streams, but the header describes \
+                 {total_streams} sub-streams"
+            )));
+        }
+        Ok(slots)
+    }
 }
 
 // ── Top-level header parser ───────────────────────────────────────────────────
@@ -280,26 +330,29 @@ fn parse_sub_streams_info(
             }
             PropertyId::Size => {
                 // Sizes for sub-streams that are not the last in their folder
-                // (the last one's size is inferred).
+                // (the last one's size is inferred: folder main output size
+                // minus the sum of the declared ones).
                 us.unpack_stream_sizes.clear();
                 for (fi, &n_sub) in us.num_unpack_streams.iter().enumerate() {
-                    // The last sub-stream size in each folder is inferred from
-                    // the folder's total unpack size.
+                    let n_sub = n_sub as usize;
+                    let folder_total = us.folders[fi].main_output_size().ok_or_else(|| {
+                        SevenZippyError::invalid_header(format!(
+                            "folder {fi} has no unpack size for sub-stream accounting"
+                        ))
+                    })?;
+                    let mut declared: u64 = 0;
                     for si in 0..n_sub {
-                        if si < n_sub - 1 {
-                            us.unpack_stream_sizes.push(read_uint64(input)?);
+                        if si + 1 < n_sub {
+                            let s = read_uint64(input)?;
+                            declared += s;
+                            us.unpack_stream_sizes.push(s);
+                        } else if folder_total >= declared {
+                            us.unpack_stream_sizes.push(folder_total - declared);
                         } else {
-                            // Infer: folder_unpack - sum_of_earlier
-                            let folder_total =
-                                us.folders[fi].unpack_sizes.last().copied().unwrap_or(0);
-                            let already: u64 = us
-                                .unpack_stream_sizes
-                                .iter()
-                                .rev()
-                                .take((n_sub - 1) as usize)
-                                .sum();
-                            us.unpack_stream_sizes
-                                .push(folder_total.saturating_sub(already));
+                            return Err(SevenZippyError::invalid_header(format!(
+                                "folder {fi}: declared sub-stream sizes total {declared} \
+                                 exceed the folder unpack size {folder_total}"
+                            )));
                         }
                     }
                 }
@@ -328,6 +381,19 @@ fn parse_sub_streams_info(
         }
     }
 
+    // kNumUnpackStream with a count > 1 requires the Size property so the
+    // sub-stream boundaries are known; without it the pieces can't be split.
+    let multi_without_sizes = us
+        .num_unpack_streams
+        .iter()
+        .any(|&n| n > 1 && us.unpack_stream_sizes.is_empty());
+    if multi_without_sizes {
+        return Err(SevenZippyError::invalid_header(
+            "SubStreamsInfo declares multiple unpack streams in a folder but carries no Size \
+             property",
+        ));
+    }
+
     Ok(us)
 }
 
@@ -336,6 +402,11 @@ fn parse_sub_streams_info(
 fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
     let num_files = read_uint64(input)? as usize;
     let mut entries: Vec<FileEntry> = (0..num_files).map(|_| FileEntry::default()).collect();
+    // The EmptyFile bit vector runs over the empty-stream entries (i.e. the
+    // entries with `is_empty`), in index order. Encoders write EmptyStream
+    // first (properties are stored in increasing ID order), so the count is
+    // known here; the bits are resolved against `is_empty` after the loop.
+    let mut empty_file_bits: Option<Vec<bool>> = None;
 
     loop {
         let prop_byte = read_u8(input)?;
@@ -395,9 +466,13 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
             }
 
             PropertyId::EmptyFile => {
-                // Only meaningful for files flagged IsEmpty; skip for Phase C.
-                // (The bit vector is relative to empty-stream count, not total files.)
-                let _ = cur; // skip
+                // One bit per empty-stream entry (entries with `is_empty`), in
+                // index order: bit set = empty *file* (zero bytes); bit clear =
+                // directory entry.
+                let num_empty = entries.iter().filter(|e| e.is_empty).count();
+                let bv = read_bit_vector(&mut cur, num_empty)?;
+                let _ = cur; // any remaining bytes are padding
+                empty_file_bits = Some(bv);
             }
 
             PropertyId::Anti => {
@@ -498,6 +573,21 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
         }
     }
 
+    // Resolve directory vs empty-file for the empty-stream entries: a set bit
+    // in the EmptyFile vector marks a zero-byte *file*; a clear bit marks a
+    // directory entry. Without an EmptyFile property every empty-stream entry
+    // defaults to a directory (the 7z convention 7zz itself follows).
+    let mut k = 0usize;
+    for e in &mut entries {
+        if e.is_empty {
+            e.is_dir = match &empty_file_bits {
+                Some(bv) => k >= bv.len() || !bv[k],
+                None => true,
+            };
+            k += 1;
+        }
+    }
+
     Ok(entries)
 }
 
@@ -534,6 +624,12 @@ pub(crate) struct EncodedHeaderStreams {
 /// Parse the `0x17` block once the caller has consumed the 0x17 tag byte:
 /// `0x17 MainStreamsInfo End`.
 ///
+/// Note on the trailing `End`: 7zz's `ReadAndDecodePackedStreams` stops at the
+/// MainStreamsInfo `End` — that single `End` closes the whole `0x17` block, so
+/// readers must not demand a second one. When the encoder *did* emit a trailing
+/// `End` (one byte remains in the block), we consume it; an empty remainder is
+/// fine.
+///
 /// # Errors
 /// Returns [`SevenZippyError::InvalidHeader`] when the block is malformed
 /// or has more than one folder / no packed streams.
@@ -542,14 +638,16 @@ pub(crate) fn parse_encoded_header_streams(
 ) -> SevenZippyResult<EncodedHeaderStreams> {
     let (packed_streams, us) = parse_main_streams_info(input)?;
 
-    // Trailing End tag.
-    let end_tag = read_u8(input)?;
-    match PropertyId::from_u8(end_tag)? {
-        PropertyId::End => {}
-        other => {
-            return Err(SevenZippyError::invalid_header(format!(
-                "encoded header has trailing tag {other:?}"
-            )));
+    // Trailing End tag (optional — see doc above). When present it must be 0x00.
+    if !input.is_empty() {
+        let end_tag = read_u8(input)?;
+        match PropertyId::from_u8(end_tag)? {
+            PropertyId::End => {}
+            other => {
+                return Err(SevenZippyError::invalid_header(format!(
+                    "encoded header has trailing tag {other:?}"
+                )));
+            }
         }
     }
 

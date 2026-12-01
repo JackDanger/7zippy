@@ -33,6 +33,34 @@ pub struct Bond {
 /// block.
 pub type UnpackSize = u64;
 
+// ── Folder methods ────────────────────────────────────────────────────────────
+
+impl Folder {
+    /// Size of the folder's main output — the unpack-size stored for the coder
+    /// output stream that no other coder consumes (the folder's final decoded
+    /// data). Single-output folders return their only size; chains return the
+    /// size of the unbonded output. Sub-stream accounting (the "last sub-stream
+    /// size is inferred" rule) is anchored on this value.
+    pub fn main_output_size(&self) -> Option<u64> {
+        let num_out: usize = self.coders.iter().map(|c| c.num_out_streams as usize).sum();
+        if self.unpack_sizes.is_empty() {
+            return None;
+        }
+        if num_out <= 1 {
+            // Single output stream (Copy, LZMA, LZMA2, …).
+            return self.unpack_sizes.first().copied();
+        }
+        let bonded_outs: Vec<u64> = self.bonds.iter().map(|b| b.out_index).collect();
+        let main_idx = (0..num_out as u64)
+            .find(|i| !bonded_outs.contains(i))
+            .unwrap_or(0);
+        self.unpack_sizes
+            .get(main_idx as usize)
+            .copied()
+            .or_else(|| self.unpack_sizes.last().copied())
+    }
+}
+
 // ── Folder ───────────────────────────────────────────────────────────────────
 
 /// A self-contained decompression unit containing one or more coders.
