@@ -537,3 +537,26 @@ re-run at main `ff3176` with the full-parallelism batch decode:
 - geomeans: ratio 0.994 / encode 1.32× / decode 1.36×.
 
 Data: `data/census-v13-box-post-fix.jsonl` + `data/env-v13-box-post-fix.json`.
+
+## PGO tier (perf/pgo-decode, record-not-land)
+
+Rustc 1.100 profile-use PGO, trained on ~2.5 min of real decode traffic
+(the census bundle ×60, per-member cells, a bench-shaped profile; 182
+profraws merged with rustup's matching llvm-tools):
+
+- Engine bench: native **+1.9%** (6.0775 → 5.9600 ms mean, bands
+  disjoint, noise floors 0.53%/0.29%; wrapper control +0.66% drift) —
+  ~105.3 → ~107.2 MiB/s.
+- End-to-end bundle decode −2.2% (0.278 → 0.272 s) at identical outputs
+  (`diff -r` clean); zero stale-profile warnings; merged .profdata kept
+  at /tmp/pgo-data/merged.profdata.
+- Decision: control-stable but an order below the +5% bar — recorded,
+  not landed. With the LTO-tier receipt (profile-tier.md), codegen and
+  profile-layout levers are measured out for this decoder; the residual
+  ~10% wrapper gap sits in body-level codegen, and the wrapper's
+  two-level literal-decoder boundary vs our inline monolith was measured
+  dead earlier — PGO was optimized with the compiler's own thresholds,
+  so the decay to asm is the only remaining named lever.
+
+Instrument + reproduction commands live in the unpushed
+`perf/pgo-decode` branch receipt (NOTES.md `/tmp/h2-pgo`).
