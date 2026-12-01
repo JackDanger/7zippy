@@ -180,3 +180,23 @@ fixes riding through, the same 30-cell / 64 MB census at matched `-md=1m -mx=5`:
 
 The census decode bar (matching 7zz throughput) still needs the engine-tier
 decode work; the receipt's rows are the instrument for it.
+
+## Decode-parity attribution receipt (decode-attr, commit 1f92693)
+
+The decode bench gap (native vs wrapper, identical equations) was attributed
+with exact per-class counters + whitebox taps (`examples/decode_attr.rs`,
+feature `decode-attr`, merged into lazippy main):
+
+- 86% of all range-coder bits are the normal-literal tree walk (1,038,984 of
+  1,205,509 bits on the bench sample); is_match bits 11%; everything else ≤3%.
+- The only measurable shape delta is ~0.22 ns/bit on the literal chain
+  (≈40% of the wall gap); every bookkeeping site measured ≤3%.
+- Register-cursor output writers measured +9–22% WORSE (Vec-resident len
+  removal hurts — the epilogue is off the critical path) — recorded so it is
+  never re-attempted blind.
+- Honest verdict: the remaining decode gap sits in the rc bit-loop codegen
+  texture; levers are (a) adopting the wrapper's complete literal-loop
+  decision structure, (b) rc/asm boundary work, or (c) at-silence parity via
+  the wrapper path with the native engine's other wins intact.
+
+Instrument: `cargo run --release --example decode_attr --features decode-attr`.
