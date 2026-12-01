@@ -599,7 +599,5 @@ Instrument used for the lane census cross-check: the in-tree
 `examples/decode_attr.rs` reproduces every counter on a bit-exact
 decode.
 
-<<<<<<< HEAD
-=======
 
->>>>>>> origin/main
+
