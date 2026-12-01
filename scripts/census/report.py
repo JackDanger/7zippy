@@ -77,6 +77,14 @@ def main() -> int:
         if kind.startswith("cross_"):
             if r["status"] != "ok":
                 failures.append(f"{mem} cross-check {kind} FAILED")
+    # Thread-only members (the fan-out cell) have no per-member cells; keep
+    # them out of the main table (their story lives in the scaling section).
+    bundle_mems = {
+        mem for mem, c in cells.items()
+        if mem.startswith("fanout/")
+    }
+    for mem in bundle_mems:
+        cells.pop(mem, None)
     for mem, c in cells.items():
         c["ok"] = all(
             k in c for k in ("c7", "cu", "du", "d7")
