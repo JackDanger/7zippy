@@ -168,3 +168,15 @@ From the census CI job on an Intel Xeon Platinum 8573C (x86_64, 4 cores):
   census job both pass on the same commit.
 
 Data: `data/census-v5-x86_64.jsonl` + `env-v5-x86_64.json`.
+
+## Census v6 — final sprint baseline (all decode-axis lands)
+
+With lazippy decode-v3 (literal rows slice + asm lanes) and xzippy's interop
+fixes riding through, the same 30-cell / 64 MB census at matched `-md=1m -mx=5`:
+
+- 30/30 cells OK, interop both directions, **zero failures** (data: `census-v6-final.jsonl`).
+- geomeans: **ratio 0.977, encode 1.39× (slightly better than v4's 1.42 —
+  the encode-side moves upstream), decode 1.41×** (v4: 1.43).
+
+The census decode bar (matching 7zz throughput) still needs the engine-tier
+decode work; the receipt's rows are the instrument for it.
