@@ -311,3 +311,34 @@ tests), asm differential 3/3, xzippy child suite 57/0, 7zz oracle battery
 
 Branch kept unpushed (`ee7f231` in /tmp/h2-dict-bulk; NOTES.md/body.md
 hold the full record).
+
+## RC byte-source experiment (perf/rc-byte-source, not landed)
+
+The last named structural lever, measured identically: our `RangeDecoder`
+dropped the borrowed-slice byte source for the wrapper's buffered shape —
+an owned `buf: Vec<u8>` + `limit`, refilled by the wrapped
+`RangeDecoderBuffer::prepare` bulk-read (mirroring 0.16.5 exactly; the
+reference's bench path turns out to have **no** buffer at all — its LZMA
+reader reads a byte at a time from the stream). Past-end still serves
+zeros (the wrapper's 1-serving deliberately not adopted), `consumed()`
+keeps its exact public count, the aarch64/x86 asm fast paths held their
+differential gates — the port even surfaced a real (pre-existing) hazard:
+a 5-byte degenerate stream would underflow the owned buffer in the asm
+clamp; fixed with a ≥1-byte pad + clamp/serve-mask split.
+
+- Gates: 72/0 in-crate, `direct_bits` differential 3/0 incl. the
+  degenerate-padded-zeros case, fmt/clippy/decode-attr clean, 7zz oracle
+  full battery 217/0 (frozen at 5108a0f).
+- Bench (3+3, control ≤0.05%/pair): native −0.72%/−0.25%/−0.83% time,
+  mean **+0.60%**, base/port bands disjoint — real but tiny; port pays a
+  whole-stream alloc+copy and still edges ahead slightly.
+- Decision: dead. The cheap structural family is exhausted — literal-loop
+  shape −4.7%, dict/out write shape +0.45%, rc byte source +0.60% — none
+  explains the ~10% wrapper gap. Remaining candidates, in order: the
+  wrapper's call-boundary/inlining pattern (its non-inlined
+  two-level `LiteralDecoder::decode` vs our `#[inline(always)]`
+  monolith), then explicit differential-gated asm on the probability-bit
+  lane, then profile-guided/LTO-tier effects on the census binary.
+
+Branch kept unpushed (`8c08d89` in /tmp/h2-rc-byte; NOTES.md/body.md hold
+the record).
