@@ -40,10 +40,20 @@ def main() -> int:
         env = json.loads(envpath.read_text())
 
     cells: dict[str, dict] = defaultdict(dict)
+    enc_scal: dict[int, dict[str, dict]] = defaultdict(dict)
+    dec_scal: dict[int, dict[str, dict]] = defaultdict(dict)
     failures: list[str] = []
     for r in rows:
         mem = r["corpus"]
         kind = r.get("kind")
+        if kind and "_threadscal_" in kind:
+            if r.get("status") != "ok":
+                failures.append(f"{mem} {kind} returned status={r.get('status')}")
+                continue
+            engine = "us" if kind.endswith("_us") else "7zz"
+            target = enc_scal if kind.startswith("encode_") else dec_scal
+            target[r.get("thread", 0)][engine] = r
+            continue
         c = cells[mem]
         if r.get("status") != "ok":
             failures.append(f"{mem} {kind} returned status={r.get('status')}")
@@ -123,6 +133,29 @@ def main() -> int:
             lines.append(f"- {f}")
         if len(failures) > 25:
             lines.append(f"- … and {len(failures) - 25} more")
+        lines.append("")
+
+    thread_sets = [t for t in sorted(enc_scal) if enc_scal[t].get("7zz") and enc_scal[t].get("us")]
+    if len(thread_sets) >= 2:
+        lines.append("**Thread-scaling (multi-file fan-out cell):**")
+        lines.append("")
+        lines.append("| CPU count | encode 7zz (ms) | encode us (ms) | us/7zz |")
+        lines.append("|---:|---:|---:|---:|")
+        for t in thread_sets:
+            m7 = enc_scal[t]["7zz"]["ns"] / 1e6
+            mu = enc_scal[t]["us"]["ns"] / 1e6
+            lines.append(f"| {t} | {m7:,.0f} | {mu:,.0f} | {mu / m7:.2f} |")
+        full = thread_sets[-1]
+        if full in dec_scal and dec_scal[full].get("7zz") and dec_scal[full].get("us"):
+            m7 = dec_scal[full]["7zz"]["ns"] / 1e6
+            mu = dec_scal[full]["us"]["ns"] / 1e6
+            in_b = enc_scal[full]["7zz"].get("bytes_in") or 0
+            arc_b = enc_scal[full]["7zz"].get("bytes_out") or 0
+            lines.append("")
+            lines.append(
+                f"- decode (max {full} CPUs): 7zz {m7:,.0f} ms vs us {mu:,.0f} ms "
+                f"({mu / m7:.2f}x); bundle: {in_b / MB:,.1f} MB in, {arc_b / MB:,.1f} MB 7zz archive"
+            )
         lines.append("")
 
     print("\n".join(lines))
