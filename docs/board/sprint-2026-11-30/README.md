@@ -498,6 +498,24 @@ The dedicated box's fan-out receipt (8 smallest members, 27.5 MB in →
   here; both rows now have receipts pointing at exactly what to fix.
 
 Data: `data/census-v11-box-thread-curve.jsonl` + `data/env-v11-box-thread-curve.json`.
+
+## Census v12 — bundled decode reaches parity on the runner thread cell
+
+Post-#50 (t uses full parallelism + largest-first folder claim + the
+zero-copy whole-folder member fast path), the x86_64 runner receipt at
+main `ff3176`:
+
+- **Bundled decode 1.00× of 7zz** (388 ms vs 389 ms at 2 CPUs) — the
+  thread axis's decode row matches on the runner shape; the remaining
+  per-engine gap lives in the decode-engine tier itself (per-member
+  rows 1.18–1.26× here).
+- encode fan-out rows improved too (us/7zz 1.34×→1.53× at 1→2 CPUs,
+  from 1.42×/1.75× in v10).
+- Per-member rows all OK, interop both directions, ratio 0.999,
+  encode geomean 0.85× (faster than 7zz).
+
+Data: `data/census-v12-par-extract.jsonl` + `data/env-v12-par-extract.json`.
+
 ## Census v13 — aarch64 box, bundled curve after the #50 fix
 
 Same flow as v11 (same bundle, taskset 1..4, member cap 9 MB, 12/12 OK),
