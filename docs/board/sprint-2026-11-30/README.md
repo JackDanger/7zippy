@@ -574,3 +574,19 @@ Instrument used for the lane census cross-check: the in-tree
 decode.
 
 
+
+## Census v14 — bundled decode faster than 7zz on the runner thread cell
+
+First post-#56 run (chunk-parallel cell live, main `a963e3`, EPYC 9V74,
+2-CPU ceiling): **bundled decode 0.94× of 7zz** (315 ms vs 336 ms) — the
+thread cell's decode row is now faster, not just matched (v12: 1.00×).
+Per-member rows all OK, interop both directions, ratio 0.999,
+encode geomean 0.85×.
+
+Thread cell: encode us/7zz 1.37× (1 CPU) / 1.66× (2 CPUs). The 2-CPU row
+absorbs the probe's flagged oversubscription residue inside the CLI shape
+(2 file-workers × 2 chunk-threads on 2 cores); a shared worker budget
+between the CLI's file fan-out and the chunk fan-out is the named
+production follow-up (xzippy #11 residue list).
+
+Data: `data/census-v14-par-cell.jsonl` + `data/env-v14-par-cell.json`.
