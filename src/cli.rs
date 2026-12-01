@@ -249,6 +249,27 @@ fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
 
 // ── a ────────────────────────────────────────────────────────────────────────
 
+/// Chunk-parallel threads requested via xzippy's `XZIPPY_PAR_THREADS`
+/// (values ≤ 1 mean the per-file encode is single-threaded, so the fan-out
+/// owns the whole budget).
+fn par_env_threads() -> Option<usize> {
+    std::env::var("XZIPPY_PAR_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 1)
+}
+
+/// How many parallel file jobs the encode fan-out should keep in flight.
+/// When the per-file encodes themselves thread (chunk-parallel route),
+/// each one owns `par_threads` cores, so this fan-out shares the CPU
+/// budget with them instead of multiplying on top of it.
+fn encode_worker_count(files: usize, cpus: usize, par_threads: Option<usize>) -> usize {
+    match par_threads {
+        Some(par) => files.min(cpus.div_ceil(par)),
+        None => files.min(cpus),
+    }
+}
+
 fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, String> {
     use std::thread;
 
@@ -270,10 +291,15 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
     // Encode in parallel — one folder per file makes each file an
     // independent encode job, so a plain scoped fan-out over the inputs
     // scales with the machine (deterministic result order regardless of
-    // thread scheduling).
-    let worker_count = files
-        .len()
-        .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    // thread scheduling). When the chunk-parallel encode route is
+    // engaged (xzippy's XZIPPY_PAR_THREADS), each file encode spawns its
+    // own threads, so this fan-out shares the CPU budget with it instead
+    // of multiplying on top of it.
+    let worker_count = encode_worker_count(
+        files.len(),
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+        par_env_threads(),
+    );
     let per_worker = files.len().div_ceil(worker_count);
 
     let chunks = (0..files.len())
@@ -965,6 +991,29 @@ mod tests {
         assert_eq!(parse_dict_size("256K").unwrap(), 262_144);
         assert!(parse_dict_size("wow").is_err());
         assert!(parse_dict_size("999999999999g").is_err());
+    }
+
+    // ── Encode worker-budget coordination ───────────────────────────────────
+
+    #[test]
+    fn encode_worker_count_without_par_owns_the_budget() {
+        // Knob off: fan-out takes min(files, cpus) as before.
+        assert_eq!(encode_worker_count(8, 4, None), 4);
+        assert_eq!(encode_worker_count(3, 4, None), 3);
+        assert_eq!(encode_worker_count(8, 2, None), 2);
+    }
+
+    #[test]
+    fn encode_worker_count_shares_budget_with_par_threads() {
+        // Chunk-parallel on: each file encode owns `par` cores, so the
+        // fan-out keeps only ceil(cpus/par) jobs in flight.
+        assert_eq!(encode_worker_count(8, 4, Some(4)), 1);
+        assert_eq!(encode_worker_count(8, 4, Some(2)), 2);
+        // Fewer files than jobs: never conservative beyond file count.
+        assert_eq!(encode_worker_count(1, 4, Some(2)), 1);
+        // Degenerate budgets stay valid (division rounding up).
+        assert_eq!(encode_worker_count(8, 1, Some(4)), 1);
+        assert_eq!(encode_worker_count(8, 3, Some(2)), 2);
     }
 
     #[test]
