@@ -241,77 +241,168 @@ impl<'a> ArchiveReader<'a> {
 
     /// Extract all files, returning `(name, bytes)` pairs.
     ///
-    /// Our writer stores one folder per file, so files are independent decode
-    /// jobs; `extract_all_parallel_with_threads` fans the decodes out over a
-    /// scoped worker pool and reassembles results in file order. For solid
-    /// archives (several files in one folder) each job decodes the owning
-    /// folder and slices out its sub-stream, so the folder is decoded once per
-    /// file — correctness first; folder-level decode sharing is a later item.
+    /// Every folder is decoded **at most once** per call: files fed by the
+    /// same folder (a solid bundle) share one decode and slice their
+    /// sub-stream byte ranges out of the cached output — byte-for-byte what
+    /// per-file [`extract`](Self::extract) calls return, without the
+    /// redundant re-decodes. A job's folder output is held only while its own
+    /// members are being sliced. Entries without packed data (directories,
+    /// empty files) yield empty bytes under their recorded name.
+    pub fn extract_all(&self) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        self.extract_all_grouped(None, 1)
+    }
+
+    /// [`extract_all`](Self::extract_all) fanned out over `threads` workers
+    /// (one decode job per folder, results reassembled in file order).
     pub fn extract_all_parallel_with_threads(
         &self,
+        threads: usize,
+    ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        self.extract_all_grouped(None, threads)
+    }
+
+    /// [`extract_all`](Self::extract_all) with the password routed through
+    /// AES folder decryption (non-encrypted folders decode plain).
+    #[cfg(feature = "aes")]
+    pub fn extract_all_with_password(
+        &self,
+        password: &str,
+    ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        self.extract_all_grouped(Some(password), 1)
+    }
+
+    /// [`extract_all_with_password`](Self::extract_all_with_password) fanned
+    /// out over `threads` workers.
+    #[cfg(feature = "aes")]
+    pub fn extract_all_parallel_with_password_and_threads(
+        &self,
+        password: &str,
+        threads: usize,
+    ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        self.extract_all_grouped(Some(password), threads)
+    }
+
+    /// Grouped whole-archive extraction core: files are folded into one
+    /// decode job per owning folder, each job decodes its folder once and
+    /// slices every member's sub-stream range out of the cached output.
+    fn extract_all_grouped(
+        &self,
+        password: Option<&str>,
         threads: usize,
     ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
         let file_count = self.archive.file_count();
         if file_count == 0 {
             return Ok(Vec::new());
         }
-        let workers = threads
-            .max(1)
-            .min(file_count)
-            .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let ms =
+            self.archive.header.main_streams.as_ref().ok_or_else(|| {
+                SevenZippyError::invalid_header("archive has no main-streams info")
+            })?;
+        let slots = self.archive.header.file_substream_slots()?;
 
-        let per_worker = file_count.div_ceil(workers);
-        type SlotResult = Option<(String, Vec<u8>)>;
-        let mut slots: Vec<Option<SlotResult>> = (0..file_count).map(|_| None).collect();
-        std::thread::scope(|scope| {
+        // One decode job per folder; consecutive sub-streams of a folder fold
+        // into the same job (folders are consumed in order).
+        struct FolderJob {
+            folder_idx: usize,
+            /// `(file idx, offset, size)` per member file.
+            members: Vec<(usize, u64, u64)>,
+        }
+        let mut jobs: Vec<FolderJob> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let (folder_idx, offset) = ms.folder_offset_for_substream(*slot)?;
+            let size = ms.substream_size(*slot)?;
+            match jobs.last_mut() {
+                Some(job) if job.folder_idx == folder_idx => {
+                    job.members.push((idx, offset, size));
+                }
+                _ => jobs.push(FolderJob {
+                    folder_idx,
+                    members: vec![(idx, offset, size)],
+                }),
+            }
+        }
+
+        // Decode a job's folder once, then slice each member's range out.
+        let run_job = |job: &FolderJob| -> SevenZippyResult<Vec<(usize, String, Vec<u8>)>> {
+            let folder = ms.folders.get(job.folder_idx).ok_or_else(|| {
+                SevenZippyError::invalid_header(format!(
+                    "folder index {} out of range ({} folders)",
+                    job.folder_idx,
+                    ms.folders.len()
+                ))
+            })?;
+            let packed_refs = self.packed_slices_for_folder(folder, ms)?;
+            let decoded = decode_folder_route(folder, &packed_refs, password)?;
+            let mut out = Vec::with_capacity(job.members.len());
+            for &(idx, offset, size) in &job.members {
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+                let end = end as usize;
+                if decoded.len() < end {
+                    return Err(SevenZippyError::truncated(format!(
+                        "folder {} decoded to {} bytes but sub-stream {} needs \
+                         bytes {offset}..{end}",
+                        job.folder_idx,
+                        decoded.len(),
+                        idx
+                    )));
+                }
+                out.push((
+                    idx,
+                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    decoded[offset as usize..end].to_vec(),
+                ));
+            }
+            Ok(out)
+        };
+
+        let workers = threads.max(1).min(jobs.len().max(1));
+        let chunks = std::thread::scope(|scope| {
+            let per_worker = jobs.len().div_ceil(workers);
             let mut handles = Vec::new();
-            for chunk_start in (0..file_count).step_by(per_worker) {
-                let chunk_end = (chunk_start + per_worker).min(file_count);
+            for chunk_start in (0..jobs.len()).step_by(per_worker) {
+                let chunk = &jobs[chunk_start..(chunk_start + per_worker).min(jobs.len())];
                 handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk_end - chunk_start);
-                    for idx in chunk_start..chunk_end {
-                        let outcome = (|| {
-                            let name = self.archive.file_name(idx).unwrap_or("").to_string();
-                            let bytes = self.extract(idx)?;
-                            Ok((name, bytes))
-                        })();
-                        out.push((idx, outcome));
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for job in chunk {
+                        // Errors ride along per job; chunk order below
+                        // surfaces the first (file-order) failure.
+                        match run_job(job) {
+                            Ok(members) => out.push(Ok(members)),
+                            Err(e) => out.push(Err(e)),
+                        }
                     }
                     out
                 }));
             }
-            /// Per-thread result chunks: file index, decode outcome.
-            type ChunkResults = Vec<(usize, SevenZippyResult<(String, Vec<u8>)>)>;
-            let mut joined: Vec<ChunkResults> = Vec::with_capacity(handles.len());
+            let mut joined = Vec::with_capacity(handles.len());
             for handle in handles {
                 joined.push(handle.join().unwrap_or_else(|panicked| {
                     panic!("decode thread crashed: {panicked:?}");
                 }));
             }
-            for chunk in joined {
-                for (idx, outcome) in chunk.into_iter() {
-                    match outcome {
-                        Ok(pair) => slots[idx] = Some(Some(pair)),
-                        Err(e) => {
-                            // Any decode failure aborts the whole extraction
-                            // with the original error.
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            Ok(())
+            Ok::<_, SevenZippyError>(joined)
         })?;
 
-        let mut out = Vec::with_capacity(file_count);
-        for slot in slots {
-            match slot {
-                Some(Some(pair)) => out.push(pair),
-                _ => {
-                    return Err(SevenZippyError::invalid_argument(
-                        "a file was never decoded",
-                    ))
+        let mut slots: Vec<Option<(String, Vec<u8>)>> = (0..file_count).map(|_| None).collect();
+        for chunk in chunks {
+            for outcome in chunk {
+                for (idx, name, bytes) in outcome? {
+                    slots[idx] = Some((name, bytes));
                 }
+            }
+        }
+
+        let mut out = Vec::with_capacity(file_count);
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Some(pair) => out.push(pair),
+                None => out.push((
+                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    Vec::new(),
+                )),
             }
         }
         Ok(out)
@@ -393,6 +484,24 @@ impl<'a> ArchiveReader<'a> {
     }
 }
 
+/// Folder-decode dispatch shared by the batch extract routes: a password run
+/// routes through the password decoder (which decodes non-AES folders plain,
+/// same as `decode_folder_with_password`); without the `aes` feature a
+/// password against an encrypted folder returns the missing-coder error.
+fn decode_folder_route(
+    folder: &container::Folder,
+    packed_refs: &[&[u8]],
+    password: Option<&str>,
+) -> SevenZippyResult<Vec<u8>> {
+    match password {
+        #[cfg(feature = "aes")]
+        Some(password) => pipeline::decode_folder_with_password(folder, packed_refs, password),
+        #[cfg(not(feature = "aes"))]
+        Some(_) => Err(SevenZippyError::missing_coder("AES+SHA-256")),
+        None => pipeline::decode_folder(folder, packed_refs),
+    }
+}
+
 /// Decode an `0x17 EncodedHeader`'s embedded folder — the callback the
 /// container parser invokes through [`Archive::parse`]/[`Archive::from_vec`].
 ///
@@ -450,5 +559,65 @@ mod tests {
         let archive = Archive::parse(&bytes).unwrap();
         let result = archive.reader().extract(1); // only 1 file (index 0)
         assert!(result.is_err());
+    }
+
+    // ── Folder-shared batch decode ────────────────────────────────────────
+
+    /// Batch extraction decodes a solid bundle's shared folder exactly once:
+    /// the committed solid fixture holds one folder whose output feeds three
+    /// data files, so `extract_all` counts 1 decode while per-file extracts
+    /// count one decode per member. Batch output must stay byte-identical to
+    /// the per-file route.
+    #[test]
+    fn extract_all_decodes_each_solid_folder_once() {
+        let path = fixture_path("solid_multi_lzma2.7z");
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+        let archive = Archive::parse(&bytes).unwrap();
+        assert_eq!(archive.file_count(), 5);
+
+        pipeline::decode_tap::reset(); // ignore any decode done while parsing
+        let batch = archive.reader().extract_all().unwrap();
+        assert_eq!(batch.len(), 5);
+        assert_eq!(
+            pipeline::decode_tap::count(),
+            1,
+            "solid bundle: one folder decode for all member files"
+        );
+
+        pipeline::decode_tap::reset();
+        for (idx, (_, batch_bytes)) in batch.iter().enumerate() {
+            let per_file = archive.reader().extract(idx).unwrap();
+            assert_eq!(
+                &per_file, batch_bytes,
+                "file {idx} byte-exact vs per-file extract"
+            );
+        }
+        assert_eq!(
+            pipeline::decode_tap::count(),
+            3,
+            "per-file extracts decode the owning folder once per member"
+        );
+    }
+
+    /// The parallel batch route decodes each folder once too, regardless of
+    /// worker count.
+    #[test]
+    fn extract_all_parallel_also_decodes_each_folder_once() {
+        let path = fixture_path("solid_multi_lzma2.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::parse(&bytes).unwrap();
+
+        pipeline::decode_tap::reset();
+        let parallel = archive
+            .reader()
+            .extract_all_parallel_with_threads(4)
+            .unwrap();
+        assert_eq!(parallel.len(), 5);
+        assert_eq!(
+            pipeline::decode_tap::count(),
+            1,
+            "parallel fan-out: one folder decode for all member files"
+        );
     }
 }

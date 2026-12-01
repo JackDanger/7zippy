@@ -36,6 +36,27 @@ use crate::container::crc::crc32;
 use crate::container::{Coder as CoderMeta, Folder, MethodId};
 use crate::error::{SevenZippyError, SevenZippyResult};
 
+/// Test-only tap counting folder decodes (see the decode-count tests in
+/// src/read.rs). Compiled nowhere outside `cargo test`.
+#[cfg(test)]
+pub(crate) mod decode_tap {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FOLDER_DECODES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn bump() {
+        FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn count() -> usize {
+        FOLDER_DECODES.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        FOLDER_DECODES.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Decode one folder's packed bytes through its coder pipeline, producing
 /// the final unpacked stream.
 ///
@@ -47,6 +68,9 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 /// For AES-encrypted folders, use [`decode_folder_with_password`] instead;
 /// this function returns `SevenZippyError::EncryptedContent` for such folders.
 pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
+    #[cfg(test)]
+    decode_tap::bump();
+
     // ── AES-encrypted folder ─────────────────────────────────────────────────
     #[cfg(feature = "aes")]
     if aes_folder::has_aes_coder(folder) {

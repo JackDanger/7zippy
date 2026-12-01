@@ -515,28 +515,15 @@ fn cmd_extract(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let count = a.file_count();
-
-    // Fan the decode out across cores when there is real work to overlap
-    // (several single-file folders) and no password to thread through; each
-    // file is an independent decode job (a solid bundle's shared folder is
-    // decoded once per member).
-    let pairs = if password.is_none() && count > 1 {
-        a.reader()
-            .extract_all_parallel_with_threads(
-                std::thread::available_parallelism().map_or(1, |n| n.get()),
-            )
-            .map_err(|e| e.to_string())?
-    } else {
-        (0..count)
-            .map(|i| {
-                let stored = a.file_name(i).unwrap_or("unnamed").to_owned();
-                let content =
-                    extract_bytes(&a, i, password).map_err(|e| format!("{stored}: {e}"))?;
-                Ok((stored, content))
-            })
-            .collect::<Result<Vec<_>, String>>()?
-    };
+    // One decode per folder, fanned out across cores: each folder is decoded
+    // at most once per call and every member file slices its sub-stream
+    // range out of that decoded output. `x`/`e`/`t` all route through this.
+    let pairs = extract_batch(
+        &a,
+        password,
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    )
+    .map_err(|e| e.to_string())?;
 
     // Directory entries become directories (both full-path and flat — 7zz
     // creates them in flat mode too); everything else is file content
@@ -558,19 +545,27 @@ fn cmd_extract(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Extract file `idx`, routing encrypted folders to the password path.
+/// Extract every file through the shared folder-decode path.
 ///
-/// A password without the `aes` build feature returns a clear error.
-fn extract_bytes(a: &Archive, idx: usize, password: Option<&str>) -> SevenZippyResult<Vec<u8>> {
+/// Each folder is decoded at most once per call; encrypted folders route to
+/// the password decoder. Without the `aes` build feature a password run
+/// returns the same clear error the per-file path did.
+fn extract_batch(
+    a: &Archive,
+    password: Option<&str>,
+    threads: usize,
+) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
     match password {
-        None => a.reader().extract(idx),
-        Some(_pass) => {
+        None => a.reader().extract_all_parallel_with_threads(threads),
+        Some(pass) => {
             #[cfg(feature = "aes")]
             {
-                a.reader().extract_with_password(idx, _pass)
+                a.reader()
+                    .extract_all_parallel_with_password_and_threads(pass, threads)
             }
             #[cfg(not(feature = "aes"))]
             {
+                let _ = pass;
                 Err(SevenZippyError::missing_coder("AES+SHA-256"))
             }
         }
@@ -626,17 +621,20 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
         .map_err(|e| e.to_string())?;
 
     let count = a.file_count();
+
+    // Shared decode route (same path `x`/`e` use): one decode per folder,
+    // then CRC-verify each member's bytes against its sub-stream CRC.
+    let contents = extract_batch(&a, password, 1).map_err(|e| e.to_string())?;
     let mut failed = 0;
-    for i in 0..count {
-        let name = a.file_name(i).unwrap_or("unnamed").to_owned();
-        let content = extract_bytes(&a, i, password).map_err(|e| format!("{name}: {e}"))?;
+    for (i, (_, content)) in contents.iter().enumerate() {
+        let name = a.file_name(i).unwrap_or("unnamed");
         let expected = slots
             .get(i)
             .copied()
             .flatten()
             .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()));
         match expected {
-            Some(c) if crc32(&content) != c => {
+            Some(c) if crc32(content) != c => {
                 println!("  CRC FAILED: {name}");
                 failed += 1;
             }
