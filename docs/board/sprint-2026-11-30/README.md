@@ -200,3 +200,14 @@ feature `decode-attr`, merged into lazippy main):
   the wrapper path with the native engine's other wins intact.
 
 Instrument: `cargo run --release --example decode_attr --features decode-attr`.
+
+## Encode wire state (post priced tier, census v7 pending)
+
+- xzippy PR #9 wires the 7z-facing native encode route through the priced
+  parse tier at **census-shape ratio parity (0.9799× vs 7zz geomean on real
+  members)** — merged to xzippy main, feature-gated (`native-lzma2-encode`)
+  because the priced tier's wall cost is ~9× on the bench shape (lexicon:
+  depth-independent, so the fix lives in lazippy's parser internals).
+- The census production binary keeps the wrapper routes; receipts v1-v6
+  rows stand. When the priced parser's wall cost lands, the census flips
+  native and the encode rows move to parity in the same receipt.
