@@ -1,0 +1,22 @@
+name: Runner probe
+# One-shot probe (delete after diagnosing): which GitHub-hosted labels does
+# this host actually serve? Reports the runner OS/arch string per label.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  macos_latest:
+    runs-on: macos-latest
+    steps:
+      - run: uname -a
+  macos_13:
+    runs-on: macos-13
+    steps:
+      - run: uname -a
+  linux_arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: uname -a
