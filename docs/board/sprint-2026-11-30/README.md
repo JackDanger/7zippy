@@ -469,3 +469,32 @@ engines capped per CPU count:
   box carries the full 1–4 CPU curve in local receipts.
 
 Data: `data/census-v10-thread-cell.jsonl` + `data/env-v10-thread-cell.json`.
+
+## Census v11 — aarch64 box: the full 1–4 CPU thread curve (8bc4e74, post folder-sharing)
+
+The dedicated box's fan-out receipt (8 smallest members, 27.5 MB in →
+11.9 MB 7zz archive, both engines capped per CPU count, single-shot):
+
+| CPU count | encode 7zz (s) | encode us (s) | us/7zz |
+|---:|---:|---:|---:|
+| 1 | 7.76 | 10.16 | 1.31 |
+| 2 | 3.19 | 5.70 | 1.79 |
+| 3 | 3.10 | 5.34 | 1.72 |
+| 4 | 1.87 | 4.01 | 2.14 |
+
+- Per-member rows: 12/12 OK (9 MB member cap), geomeans ratio 0.994 /
+  encode 1.29× / decode 1.40× — consistent with the v6-era full receipt.
+- **Scaling shape, read honestly:** our encode wall improves 2.54× from
+  1→4 CPUs while 7zz improves 4.15× on the same bundle. Our fan-out is
+  one worker per file (one folder each), so 8 files × 4 threads flat-lines
+  worker efficiency and each file runs a single-threaded LZMA2 encode;
+  7zz's `-mmt` parallelizes inside every folder too. The gap between our
+  curve and 7zz's is the quantified margin for chunk-parallel single-file
+  encode (queued Phase-2 work; the receipt rows measure it directly).
+- Bundled decode at 4 CPUs: 7zz 156 ms vs us 616 ms (3.95×). Our writer
+  emits one folder per file (no folder-sharing redundancy on this shape),
+  so this row measures the CLI's parallel-extract overhead class — the
+  folder-sharing win from #48 lives on solid reads (5.9× there), not
+  here; both rows now have receipts pointing at exactly what to fix.
+
+Data: `data/census-v11-box-thread-curve.jsonl` + `data/env-v11-box-thread-curve.json`.
