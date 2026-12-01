@@ -25,12 +25,13 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use crate::container::crc::crc32;
 use crate::error::{SevenZippyError, SevenZippyResult};
 use crate::pipeline;
 use crate::pipeline::{Coder, CopyCoder};
-use crate::read::Archive;
+use crate::read::{debug_extract, Archive};
 use crate::ArchiveBuilder;
 
 const NAME: &str = "7zippy";
@@ -611,7 +612,10 @@ fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
 // ── t ────────────────────────────────────────────────────────────────────────
 
 fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
+    let debug = debug_extract();
+    let t_start = debug.then(Instant::now);
     let a = read_archive(archive)?;
+    let t_parse = t_start.map(|t| t.elapsed());
     let ms = a.header().main_streams.as_ref();
     // CRCs are per sub-stream (solid bundles share folders between files).
     let slot_crcs = ms.map(|m| &m.unpack_stream_crcs);
@@ -623,8 +627,16 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let count = a.file_count();
 
     // Shared decode route (same path `x`/`e` use): one decode per folder,
-    // then CRC-verify each member's bytes against its sub-stream CRC.
-    let contents = extract_batch(&a, password, 1).map_err(|e| e.to_string())?;
+    // fanned out over the machine's cores the same way `7zz -mmt` does, each
+    // member CRC-verified against its sub-stream CRC.
+    let contents = extract_batch(
+        &a,
+        password,
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    )
+    .map_err(|e| e.to_string())?;
+    let t_extract = t_start.map(|t| t.elapsed());
+    let crc_start = debug.then(Instant::now);
     let mut failed = 0;
     for (i, (_, content)) in contents.iter().enumerate() {
         let name = a.file_name(i).unwrap_or("unnamed");
@@ -640,6 +652,15 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             }
             _ => println!("  Ok: {name}"),
         }
+    }
+    if let Some(crc_t) = crc_start.map(|t| t.elapsed()) {
+        eprintln!(
+            "[test] read+parse {:.2} ms, extract {:.2} ms, crc {:.2} ms ({} MB)",
+            t_parse.unwrap().as_secs_f64() * 1e3,
+            (t_extract.unwrap() - t_parse.unwrap()).as_secs_f64() * 1e3,
+            crc_t.as_secs_f64() * 1e3,
+            contents.iter().map(|(_, c)| c.len()).sum::<usize>() / (1 << 20),
+        );
     }
     if failed > 0 {
         println!("\n{failed} of {count} file(s) failed CRC verification.");
