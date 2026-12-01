@@ -180,14 +180,11 @@ if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
   mkdir -p "$MULTI_IN"
   n_multi=0
   multi_bytes=0
-  collect | sort |
-  while IFS=$'\t' read -r corpus src; do
-    [ "$n_multi" -ge 8 ] && break
+  collect | sort | while IFS=$'\t' read -r corpus src; do
     [ -f "$src" ] || continue
-    sz=$(need_bytes "$src")
-    [ "$sz" -gt $((MAX_MB * 1024 * 1024)) ] && continue
+    printf '%s\t%s\n' "$(need_bytes "$src")" "$src"
+  done | sort -n | head -8 | while IFS=$'\t' read -r _sz src; do
     cp "$src" "$MULTI_IN/$(basename "$src")" 2>/dev/null || true
-    n_multi=$((n_multi + 1))
   done
   n_multi=$(ls "$MULTI_IN" 2>/dev/null | wc -l | tr -d ' ')
   if [ "$n_multi" -ge 4 ]; then
