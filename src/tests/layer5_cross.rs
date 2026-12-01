@@ -470,6 +470,156 @@ fn we_read_committed_bcj_fixture() {
     assert_slices_eq!(content, expected);
 }
 
+// ── Solid multi-file bundles (numUnpackStreams > 1) ──────────────────────────
+
+/// Rebuild the committed solid-multi fixture's file contents deterministically.
+/// Must stay in sync with the bytes `corpora/fixtures/archives/` was generated
+/// from (see the fixture's `7zz l -slt` CRCs asserted in layer1).
+fn solid_multi_fixture_contents() -> [Vec<u8>; 3] {
+    let alpha = {
+        let mut v = Vec::new();
+        for _ in 0..40 {
+            v.extend_from_slice(b"The quick brown fox jumps over the lazy dog. ");
+            v.extend_from_slice(b"Pack my box with five dozen liquor jugs. ");
+        }
+        v.truncate(648);
+        v
+    };
+    let beta: Vec<u8> = (0u32..4096).map(|i| (i % 256) as u8).collect();
+    let gamma: Vec<u8> = (0u32..2048).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+    [alpha, beta, gamma]
+}
+
+/// Extract every file of the committed solid archive with 7zippy and compare
+/// byte-for-byte against the deterministic originals (no `7zz` required).
+#[test]
+fn we_extract_solid_multi_lzma2_fixture_exact() {
+    let bytes = std::fs::read(fixture_path("solid_multi_lzma2.7z"))
+        .expect("solid_multi_lzma2.7z must be committed");
+    let archive = Archive::parse(&bytes).expect("solid bundle must parse");
+
+    // Directory and empty-file entries carry no data.
+    assert_eq!(archive.reader().extract(0).unwrap(), b"");
+    assert_eq!(archive.reader().extract(1).unwrap(), b"");
+
+    let expected = solid_multi_fixture_contents();
+    assert_slices_eq!(archive.reader().extract(2).unwrap(), expected[0]);
+    assert_slices_eq!(archive.reader().extract(3).unwrap(), expected[1]);
+    assert_slices_eq!(archive.reader().extract(4).unwrap(), expected[2]);
+}
+
+/// Per-file CRCs listed by the archive match `crc32(extract)` from the fixture's
+/// declared values (this is the CRC gate for the solid path).
+#[test]
+fn solid_multi_lzma2_crcs_verify_on_extract() {
+    let bytes = std::fs::read(fixture_path("solid_multi_lzma2.7z")).unwrap();
+    let archive = Archive::parse(&bytes).unwrap();
+    let ms = archive.header().main_streams.as_ref().unwrap();
+
+    let crc32 = crate::container::crc::crc32;
+    let slots = archive.header().file_substream_slots().unwrap();
+    for (i, slot) in slots.iter().enumerate() {
+        let content = archive.reader().extract(i).unwrap();
+        if let Some(expected) = slot.and_then(|s| ms.unpack_stream_crcs.get(s).copied().flatten()) {
+            assert_eq!(crc32(&content), expected, "CRC mismatch for entry {i}");
+        } else {
+            assert!(content.is_empty(), "entry {i} has no CRC but data");
+        }
+    }
+}
+
+/// 7zz extracts the committed solid bundle down to the same bytes (and the same
+/// directory/empty-file structure) 7zippy extracts. Requires `7zz`.
+#[test]
+fn seven_zz_extracts_solid_multi_lzma2_fixture_identically() {
+    require_7zz!();
+
+    let sevenzip = seven_zz_path().unwrap();
+    let arc = fixture_path("solid_multi_lzma2.7z");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let output = std::process::Command::new(&sevenzip)
+        .args([
+            "x",
+            &format!("-o{}", out.display()),
+            "-y",
+            arc.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn 7zz");
+    assert!(
+        output.status.success(),
+        "7zz x failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bytes = std::fs::read(&arc).unwrap();
+    let archive = Archive::parse(&bytes).unwrap();
+    let ours = archive
+        .reader()
+        .extract_all_parallel_with_threads(4)
+        .unwrap();
+
+    for (i, (name, content)) in ours.iter().enumerate() {
+        let path = out.join(name);
+        let entry = &archive.header().files[i];
+        if entry.is_dir {
+            assert!(path.is_dir(), "7zz must extract {name} as a directory");
+            assert!(content.is_empty(), "dir entry carries no bytes");
+        } else {
+            let theirs =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("7zz did not extract {name}: {e}"));
+            assert_slices_eq!(theirs, content, "extraction mismatch for {name}");
+        }
+    }
+}
+
+/// 7zz reads what 7zippy writes for a MULTI-file archive: our writer's
+/// one-folder-per-file shape stays valid after the sub-stream reader changes.
+#[test]
+fn seven_zip_extracts_our_two_file_archive() {
+    require_7zz!();
+
+    let sevenzip = seven_zz_path().unwrap();
+    let first = fixtures::random(0x5EED_0001, 1024);
+    let second: Vec<u8> = (0u32..2048).map(|i| (i % 256) as u8).collect();
+    let mut b = ArchiveBuilder::new();
+    b.add_copy_file("first.bin", first.clone());
+    b.add_copy_file("second.bin", second.clone());
+    let archive_bytes = b.build().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let arc_path = tmp.path().join("multi.7z");
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(&arc_path, &archive_bytes).unwrap();
+
+    let output = std::process::Command::new(&sevenzip)
+        .args([
+            "x",
+            &format!("-o{}", out.display()),
+            "-y",
+            arc_path.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn 7zz");
+    assert!(
+        output.status.success(),
+        "7zz x on our multi-file archive failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_slices_eq!(std::fs::read(out.join("first.bin")).unwrap(), first);
+    assert_slices_eq!(std::fs::read(out.join("second.bin")).unwrap(), second);
+}
+
 // ── BCJ ARM oracle tests ───────────────────────────────────────────────────────
 
 /// Write a BCJ ARM archive with 7zippy, then extract it with `7zz`.

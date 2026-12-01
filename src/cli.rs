@@ -1,4 +1,4 @@
-//! 7zippy CLI: 7zz-compatible commands for single-folder 7z archives.
+//! 7zippy CLI: 7zz-compatible commands for 7z archives.
 //!
 //! Commands run on the ONE production path (the same library functions the
 //! oracle tests exercise — `Archive::parse`/`ArchiveReader` for read commands,
@@ -10,8 +10,9 @@
 //! - `l`  — list archive contents
 //! - `t`  — test archive integrity (extract + verify CRC32)
 //!
-//! Phase-1 archives store exactly one file per folder, so `x`/`e`/`t` reject
-//! archives that pack multiple files into one folder instead of mis-extracting.
+//! The reader maps each file entry onto its sub-stream (solid archives pack
+//! several files into one folder); directory entries are created as
+//! directories, not files.
 //!
 //! # Examples
 //!
@@ -483,38 +484,43 @@ fn cmd_extract(
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let a = read_archive(archive)?;
 
-    let ms = a.header().main_streams.clone();
-    let Some(ms) = ms else {
-        // No streams at all: emit the empty files recorded in the header.
-        let mut n_empty = 0usize;
+    // No streams at all: emit the entries recorded in the header (directories
+    // as directories, empty files as zero-byte files). Flat mode collapses
+    // dir entries to their base name but still creates the directory itself,
+    // matching 7zz.
+    if a.header().main_streams.is_none() {
+        let mut n_created = 0usize;
         for f in &a.header().files {
+            if f.is_anti {
+                continue;
+            }
             let dest = safe_output_path(out_dir, &f.name, flat)
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+            if f.is_dir {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
+                println!("  + {} -> {}/ (dir)", f.name, dest.display());
+            } else {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+                }
+                std::fs::write(&dest, b"")
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                println!("  + {} -> {} (empty)", f.name, dest.display());
             }
-            std::fs::write(&dest, b"")
-                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-            println!("  + {} (empty)", dest.display());
-            n_empty += 1;
+            n_created += 1;
         }
-        println!("Extracted {n_empty} empty file(s).");
+        println!("Extracted {n_created} empty/directory entr(y/ies).");
         return Ok(ExitCode::SUCCESS);
-    };
-
-    if ms.num_unpack_streams.iter().any(|&n| n != 1) {
-        return Err(
-            "multi-file-per-folder archives are not supported yet (one file per folder)"
-                .to_string(),
-        );
     }
 
     let count = a.file_count();
 
     // Fan the decode out across cores when there is real work to overlap
     // (several single-file folders) and no password to thread through; each
-    // folder is an independent decode job.
+    // file is an independent decode job (a solid bundle's shared folder is
+    // decoded once per member).
     let pairs = if password.is_none() && count > 1 {
         a.reader()
             .extract_all_parallel_with_threads(
@@ -532,9 +538,19 @@ fn cmd_extract(
             .collect::<Result<Vec<_>, String>>()?
     };
 
-    for (stored, content) in &pairs {
+    // Directory entries become directories (both full-path and flat — 7zz
+    // creates them in flat mode too); everything else is file content
+    // (zero bytes for entries that carry no data).
+    let files = &a.header().files;
+    for (i, (stored, content)) in pairs.iter().enumerate() {
         let dest = safe_output_path(out_dir, stored, flat)
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
+        if files[i].is_dir {
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
+            println!("  + {stored} -> {}/ (dir)", dest.display());
+            continue;
+        }
         write_extracted_file(&dest, content)?;
         println!("  + {stored} -> {}", dest.display());
     }
@@ -568,28 +584,28 @@ fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
     let files = &a.header().files;
     let ms = a.header().main_streams.as_ref();
 
-    // Sub-stream sizes: explicit SubStreamsInfo Size entries win; when absent
-    // (1 file per folder, the usual case) fall back to folder unpack sizes.
-    // CRCs come from SubStreamsInfo (files[].crc is not always populated).
-    let stream_sizes = ms.map(|s| &s.unpack_stream_sizes);
-    let folder_sizes = ms.map(|s| &s.folders);
-    let crcs = ms.map(|s| &s.unpack_stream_crcs);
+    // Per-file sizes: the sub-stream slot's size (solid bundles share folders);
+    // entries without packed data list as 0. CRCs come from SubStreamsInfo in
+    // the same order.
+    let slots = a
+        .header()
+        .file_substream_slots()
+        .map_err(|e| e.to_string())?;
 
     println!("{} file(s) in {}", files.len(), archive.display());
     println!("{:>13}  {:>8}  Name", "Size", "CRC");
     for (i, f) in files.iter().enumerate() {
+        let slot = slots.get(i).copied().flatten();
         let size = f
             .size
             .filter(|&s| s > 0)
-            .or_else(|| stream_sizes.and_then(|v| v.get(i).filter(|&s| *s > 0).copied()))
-            .or_else(|| {
-                folder_sizes
-                    .and_then(|v| v.get(i))
-                    .and_then(|fd| fd.unpack_sizes.last().copied())
+            .or_else(|| match slot {
+                Some(s) => ms.and_then(|m| m.substream_size(s).ok()),
+                None => Some(0),
             })
             .unwrap_or(0);
-        let crc = crcs
-            .and_then(|v| v.get(i).copied().flatten())
+        let crc = slot
+            .and_then(|s| ms.and_then(|m| m.unpack_stream_crcs.get(s).copied().flatten()))
             .map(|c| format!("{c:08x}"))
             .unwrap_or_else(|| "-".into());
         println!("{:>13}  {:>8}  {}", size, crc, f.name);
@@ -601,18 +617,24 @@ fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
 
 fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
     let a = read_archive(archive)?;
-    let crcs = a
+    let ms = a.header().main_streams.as_ref();
+    // CRCs are per sub-stream (solid bundles share folders between files).
+    let slot_crcs = ms.map(|m| &m.unpack_stream_crcs);
+    let slots = a
         .header()
-        .main_streams
-        .as_ref()
-        .map(|s| s.unpack_stream_crcs.clone());
+        .file_substream_slots()
+        .map_err(|e| e.to_string())?;
 
     let count = a.file_count();
     let mut failed = 0;
     for i in 0..count {
         let name = a.file_name(i).unwrap_or("unnamed").to_owned();
         let content = extract_bytes(&a, i, password).map_err(|e| format!("{name}: {e}"))?;
-        let expected = crcs.as_ref().and_then(|v| v.get(i).copied().flatten());
+        let expected = slots
+            .get(i)
+            .copied()
+            .flatten()
+            .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()));
         match expected {
             Some(c) if crc32(&content) != c => {
                 println!("  CRC FAILED: {name}");
@@ -765,6 +787,126 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, ExitCode::FAILURE, "corrupted archive must fail `t`");
+    }
+
+    // ── Solid multi-file bundles ─────────────────────────────────────────────
+
+    /// Path to a committed container fixture (same location layer tests use).
+    fn solid_fixture_path(name: &str) -> PathBuf {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        manifest.join("corpora/fixtures/archives").join(name)
+    }
+
+    /// `x` on a solid 7zz bundle: creates the directory entry as a directory,
+    /// the empty-file entry as a zero-byte file, and the rest from sub-streams.
+    #[test]
+    fn solid_bundle_extract_creates_dirs_and_files() {
+        let src = solid_fixture_path("solid_multi_lzma2.7z");
+        let dir = TempDir::new().unwrap();
+        let recv = dir.path().join("recv");
+        let code = exec_cmd(Command::Extract {
+            archive: src,
+            out_dir: recv.clone(),
+            flat: false,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        assert!(recv.join("solid-fixture").is_dir(), "dir entry is a dir");
+        let empty = recv.join("solid-fixture/empty.txt");
+        assert!(empty.is_file() && empty.metadata().unwrap().len() == 0);
+
+        // alpha.txt: 648 bytes of repeating ASCII sentence pair.
+        let mut alpha = Vec::new();
+        for _ in 0..40 {
+            alpha.extend_from_slice(b"The quick brown fox jumps over the lazy dog. ");
+            alpha.extend_from_slice(b"Pack my box with five dozen liquor jugs. ");
+        }
+        alpha.truncate(648);
+        assert_eq!(
+            std::fs::read(recv.join("solid-fixture/alpha.txt")).unwrap(),
+            alpha
+        );
+        assert_eq!(
+            std::fs::read(recv.join("solid-fixture/beta.bin"))
+                .unwrap()
+                .len(),
+            4096
+        );
+        assert_eq!(
+            std::fs::read(recv.join("solid-fixture/gamma.bin"))
+                .unwrap()
+                .len(),
+            2048
+        );
+    }
+
+    /// `t` and `l` succeed on a solid bundle with correct sizes/CRCs.
+    #[test]
+    fn solid_bundle_list_and_test() {
+        let src = solid_fixture_path("solid_multi_lzma2.7z");
+
+        let code = exec_cmd(Command::List {
+            archive: src.clone(),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let code = exec_cmd(Command::Test {
+            archive: src,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    /// Round trip a multi-file input through our own writer (`a` two files,
+    /// one folder per file) and back through `l`, `t`, `x`.
+    #[test]
+    fn round_trip_two_files_add_list_test_extract() {
+        let dir = TempDir::new().unwrap();
+        let mut payloads: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let first: Vec<u8> = (0u32..1024).map(|i| (i % 251) as u8).collect();
+        let second = b"two-file round trip payload".repeat(8);
+        for (idx, payload) in [first.clone(), second.clone()].iter().enumerate() {
+            let src = dir.path().join(format!("f{idx}.bin"));
+            std::fs::write(&src, payload).unwrap();
+            payloads.push((src, payload.clone()));
+        }
+        let archive = dir.path().join("multi.7z");
+        let code = exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: payloads.iter().map(|(p, _)| p.clone()).collect(),
+            method: "copy".to_string(),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let code = exec_cmd(Command::List {
+            archive: archive.clone(),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let code = exec_cmd(Command::Test {
+            archive: archive.clone(),
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let recv = dir.path().join("recv");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: recv.clone(),
+            flat: false,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(recv.join("f0.bin")).unwrap(), first);
+        assert_eq!(std::fs::read(recv.join("f1.bin")).unwrap(), second);
     }
 
     #[test]

@@ -124,8 +124,11 @@ pub struct ArchiveReader<'a> {
 impl<'a> ArchiveReader<'a> {
     /// Extract the unpacked bytes for file `idx`.
     ///
-    /// For Phase C (Copy-only, one file per folder), `idx` maps directly to
-    /// folder `idx`.
+    /// File entries map onto sub-streams: a file without packed data (empty
+    /// file / directory / anti-item) yields no bytes; every other file is fed
+    /// by a sub-stream of one folder ("solid" folders carry several files).
+    /// The owning folder is decoded in full and the sub-stream's byte range
+    /// sliced out.
     ///
     /// # Errors
     ///
@@ -145,21 +148,12 @@ impl<'a> ArchiveReader<'a> {
                 SevenZippyError::invalid_header("archive has no main-streams info")
             })?;
 
-        // For Phase C: one folder per file.
-        // The folder index equals the file index.
-        if idx >= ms.folders.len() {
-            return Err(SevenZippyError::invalid_header(format!(
-                "file {idx} has no corresponding folder (only {} folders)",
-                ms.folders.len()
-            )));
-        }
+        // Entries without packed data extract to the empty byte string.
+        let slot = self.substream_slot(idx, ms)?;
 
-        let folder = &ms.folders[idx];
-
-        // Locate the packed bytes for this folder (one slice per packed stream).
-        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
-
-        pipeline::decode_folder(folder, &packed_refs)
+        self.extract_substream_slot(slot, ms, move |folder, refs| {
+            pipeline::decode_folder(folder, refs)
+        })
     }
 
     /// Extract file `idx` from an AES-encrypted archive using the given password.
@@ -180,24 +174,79 @@ impl<'a> ArchiveReader<'a> {
                 SevenZippyError::invalid_header("archive has no main-streams info")
             })?;
 
-        if idx >= ms.folders.len() {
+        let slot = self.substream_slot(idx, ms)?;
+        self.extract_substream_slot(slot, ms, move |folder, refs| {
+            pipeline::decode_folder_with_password(folder, refs, password)
+        })
+    }
+
+    /// The flat sub-stream slot feeding file `idx`; `None` for entries with no
+    /// packed data. Validates the header's stream accounting.
+    fn substream_slot(
+        &self,
+        idx: usize,
+        ms: &container::UnpackedStreams,
+    ) -> SevenZippyResult<Option<usize>> {
+        let total_streams = ms.num_total_unpack_streams();
+        let entry = &self.archive.header.files[idx];
+        if entry.is_empty || entry.is_anti {
+            return Ok(None);
+        }
+        // files that claim a stream, in file order, before `idx`:
+        let prev: usize = self.archive.header.files[..idx]
+            .iter()
+            .filter(|f| !f.is_empty && !f.is_anti)
+            .count();
+        if prev >= total_streams {
             return Err(SevenZippyError::invalid_header(format!(
-                "file {idx} has no corresponding folder (only {} folders)",
-                ms.folders.len()
+                "file {idx} claims a stream but the header describes only {total_streams} \
+                 sub-streams"
             )));
         }
+        Ok(Some(prev))
+    }
 
-        let folder = &ms.folders[idx];
+    /// Decode the owning folder and slice out sub-stream `slot`'s byte range.
+    ///
+    /// `decode` is the folder decode route (plain or password-derived).
+    fn extract_substream_slot<D>(
+        &self,
+        slot: Option<usize>,
+        ms: &container::UnpackedStreams,
+        mut decode: D,
+    ) -> SevenZippyResult<Vec<u8>>
+    where
+        D: FnMut(&container::Folder, &[&[u8]]) -> SevenZippyResult<Vec<u8>>,
+    {
+        let Some(slot) = slot else {
+            return Ok(Vec::new());
+        };
+        let (folder_idx, offset) = ms.folder_offset_for_substream(slot)?;
+        let size = ms.substream_size(slot)?;
+        let folder = &ms.folders[folder_idx];
         let packed_refs = self.packed_slices_for_folder(folder, ms)?;
-
-        pipeline::decode_folder_with_password(folder, &packed_refs, password)
+        let folder_out = decode(folder, &packed_refs)?;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+        if folder_out.len() < end as usize {
+            return Err(SevenZippyError::truncated(format!(
+                "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs \
+                 bytes {offset}..{end}",
+                folder_out.len()
+            )));
+        }
+        Ok(folder_out[offset as usize..end as usize].to_vec())
     }
 
     /// Extract all files, returning `(name, bytes)` pairs.
     ///
-    /// Archives store one folder per file, so files are independent decode
+    /// Our writer stores one folder per file, so files are independent decode
     /// jobs; `extract_all_parallel_with_threads` fans the decodes out over a
-    /// scoped worker pool and reassembles results in file order.
+    /// scoped worker pool and reassembles results in file order. For solid
+    /// archives (several files in one folder) each job decodes the owning
+    /// folder and slices out its sub-stream, so the folder is decoded once per
+    /// file — correctness first; folder-level decode sharing is a later item.
     pub fn extract_all_parallel_with_threads(
         &self,
         threads: usize,

@@ -79,21 +79,80 @@ pub(crate) fn parse_pack_info(input: &mut &[u8]) -> SevenZippyResult<PackedStrea
 /// The unpacked-stream view: one or more folders, each folder covering one or
 /// more sub-streams (files).
 ///
-/// For Phase C we only support 1 file per folder (the common case for
-/// Copy-only archives). The full sub-stream info is parsed but sub-stream
-/// sizes beyond the first are preserved for future use.
+/// Solid archives pack several files into ONE packed stream: folder *k* holds
+/// `num_unpack_streams[k]` sub-streams, and their sizes/CRCs are flattened
+/// folder-major into `unpack_stream_sizes` / `unpack_stream_crcs`.
 #[derive(Clone, Debug)]
 pub struct UnpackedStreams {
     /// All folders in this archive.
     pub folders: Vec<Folder>,
     /// Number of sub-streams (files) per folder.
     pub num_unpack_streams: Vec<u64>,
-    /// Sub-stream sizes (one entry per file, flattened across all folders).
-    /// The last sub-stream of each folder has its size inferred from the
-    /// folder's total unpack size minus the sum of the others.
+    /// Sub-stream sizes, one entry per sub-stream, flattened folder-major
+    /// across all folders (`unpack_stream_sizes[base(k) + i]` is the `i`-th
+    /// sub-stream of folder `k`). The last sub-stream of each folder has its
+    /// size inferred from the folder's main output size minus the sum of the
+    /// declared ones. Empty when the header carries no SubStreamsInfo::Size
+    /// block (one file per folder, sizes live on the folders themselves).
     pub unpack_stream_sizes: Vec<u64>,
-    /// CRC32 per sub-stream, flattened.
+    /// CRC32 per sub-stream, flattened folder-major. Empty when the header
+    /// carries no SubStreamsInfo::Crc block.
     pub unpack_stream_crcs: Vec<Option<u32>>,
+}
+
+impl UnpackedStreams {
+    /// Total number of sub-streams across all folders.
+    pub fn num_total_unpack_streams(&self) -> usize {
+        self.num_unpack_streams.iter().map(|&n| n as usize).sum()
+    }
+
+    /// Byte size of the `slot`-th sub-stream (flat folder-major index).
+    ///
+    /// When the header carries no sub-stream sizes (one file per folder), the
+    /// owning folder's main output size stands in for it.
+    pub fn substream_size(&self, slot: usize) -> SevenZippyResult<u64> {
+        let total = self.num_total_unpack_streams();
+        if slot >= total {
+            return Err(SevenZippyError::invalid_header(format!(
+                "sub-stream slot {slot} out of range ({total} sub-streams)"
+            )));
+        }
+        if self.unpack_stream_sizes.is_empty() {
+            debug_assert_eq!(total, self.folders.len(), "1:1 folders <-> sub-streams");
+            return Ok(self.folders[slot].main_output_size().unwrap_or(0));
+        }
+        self.unpack_stream_sizes.get(slot).copied().ok_or_else(|| {
+            SevenZippyError::invalid_header(format!("sub-stream slot {slot} has no recorded size"))
+        })
+    }
+
+    /// Locate sub-stream `slot`: returns `(folder_index, offset)` where
+    /// `offset` is the byte position of the sub-stream inside that folder's
+    /// decoded output.
+    pub fn folder_offset_for_substream(&self, slot: usize) -> SevenZippyResult<(usize, u64)> {
+        let total = self.num_total_unpack_streams();
+        if slot >= total {
+            return Err(SevenZippyError::invalid_header(format!(
+                "sub-stream slot {slot} out of range (total {total} sub-streams)"
+            )));
+        }
+        if self.unpack_stream_sizes.is_empty() {
+            // No SubStreamsInfo: sub-streams map 1:1 onto folders.
+            return Ok((slot, 0));
+        }
+        let mut base = 0usize;
+        for (fi, &n) in self.num_unpack_streams.iter().enumerate() {
+            let n = n as usize;
+            if slot < base + n {
+                let offset: u64 = self.unpack_stream_sizes[base..slot].iter().sum();
+                return Ok((fi, offset));
+            }
+            base += n;
+        }
+        Err(SevenZippyError::invalid_header(format!(
+            "sub-stream slot {slot} not covered by any folder"
+        )))
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
