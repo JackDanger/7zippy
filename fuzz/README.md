@@ -99,3 +99,17 @@ Second probe (2026-12-02, the codec targets, ~120 s each):
   growth, e.g. against a caller-side bound or the range decoder's input
   consumption), not one-line against 7zippy — the LZMA row's Fuzz cell goes
   🟡 blocked-fix.
+
+## Post-fix re-run for the codec-decode breadth (2026-12-02)
+
+The `fuzz_lzma_stream` OOM class found in #64's first session is fixed at
+the owner crate (lazippy#13: the unsized marker walk stops at
+`UNSIZED_OUTPUT_CAP` = 1 GiB with a clean range-coder error). Re-run on
+lazippy main with both patches:
+
+- `fuzz_lzma_stream`: 9,046 runs in 121 s, clean — the quarantined
+  20-byte input passes single-input runs (no allocation beyond the cap).
+- `fuzz_lzma2_chunks`: 319,135 runs in 121 s, clean (no finding, as in #64).
+- `fuzz_parse*` targets: all clean (see the post-#13 entry above).
+
+The quarantined crash inputs stay committed as regression gates.
