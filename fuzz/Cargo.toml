@@ -63,3 +63,10 @@ path = "fuzz_targets/fuzz_lzma_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_decode_chain"
+path = "fuzz_targets/fuzz_decode_chain.rs"
+test = false
+doc = false
+bench = false
