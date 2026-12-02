@@ -1,0 +1,39 @@
+[package]
+name = "sevenzippy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Standalone workspace: cargo-fuzz drives this crate directly (nightly,
+# sanitizer/coverage RUSTFLAGS) and it must never ride the library's builds.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.sevenzippy]
+path = ".."
+
+[[bin]]
+name = "fuzz_parse"
+path = "fuzz_targets/fuzz_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parse_extract"
+path = "fuzz_targets/fuzz_parse_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parse_extract_solid"
+path = "fuzz_targets/fuzz_parse_extract_solid.rs"
+test = false
+doc = false
+bench = false
