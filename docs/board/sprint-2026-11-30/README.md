@@ -639,3 +639,18 @@ jobs when the chunk-parallel knob is on):
   encode geomean 0.85×.
 
 Data: `data/census-v15-budget.jsonl` + `data/env-v15-budget.json`.
+
+## Census v16 — fragment-queue encode route live (x86_64 runner, main `7455a7`)
+
+Post-#60 (cross-file fragment queue on the census cell, knob on):
+
+- thread cell encode: **1.30× (1 CPU) / 1.60× (2 CPUs)** — the 2-CPU row
+  recovers the v15 granularity regression (1.80× → 1.60×) and sits 10%
+  better than the v14 pre-coordinator reading; the decode row keeps its
+  faster-than-7zz position (0.82× this run; 7zz control 465 ms — the
+  absolute spread across recent runs on this runner family is box-to-box
+  noise ~±10%).
+- per-member rows all OK, interop both directions, ratio 0.999,
+  encode geomean 0.85×.
+
+Data: `data/census-v16-frag-queue.jsonl` + `data/env-v16-frag-queue.json`.
