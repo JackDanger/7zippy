@@ -288,18 +288,66 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
         contents.push(content);
     }
 
+    // The fragment-queue route: when the chunk-parallel knob owns the CPU
+    // budget (XZIPPY_PAR_THREADS > 1) and the coder has a batched route, ONE
+    // queue call spans the whole file set — xzippy's queue spawns the knob's
+    // thread count over every file's fragment list, so this fan-out stops
+    // dividing the budget across file jobs (whose chunk threads serialize
+    // what single-threaded file jobs would have overlapped — census v15's
+    // 2-CPU regression) and the knob's worker count owns the cores. A coder
+    // without a batched route rides the shared-budget fan-out below; a bad
+    // method spec errors there too, per file, unchanged.
+    let par_threads = par_env_threads();
+    let batched: Option<Vec<SevenZippyResult<EncodedJob>>> =
+        if par_threads.is_some() && !files.is_empty() {
+            match make_coder(method) {
+                Ok(coder) => {
+                    let slices: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
+                    match pipeline::encode_single_coder_folders_batched(coder.as_ref(), &slices) {
+                        Some(outcomes) => match outcomes {
+                            Ok(pairs) => Some(
+                                pairs
+                                    .into_iter()
+                                    .zip(&contents)
+                                    .map(|((packed, folder), content)| {
+                                        Ok(EncodedJob {
+                                            packed_streams: vec![packed],
+                                            folder,
+                                            unpacked_crc: crate::container::crc::crc32(content),
+                                        })
+                                    })
+                                    .collect(),
+                            ),
+                            // One failed fragment failed the whole queue
+                            // call; report it (unreachable for the
+                            // production coder's supported inputs).
+                            Err(e) => return Err(format!("chunk-parallel encode: {e}")),
+                        },
+                        None => None,
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
     // Encode in parallel — one folder per file makes each file an
     // independent encode job, so a plain scoped fan-out over the inputs
     // scales with the machine (deterministic result order regardless of
     // thread scheduling). When the chunk-parallel encode route is
-    // engaged (xzippy's XZIPPY_PAR_THREADS), each file encode spawns its
-    // own threads, so this fan-out shares the CPU budget with it instead
-    // of multiplying on top of it.
-    let worker_count = encode_worker_count(
-        files.len(),
-        std::thread::available_parallelism().map_or(1, |n| n.get()),
-        par_env_threads(),
-    );
+    // engaged (xzippy's XZIPPY_PAR_THREADS) without a batched route, each
+    // file encode spawns its own threads, so this fan-out shares the CPU
+    // budget with it instead of multiplying on top of it.
+    let worker_count = if batched.is_some() {
+        par_threads.expect("batched route implies the knob is engaged")
+    } else {
+        encode_worker_count(
+            files.len(),
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            par_threads,
+        )
+    };
     let per_worker = files.len().div_ceil(worker_count);
 
     let chunks = (0..files.len())
@@ -307,37 +355,45 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
         .map(|chunk_start| (chunk_start, (chunk_start + per_worker).min(files.len())))
         .collect::<Vec<_>>();
 
-    let encoded: Vec<Vec<(usize, SevenZippyResult<EncodedJob>)>> = thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (chunk_start, chunk_end) in &chunks {
-            let contents = &contents;
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(*chunk_end - *chunk_start);
-                #[allow(clippy::needless_range_loop)]
-                for idx in *chunk_start..*chunk_end {
-                    let outcome = (|| {
-                        let coder = make_coder(method)?;
-                        let (packed_streams, folder, crc) =
-                            encode_job(&contents[idx], coder.as_ref())?;
-                        Ok(EncodedJob {
-                            packed_streams,
-                            folder,
-                            unpacked_crc: crc,
-                        })
-                    })();
-                    out.push((idx, outcome));
-                }
-                out
-            }));
-        }
-        let mut joined = Vec::with_capacity(handles.len());
-        for handle in handles {
-            joined.push(handle.join().unwrap_or_else(|panicked| {
-                panic!("encoder thread crashed: {panicked:?}");
-            }));
-        }
-        joined
-    });
+    let encoded: Vec<Vec<(usize, SevenZippyResult<EncodedJob>)>> = if let Some(jobs) = batched {
+        // The queue already produced every file's outcome, in input order.
+        jobs.into_iter()
+            .enumerate()
+            .map(|(idx, outcome)| vec![(idx, outcome)])
+            .collect()
+    } else {
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (chunk_start, chunk_end) in &chunks {
+                let contents = &contents;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(*chunk_end - *chunk_start);
+                    #[allow(clippy::needless_range_loop)]
+                    for idx in *chunk_start..*chunk_end {
+                        let outcome = (|| {
+                            let coder = make_coder(method)?;
+                            let (packed_streams, folder, crc) =
+                                encode_job(&contents[idx], coder.as_ref())?;
+                            Ok(EncodedJob {
+                                packed_streams,
+                                folder,
+                                unpacked_crc: crc,
+                            })
+                        })();
+                        out.push((idx, outcome));
+                    }
+                    out
+                }));
+            }
+            let mut joined = Vec::with_capacity(handles.len());
+            for handle in handles {
+                joined.push(handle.join().unwrap_or_else(|panicked| {
+                    panic!("encoder thread crashed: {panicked:?}");
+                }));
+            }
+            joined
+        })
+    };
 
     let mut slots: Vec<Option<SevenZippyResult<EncodedJob>>> =
         (0..files.len()).map(|_| None).collect();

@@ -113,6 +113,28 @@ impl Coder for Lzma2Coder {
         }
     }
 
+    /// The batched route: xzippy's cross-file fragment queue — the queue
+    /// spans the add fan-out's whole file set (the #58 budget-sharing
+    /// fan-out keeps few file jobs under it, whose chunk threads serialize
+    /// what single-threaded file jobs would have overlapped; census v15's
+    /// granularity lesson). Stream bytes stay per-file identical to
+    /// [`Coder::encode`]'s route; only the scheduling moves.
+    fn encode_all(&self, unpacked: &[&[u8]]) -> Option<SevenZippyResult<Vec<Vec<u8>>>> {
+        #[cfg(feature = "lzma2")]
+        {
+            Some(
+                lazippier::encode::encode_7z_with_fragment_queue(unpacked, self.dict_size)
+                    .map(|encoded| encoded.into_iter().map(|(_, stream)| stream).collect())
+                    .map_err(|e| SevenZippyError::Coder(Box::new(e))),
+            )
+        }
+        #[cfg(not(feature = "lzma2"))]
+        {
+            let _ = unpacked;
+            None
+        }
+    }
+
     fn method_id(&self) -> MethodId {
         MethodId::lzma2()
     }

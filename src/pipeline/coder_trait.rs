@@ -25,4 +25,18 @@ pub trait Coder: Send + Sync {
     fn properties(&self) -> Vec<u8> {
         Vec::new()
     }
+
+    /// Encode several files through one shared work queue when the codec
+    /// has a batched route: one packed stream per input, in input order,
+    /// each byte-identical to what [`Coder::encode`] produces for the same
+    /// file. `None` (the default) when this coder has no batched route —
+    /// the caller's per-file fan-out keeps driving plain `encode`s there.
+    ///
+    /// A `Some` result owns the whole CPU budget the caller would have
+    /// spent on file fan-out (the worker count is the codec's queue's
+    /// business — xzippy's chunk-parallel knob), so the caller must not run
+    /// fan-out jobs beside this call.
+    fn encode_all(&self, _unpacked: &[&[u8]]) -> Option<SevenZippyResult<Vec<Vec<u8>>>> {
+        None
+    }
 }
