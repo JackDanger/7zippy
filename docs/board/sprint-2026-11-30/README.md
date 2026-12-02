@@ -677,3 +677,19 @@ budget coordinator (#58):
   decode 1.37×.
 
 Data: `data/census-v17-box-queue.jsonl` + `data/env-v17-box-queue.json`.
+
+## Census v18 — post-#13/#14 lazippy through the fuzz era (aarch64 box)
+
+Same flow, both sibling mains synced to the fuzz-era lands (lazippy #13 cap
++ #14 receipt instrumentation = no-op hooks, xzippy post-#12): the v17-era
+rows reproduce within box noise — the decode-engine tier is untouched by
+the fuzz-era corrections, as designed:
+
+| CPU count | encode 7zz (s) | encode us (s) | us/7zz |
+|---:|---:|---:|---:|
+| 1 | 7.10 | 9.06 | 1.28 |
+| 2 | 3.14 | 5.01 | 1.60 |
+| 3 | 3.14 | 3.48 | 1.11 |
+| 4 | 1.96 | 2.85 | 1.45 |
+
+Data: `data/census-v18-postfix-box.jsonl` + `data/env-v18-postfix-box.json`.
