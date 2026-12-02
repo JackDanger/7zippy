@@ -17,6 +17,18 @@ libfuzzer-sys = "0.4"
 [dependencies.sevenzippy]
 path = ".."
 
+# The decode-side codec targets call the sibling crates' public decode APIs
+# directly — the same path deps the root crate uses (`../lazippy`,
+# `../lazippier` via `scripts/checkout_siblings.sh`), anchored at this repo's
+# parent directory. Same trees, no new names: the fuzz harness must cover what
+# the library actually links, not a pinned copies.
+[dependencies.lazippy]
+path = "../../lazippy"
+
+[dependencies.lazippier]
+package = "xzippy"
+path = "../../lazippier"
+
 [[bin]]
 name = "fuzz_parse"
 path = "fuzz_targets/fuzz_parse.rs"
@@ -34,6 +46,20 @@ bench = false
 [[bin]]
 name = "fuzz_parse_extract_solid"
 path = "fuzz_targets/fuzz_parse_extract_solid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lzma2_chunks"
+path = "fuzz_targets/fuzz_lzma2_chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lzma_stream"
+path = "fuzz_targets/fuzz_lzma_stream.rs"
 test = false
 doc = false
 bench = false
