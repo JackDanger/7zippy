@@ -12,6 +12,8 @@ pub mod bcj;
 pub mod bcj2_folder;
 #[cfg(feature = "bzip2")]
 pub mod bzip2;
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+pub mod chain;
 mod coder_trait;
 mod copy;
 #[cfg(feature = "deflate")]

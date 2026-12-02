@@ -1198,3 +1198,194 @@ fn we_read_seven_zips_bcj_lzma2_chain() {
     let extracted = parsed.reader().extract(0).unwrap();
     assert_slices_eq!(extracted, input);
 }
+
+// ── filter+LZMA2 chains written through the batched encode hook ──────────────
+
+/// Extract a multi-file archive with `7zz` and compare every entry BY NAME
+/// against `expected` (entry names are emitted as `file-{n}.bin`).
+#[cfg(any(feature = "bcj", feature = "delta"))]
+fn seven_zip_extract_all_by_name(archive: &[u8], expected: &[Vec<u8>]) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let archive_path = tmp.path().join("chain.7z");
+    std::fs::write(&archive_path, archive).expect("write chain.7z");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let output = std::process::Command::new(seven_zz_path().unwrap())
+        .arg("x")
+        .arg(format!("-o{}", out_dir.display()))
+        .arg("-y")
+        .arg(&archive_path)
+        .output()
+        .expect("7zz must run");
+    assert!(
+        output.status.success(),
+        "7zz extract failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (idx, expected_bytes) in expected.iter().enumerate() {
+        let path = out_dir.join(format!("file-{idx}.bin"));
+        let got = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("7zz output missing file-{idx}.bin: {e}"));
+        assert_slices_eq!(got, expected_bytes, "entry file-{idx}.bin");
+    }
+}
+
+/// A pseudo-ARM instruction stream (the armexe.elf duty shape): 4-byte
+/// words, every few a BL (0xEB/0xEA top byte) the ARM filter converts.
+#[cfg(all(feature = "lzma2", feature = "bcj"))]
+fn arm_duty_payload(seed: u64, bytes: usize) -> Vec<u8> {
+    let mut raw = fixtures::random(seed, bytes);
+    for (w, word) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        if w % 3 == 0 {
+            word[3] = if w % 6 == 0 { 0xEB } else { 0xEA };
+        }
+    }
+    raw
+}
+
+/// Our ARM+LZMA2 chain archive (multi-file, the fragments riding the same
+/// fragment-queue route `Lzma2Coder::encode_all` drives, spliced per file)
+/// must archive-parse in `7zz` and reproduce every file.
+#[cfg(all(feature = "lzma2", feature = "bcj"))]
+#[test]
+fn seven_zip_reads_our_arm_chain_archive_through_the_queue_route() {
+    require_7zz!();
+
+    let files: Vec<Vec<u8>> = vec![
+        arm_duty_payload(0xA110_0001, 60_000),
+        arm_duty_payload(0xA110_0002, 80_000),
+    ];
+    let slices: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+    // 16 KiB fragments: in-file boundaries, 3 workers over the queue.
+    let chain = crate::pipeline::chain::ChainCoder::with_dict_size(
+        crate::pipeline::chain::PreStage::Bcj {
+            arch: crate::pipeline::bcj::BcjArch::Arm,
+            start_pos: 0,
+        },
+        1 << 16,
+    );
+    let packed =
+        crate::pipeline::chain::encode_chain_folders_batched_with(&chain, &slices, 3, 16 << 10)
+            .expect("framer encode");
+
+    let mut b = ArchiveBuilder::new();
+    for (idx, (packed_bytes, folder)) in packed.into_iter().enumerate() {
+        b.add_encoded_file(
+            format!("file-{idx}.bin"),
+            vec![packed_bytes],
+            folder,
+            crate::container::crc::crc32(&files[idx]),
+        );
+    }
+    let archive_bytes = b.build().unwrap();
+
+    let parsed = Archive::parse(&archive_bytes).expect("our own parse");
+    for (idx, expected) in files.iter().enumerate() {
+        assert_slices_eq!(parsed.reader().extract(idx).unwrap(), expected);
+    }
+
+    // And the oracle: 7zz extracts every entry (by name — the tempdir's
+    // readdir order would make a first-file helper ambiguous).
+    seven_zip_extract_all_by_name(&archive_bytes, &files);
+}
+
+/// Same for the Delta-seeded lane (`delta:5` — 5 does not divide the 16 KiB
+/// fragment, so the seed carries the distance bytes of state across every
+/// in-file boundary), written through the same queue route.
+#[cfg(all(feature = "lzma2", feature = "delta"))]
+#[test]
+fn seven_zip_reads_our_delta_chain_archive_through_the_queue_route() {
+    require_7zz!();
+
+    let files: Vec<Vec<u8>> = vec![
+        fixtures::random(0x00D3_1AAA, 120_000),
+        fixtures::random(0x00D3_1BBB, 45_000),
+    ];
+    let slices: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+    let chain = crate::pipeline::chain::ChainCoder::with_dict_size(
+        crate::pipeline::chain::PreStage::Delta(5),
+        1 << 16,
+    );
+    let packed =
+        crate::pipeline::chain::encode_chain_folders_batched_with(&chain, &slices, 3, 16 << 10)
+            .expect("framer encode");
+
+    let mut b = ArchiveBuilder::new();
+    for (idx, (packed_bytes, folder)) in packed.into_iter().enumerate() {
+        b.add_encoded_file(
+            format!("file-{idx}.bin"),
+            vec![packed_bytes],
+            folder,
+            crate::container::crc::crc32(&files[idx]),
+        );
+    }
+    let archive_bytes = b.build().unwrap();
+
+    let parsed = Archive::parse(&archive_bytes).expect("our own parse");
+    for (idx, expected) in files.iter().enumerate() {
+        assert_slices_eq!(parsed.reader().extract(idx).unwrap(), expected);
+    }
+
+    seven_zip_extract_all_by_name(&archive_bytes, &files);
+}
+
+/// The CLI's `-m0=<filter> -m1=lzma2[:<dict>]` chain spec writes the same
+/// chain folders through `cmd_add`'s serial leg; `7zz` must read the
+/// archive and reproduce the bytes.
+#[cfg(all(feature = "lzma2", feature = "bcj"))]
+#[test]
+fn seven_zip_reads_our_cli_chain_spec_archive() {
+    require_7zz!();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let input = arm_duty_payload(0x00C1_111A, 44_000);
+    let src = dir.path().join("armexe.bin");
+    std::fs::write(&src, &input).unwrap();
+    let arc = dir.path().join("chain.7z");
+
+    let code = crate::cli::execute_inner(
+        [
+            "a",
+            "-m0=arm",
+            "-m1=lzma2:1m",
+            arc.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .as_slice(),
+    )
+    .expect("cmd_add chain run");
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+
+    let bytes = std::fs::read(&arc).unwrap();
+    let extracted = seven_zip_decompress(&bytes);
+    assert_slices_eq!(extracted, input);
+}
+
+/// A lone `-m0` (or `-m1`) is a clean CLI error naming its missing pair.
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+#[test]
+fn chain_spec_half_pair_is_a_cli_error() {
+    let err = crate::cli::execute_inner(
+        ["a", "-m0=arm", "out.7z", "file.bin"]
+            .map(String::from)
+            .as_slice(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("-m1"),
+        "error must name the missing -m1: {err}"
+    );
+
+    let err = crate::cli::execute_inner(
+        ["a", "-m1=lzma2", "out.7z", "file.bin"]
+            .map(String::from)
+            .as_slice(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("-m0"),
+        "error must name the missing -m0: {err}"
+    );
+}
