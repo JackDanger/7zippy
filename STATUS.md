@@ -29,6 +29,7 @@
 **Symbols**: ⬜ not started, 🟡 in progress, ✅ done, ❌ blocked
 
 **Supporting machinery**:
+- Encode work queue: when XZIPPY_PAR_THREADS is engaged and the coder is batched (LZMA2), cmd_add drives xzippy's fragment-granular queue (encode_7z_with_fragment_queue) across the whole multi-file set (the scheduling-granularity fix from census v15); other coders keep the worker-budget fan-out.
 - `make status` → runs `scripts/status.sh` which extracts the "Current focus" line and the next ⬜ row.
 - Pre-commit hook warns if a PR touches `src/` but not `STATUS.md`.
 - Each sibling crate ships its own internal `STATUS.md` for piece-level state (range coder, literal decoder, etc.) — the umbrella table is codec-level only so it stays scannable.
