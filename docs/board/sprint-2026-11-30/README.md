@@ -654,3 +654,26 @@ Post-#60 (cross-file fragment queue on the census cell, knob on):
   encode geomean 0.85×.
 
 Data: `data/census-v16-frag-queue.jsonl` + `data/env-v16-frag-queue.json`.
+
+## Census v17 — aarch64 box: fragment-queue encode live (main `55661`, all lands)
+
+Same flow as v13 (8-member bundle, taskset 1..4, member cap 9 MB), now on
+the fragment-queue route (#60's wiring down from xzippy#12) with the
+budget coordinator (#58):
+
+| CPU count | encode 7zz (s) | encode us (s) | us/7zz |
+|---:|---:|---:|---:|
+| 1 | 7.74 | 10.04 | 1.30 |
+| 2 | 3.09 | 5.11 | 1.65 |
+| 3 | 3.17 | 3.45 | **1.10** |
+| 4 | 1.98 | 2.85 | **1.44** |
+
+- Encode curves: 3 CPU row 1.72× → **1.10×** and 4 CPU row 1.93× →
+  **1.44×** vs v13 — the fragment queue + coordination recover most of
+  the scaling deficit inside files; the remaining gap matches the
+  single-stream matcher's sequential dependency (the decoder tier's
+  redesign space).
+- Per-member rows: 12/12 OK, geomeans ratio 0.994 / encode 1.29× /
+  decode 1.37×.
+
+Data: `data/census-v17-box-queue.jsonl` + `data/env-v17-box-queue.json`.

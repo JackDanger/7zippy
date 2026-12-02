@@ -1,0 +1,14 @@
+{
+  "commit": "556613581525e1660b803daf63a580c305730485",
+  "dirty": "0",
+  "arch": "aarch64",
+  "kernel": "6.8.0-1070-aws",
+  "cpu": "Neoverse-V1",
+  "cores": 4,
+  "threads_recorded": 4,
+  "dict": "1m",
+  "levels": [5],
+  "7zz": "7-Zip (z) 25.01 (arm64) : Copyright (c) 1999-2025 Igor Pavlov : 2025-08-03",
+  "7zippy": "7zippy 0.0.1",
+  "date": "2026-12-02T06:06:16+00:00"
+}
