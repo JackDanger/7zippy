@@ -510,8 +510,11 @@ dependencies = [
 name = "sevenzippy-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bzippy2",
+ "gzippy",
  "lazippy",
  "libfuzzer-sys",
+ "pippyzippy",
  "sevenzippy",
  "xzippy",
 ]

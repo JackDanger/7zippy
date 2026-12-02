@@ -45,7 +45,9 @@ corpus (silesia + jackdanger's squishy).
 ├── fuzz/                     libFuzzer harness; self-owned workspace, nightly
 │                             targets: fuzz_parse* over the lib API,
 │                             fuzz_lzma2_chunks / fuzz_lzma_stream over the
-│                             sibling decode APIs, fuzz_decode_chain over the
+│                             sibling decode APIs, fuzz_codec_streams over the
+│                             ppmd/bzip2/deflate(gzip) surfaces,
+│                             fuzz_decode_chain over the
 ├── corpora/                  corpus fetcher + pinned fixtures; squishy shas
 │                             pinned in corpora/squishy/MANIFEST.json
 ├── scripts/

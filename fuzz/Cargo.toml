@@ -17,7 +17,7 @@ libfuzzer-sys = "0.4"
 [dependencies.sevenzippy]
 path = ".."
 
-# The decode-side codec targets call the sibling crates' public decode APIs
+# The decode-side codec targets call the sibling crates' decode APIs
 # directly — the same path deps the root crate uses (`../lazippy`,
 # `../lazippier` via `scripts/checkout_siblings.sh`), anchored at this repo's
 # parent directory. Same trees, no new names: the fuzz harness must cover what
@@ -28,6 +28,20 @@ path = "../../lazippy"
 [dependencies.lazippier]
 package = "xzippy"
 path = "../../lazippier"
+
+# The codec-streams target adds pippyzippy and bzippy2 the same way (both are
+# in checkout_siblings.sh's clone list, so `../../` resolves the same trees
+# the root crate links). gzippy stays registry-resolved on purpose: the root
+# crate depends on it by version (0.8), not path — checkout_siblings.sh does
+# not clone it — and the harness must cover that same tree.
+[dependencies.pippyzippy]
+path = "../../pippyzippy"
+
+[dependencies.bzippy2]
+path = "../../bzippy2"
+
+[dependencies.gzippy]
+version = "0.8"
 
 [[bin]]
 name = "fuzz_parse"
@@ -67,6 +81,13 @@ bench = false
 [[bin]]
 name = "fuzz_decode_chain"
 path = "fuzz_targets/fuzz_decode_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_codec_streams"
+path = "fuzz_targets/fuzz_codec_streams.rs"
 test = false
 doc = false
 bench = false
