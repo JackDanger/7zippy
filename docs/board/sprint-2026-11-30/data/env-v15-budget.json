@@ -1,0 +1,14 @@
+{
+  "commit": "56b08a777e32621a26d8142637597ab2c726b0ab",
+  "dirty": "0",
+  "arch": "x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "cores": 4,
+  "threads_recorded": 2,
+  "dict": "1m",
+  "levels": [5],
+  "7zz": "7-Zip 26.00 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-02-12",
+  "7zippy": "7zippy 0.0.1",
+  "date": "2026-12-01T23:46:22+00:00"
+}

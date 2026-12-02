@@ -620,3 +620,22 @@ Data: `data/census-v14-par-cell.jsonl` + `data/env-v14-par-cell.json`.
 
 
 
+
+## Census v15 — coordinated worker budget (x86_64 runner, main `56b08a`)
+
+First census with #58's budget sharing (fan-out keeps ceil(cpus/par) file
+jobs when the chunk-parallel knob is on):
+
+- **Bundled decode 0.93× of 7zz** (313 ms vs 335 ms) — the runner thread
+  cell's decode row stays faster (v14 0.94×, v12 1.00×).
+- encode rows: **1.31× at 1 CPU** (v14: 1.37× — the budget helped; both
+  row counts single-threaded at 1 worker) but **1.80× at 2 CPUs** (v14
+  1.66×): with budget=2, the coordinator keeps just ONE file job (its
+  two chunk-threads), serializing what two one-thread file jobs would
+  have overlapped. On small-core bundles the fragment-granular queue (not
+  per-file chunk grouping) is the correct granularity — named in xzippy
+  #11's residue list and now measured on the census shape.
+- Per-member rows all OK, interop both directions, ratio 0.999,
+  encode geomean 0.85×.
+
+Data: `data/census-v15-budget.jsonl` + `data/env-v15-budget.json`.
