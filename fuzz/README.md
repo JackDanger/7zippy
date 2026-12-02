@@ -1,16 +1,25 @@
-# Fuzz harness — container parser
+# Fuzz harness — container parser + codec decoders
 
-libFuzzer targets over `sevenzippy`'s public library API. Three targets, one
-surface each:
+libFuzzer targets over `sevenzippy`'s public library API, plus — since the
+`fuzz/codec-decode` slice — the sibling crates' public decode APIs
+(the craftable attack surface behind `t`/`x`). Five targets, one surface
+each:
 
 | target | calls | gate |
 |---|---|---|
 | `fuzz_parse` | `Archive::parse(bytes)` | parse must never panic — garbage returns a clean `Err` |
 | `fuzz_parse_extract` | `Archive::parse` → `reader().extract_all()` | decode every parsable archive; extraction errors stay wrapped, only panics count |
 | `fuzz_parse_extract_solid` | `Archive::parse` → `header().main_streams` (+ `num_total_unpack_streams >= 2` gate) → `file_substream_slots()` → `extract_all` | drives the PR #46 sub-stream bookkeeping (multi-folder / solid folders); single-stream archives return early |
+| `fuzz_lzma2_chunks` | `xzippy::decode::decode_7z(stream, &props_byte, unpacked_size)` — the LZMA2 chunk walk behind `pipeline::lzma2::decode` | any byte stream yields `Ok` or a clean `Err`; the props byte (dict-size code) rides the input |
+| `fuzz_lzma_stream` | `lazippy::decode::decode(.lzma-file)` over a rebuilt 13-byte header (props byte raw; dict/size folded ≤ 8 MiB in-harness) | any byte stream yields `Ok` or a clean `Err`; the sized and `u64::MAX`-marker (`decode_to_marker`) paths both ride the input |
 
-Errors are never unwrapped: `Ok`/`Err` both return. A panic, hang, OOM, or
-sanitizer abort is the finding.
+The codec targets ride the same path deps the root crate uses
+(`../../lazippy`, `../../lazippier` — anchored at this repo's parent, which is
+exactly what `scripts/checkout_siblings.sh` lays out for CI). The harness
+keeps back only caller-side resource policy (dict + declared-size caps); the
+walkers themselves stay fully input-driven. Seeds per codec target: streams
+built with the repo's own `encode_7z` writers + garbage-tail and truncation
+shapes.
 
 ## Run
 
@@ -18,6 +27,8 @@ sanitizer abort is the finding.
 cargo fuzz run fuzz_parse             -- -max_total_time=120
 cargo fuzz run fuzz_parse_extract     -- -max_total_time=120
 cargo fuzz run fuzz_parse_extract_solid -- -max_total_time=120
+cargo fuzz run fuzz_lzma2_chunks      -- -max_total_time=120
+cargo fuzz run fuzz_lzma_stream       -- -max_total_time=120
 ```
 
 - Build needs nightly (`rustup toolchain install nightly --profile minimal`)
@@ -59,4 +70,32 @@ First probe (2026-12-02, ~120 s per target):
   `fuzz_parse_extract_shr_overflow_lzma2_literals_01.bin` = the first
   artifact, sha256 c04da0a21637…506b). The fix belongs to lazippier (validate
   the prop or wrap the shift upstream of `literal_sub_index`) — out of this
-  repo's slice, tracked as a HIGH PRIORITY follow-up.
+  repo's slice, tracked as a HIGH PRIORITY follow-up. Follow-up state: the
+  lazippier fix branch (`fix/literal-sub-index-lc0`, commit 24db3d3) exists in
+  the dev tree; it was not merged to lazippier main at probe time.
+
+Second probe (2026-12-02, the codec targets, ~120 s each):
+
+- `fuzz_lzma2_chunks`: **clean** — 29,241 execs (~242/s), 161 run-grown
+  units (discarded), no crash, no artifacts. The seeds cover real
+  `encode_7z` streams with multiple chunk shapes (dict-reset, stored, plain
+  LZMA chunks) plus garbage tails and truncations.
+- `fuzz_lzma_stream`: 1 distinct **OOM class**, 1 triggering input
+  (quarantined as `fuzz/crashes/fuzz_lzma_stream_unsized_walk_unbounded_alloc_01.bin`,
+  sha256 1ec8bc62680e…8cea0 — 20 bytes: props byte 0x00, dict_le32
+  `0x30000000`, size field `u64::MAX`, then 4 zero bytes).
+- The class: `ERROR: libFuzzer: out-of-memory (malloc(2147483648))` in
+  `<RawVec<u8>>::grow_one` (`alloc::vec::push`) ← `lazippy/src/decode/dict.rs:100`
+  (`push_literal`) ← `lazippy/src/decode/engine.rs:288` (`decode_literal`) ←
+  `lazippy/src/decode/engine.rs:231` (`decode_to_marker`) ←
+  `lazippy/src/decode/mod.rs:110` (`decode_unsized`).
+- Hypothesis: on an **unsized** `.lzma` stream (size field `= u64::MAX`, the
+  classic end-marker convention), `decode_to_marker`'s only stop condition is
+  the stream's own end-marker symbol. A stream that never reaches that
+  symbol — e.g. an all-zeros range-decoder body, where `RangeDecoder` pads
+  past the end with zeros — decodes literals forever, pushing bytes into the
+  output vec with no bound. Growth in this artifact: 2 GiB output from a
+  20-byte input. The fix belongs to lazippy (cap the unsized walk's output
+  growth, e.g. against a caller-side bound or the range decoder's input
+  consumption), not one-line against 7zippy — the LZMA row's Fuzz cell goes
+  🟡 blocked-fix.
