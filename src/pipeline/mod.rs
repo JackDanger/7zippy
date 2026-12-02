@@ -355,6 +355,41 @@ pub fn encode_single_coder_folder(
     Ok((packed, folder))
 }
 
+/// Encode several files through the coder's batched route when it has one
+/// ([`Coder::encode_all`]): one packed stream + one single-coder folder per
+/// input, in input order, byte-identical to [`encode_single_coder_folder`]
+/// per file. `None` when the coder has no batched route — the caller's
+/// per-file fan-out stays the production path there.
+type PackedFolder = (Vec<u8>, Folder);
+
+pub fn encode_single_coder_folders_batched(
+    coder: &dyn Coder,
+    unpacked: &[&[u8]],
+) -> Option<SevenZippyResult<Vec<PackedFolder>>> {
+    let batched = coder.encode_all(unpacked)?;
+    Some(batched.map(|packed_streams| {
+        packed_streams
+            .into_iter()
+            .zip(unpacked.iter())
+            .map(|(packed, content)| {
+                let folder = Folder {
+                    coders: vec![CoderMeta {
+                        method_id: coder.method_id(),
+                        num_in_streams: 1,
+                        num_out_streams: 1,
+                        properties: coder.properties(),
+                    }],
+                    bonds: vec![],
+                    packed_stream_indices: vec![0],
+                    unpack_sizes: vec![content.len() as u64],
+                    unpack_crc: Some(crc32(content)),
+                };
+                (packed, folder)
+            })
+            .collect()
+    }))
+}
+
 /// Convenience: encode using the in-tree Copy coder.
 pub fn encode_copy_folder(unpacked: &[u8]) -> SevenZippyResult<(Vec<u8>, Folder)> {
     encode_single_coder_folder(&CopyCoder, unpacked)
