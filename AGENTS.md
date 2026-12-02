@@ -42,6 +42,9 @@ corpus (silesia + jackdanger's squishy).
 ├── src/cli.rs                the 7zippy binary (drives the library paths)
 ├── src/tests/                layer0..7 tests + oracle harness (7zz shelling)
 ├── benches/                  criterion benches (fixtures, not the census)
+├── fuzz/                     libFuzzer harness; self-owned workspace, nightly
+│                             targets: fuzz_parse / fuzz_parse_extract /
+│                             fuzz_parse_extract_solid over the lib API
 ├── corpora/                  corpus fetcher + pinned fixtures; squishy shas
 │                             pinned in corpora/squishy/MANIFEST.json
 ├── scripts/
@@ -88,6 +91,10 @@ file through the legacy 1:1 path).
 cargo build --release                    # binary at target/release/7zippy
 cargo test --workspace                   # fast suite
 make oracle-check                        # 7zz round-trips (vendor/bin/7zz)
+# fuzz harness (separate workspace; never built by the root):
+cd fuzz && RUSTUP_TOOLCHAIN=nightly cargo fuzz run fuzz_parse -- -max_total_time=120
+# (nightly override because rust-toolchain.toml pins stable; ASAN_OPTIONS=
+#  detect_leaks=0 silences container leak noise)
 make corpora                             # silesia + enwik8 + calgary + squishy
 CENSUS_THREADS=4 scripts/census/run.sh   # ~10 min -> /tmp/7zippy-census
 python3 scripts/census/report.py /tmp/7zippy-census/census.jsonl
