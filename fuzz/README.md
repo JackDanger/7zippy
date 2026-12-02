@@ -2,8 +2,9 @@
 
 libFuzzer targets over `sevenzippy`'s public library API, plus — since the
 `fuzz/codec-decode` slice — the sibling crates' public decode APIs
-(the craftable attack surface behind `t`/`x`). Six targets, one surface
-each:
+(the craftable attack surface behind `t`/`x`) and — since the
+`fuzz/codec-rows-closeout` slice — the four remaining codec decode
+surfaces behind one multi-surface target:
 
 | target | calls | gate |
 |---|---|---|
@@ -13,14 +14,27 @@ each:
 | `fuzz_lzma2_chunks` | `xzippy::decode::decode_7z(stream, &props_byte, unpacked_size)` — the LZMA2 chunk walk behind `pipeline::lzma2::decode` | any byte stream yields `Ok` or a clean `Err`; the props byte (dict-size code) rides the input |
 | `fuzz_lzma_stream` | `lazippy::decode::decode(.lzma-file)` over a rebuilt 13-byte header (props byte raw; dict/size folded ≤ 8 MiB in-harness) | any byte stream yields `Ok` or a clean `Err`; the sized and `u64::MAX`-marker (`decode_to_marker`) paths both ride the input |
 | `fuzz_decode_chain` | `ArchiveBuilder`-built chain archive → input-driven mangle (XOR patch program + tail truncation) → `Archive::parse` → `reader().extract_all()` (+ `extract_all_with_password` when the parsed folder set holds an AES coder) | the folder-decode dispatch behind chained-coder folders (generic `decode_chain` + the dedicated BCJ2 / AES routes); clean `Err` or successful decode only — panics/UB are the finding |
+| `fuzz_codec_streams` | byte 0 picks the surface (`% 4`): `pippyzippy::decode` (PPMd7), `bzippy2::decode`, `gzippy::deflate_decode` (raw deflate), `gzippy::decompress_deflate64` | the four remaining codec decode surfaces, each fuzzed whole-input; `Ok` or a clean `Err` on any stream — panics/UB are the finding |
 
 The codec targets ride the same path deps the root crate uses
 (`../../lazippy`, `../../lazippier` — anchored at this repo's parent, which is
-exactly what `scripts/checkout_siblings.sh` lays out for CI). The harness
-keeps back only caller-side resource policy (dict + declared-size caps); the
+exactly what `scripts/checkout_siblings.sh` lays out for CI; `fuzz_codec_streams`
+adds `../../pippyzippy` and `../../bzippy2` the same way, while gzippy stays
+registry-resolved on version 0.8 exactly like the root crate — checkout_siblings
+does not clone it). The harness
+keeps back only caller-side resource policy (dict + declared-size caps; for
+PPMd a props fold to order 2..=64 / model mem rungs ≤ 1 MiB and an output
+gate of ≤ input.len() × 16 — `pippyzippy::decode` takes the unpacked length
+as an argument and allocates the whole output inside the crate, so that
+clamp is the allocation gate for arbitrary props); the
 walkers themselves stay fully input-driven. Seeds per codec target: streams
 built with the repo's own `encode_7z` writers + garbage-tail and truncation
-shapes.
+shapes; for `fuzz_codec_streams`, 67 per-surface streams built with each
+sibling's own public encoder (`pippyzippy::encode`, `bzippy2::encode`,
+`gzippy::deflate_encode`, `gzippy::compress_deflate64`) over
+repeat/identical/pseudo-random/small/empty shapes plus truncation, head
+clobber and garbage — every pristine seed round-trips through the same
+decode call the harness makes before it is committed.
 
 The chain target (`fuzz_decode_chain`, the `fuzz/decode-chain` slice) drives
 the *archive* route instead: byte 0 of the input picks 1 of 16 bounded
@@ -45,6 +59,7 @@ cargo fuzz run fuzz_parse_extract_solid -- -max_total_time=120
 cargo fuzz run fuzz_lzma2_chunks      -- -max_total_time=120
 cargo fuzz run fuzz_lzma_stream       -- -max_total_time=120
 cargo fuzz run fuzz_decode_chain      -- -max_total_time=120
+cargo fuzz run fuzz_codec_streams     -- -max_total_time=120
 ```
 
 - Build needs nightly (`rustup toolchain install nightly --profile minimal`)
@@ -161,3 +176,51 @@ run itself.
   path that produces it.
 - `STATUS.md` Fuzz cells for the BCJ ×6 / Delta / BCJ2 chain rows move
   ⬜ → 🟡 (harness-landed, clean); LZMA2 already rides 🟡.
+
+## Fourth probe — the codec-streams surfaces (2026-12-02, `fuzz/codec-rows-closeout`)
+
+Seventh target `fuzz_codec_streams`: one target, four scan surfaces behind a
+byte-0 selector, closing the remaining sibling decode rows in `STATUS.md`:
+
+- `pippyzippy::decode` (PPMd7): byte 1 folds to `(order, mem_size)`: order
+  through ppmd-rust's valid band 2..=64, mem over four ladder rungs
+  (1 MiB / 8 KiB / 64 KiB / 2048) — the caller-side stand-in for the props
+  allocation class (`Ppmd7Decoder::new` validates mem in 2048..=u32::MAX-36
+  and allocates the whole model up front, so raw props would drive a
+  ~4 GiB allocation per exec). The output length is the API's explicit
+  `uncompressed_size` argument — no callback form exists and the output
+  buffer is allocated inside the crate before decoding — clamped to
+  ≤ input.len() × 16 and 8 MiB (the gate bound the task prescribed; honest
+  callers take a member's unpacked length from archive metadata). bytes 2..6
+  ride the claimed size, bytes 6.. the stream.
+- `bzippy2::decode` / `gzippy::deflate_decode` / `gzippy::decompress_deflate64`:
+  whole-input over bytes 1.., no size parameter (self-terminating formats);
+  nothing to gate.
+
+67 committed seeds (the whole shared corpus
+`fuzz/corpus/fuzz_codec_streams/`): ~17 per surface built with each
+sibling's own encoder (repeat / identical-byte / pseudo-random / small /
+empty / two-stream-bzip2 shapes + 64-byte garbage tails, 16-byte head
+clobbers, three truncation points, BZh9-magic / stored-block /
+reserved-block-type garbage, one selector-wrap seed per surface). Every
+pristine seed round-trips through the exact harness call before commit; the
+two over-ratio ppmd shapes (4 KiB zeros / 4 KiB repeats compress far above
+16:1) decode as clean gated prefix-`Ok`s instead — the recorded effect of
+the output gate, not an error class.
+
+- 120 s receipt: **clean** — 17,821 runs (~147/s), cov 2,512 / ft 9,873,
+  corpus grew 67 seeds → 784 units (all run-grown units discarded; the
+  committed corpus stays the 67 reproducible seeds), empty artifacts, no
+  panic / sanitizer hit. First-run NEW_FUNC lines confirm all four surfaces
+  live (`ppmd_rust::internal::ppmd7::PPMd7::insert_node`,
+  `gzippy::error::GzippyError::decompression` ctor, bzip2 block paths).
+- `STATUS.md` Fuzz cells: PPMd / BZip2 / Deflate / Deflate64 move
+  ⬜ → 🟡 (harness-landed, clean). Copy and AES move ⬜ → 🟡 on committed
+  evidence of the existing paths rather than a new target: Copy is covered
+  by the `fuzz_parse_extract` corpus's `copy_only.7z` / `copy_only_64k.7z`
+  fixtures (7zz-generated Copy-coder archives, Copy asserted in
+  `layer1_container.rs`, extract-driven by the container target every run)
+  plus `fuzz_decode_chain`'s copy lane (`chain_copy_text.bin`, PR #66); AES
+  is covered by `fuzz_decode_chain`'s AES+LZMA2 lane with the
+  password-routed `extract_all_with_password` pass (`chain_aes_lzma2_text.bin`,
+  PR #66). With that, no ⬜ remains in the `STATUS.md` Fuzz column.
