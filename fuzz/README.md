@@ -2,7 +2,7 @@
 
 libFuzzer targets over `sevenzippy`'s public library API, plus — since the
 `fuzz/codec-decode` slice — the sibling crates' public decode APIs
-(the craftable attack surface behind `t`/`x`). Five targets, one surface
+(the craftable attack surface behind `t`/`x`). Six targets, one surface
 each:
 
 | target | calls | gate |
@@ -12,6 +12,7 @@ each:
 | `fuzz_parse_extract_solid` | `Archive::parse` → `header().main_streams` (+ `num_total_unpack_streams >= 2` gate) → `file_substream_slots()` → `extract_all` | drives the PR #46 sub-stream bookkeeping (multi-folder / solid folders); single-stream archives return early |
 | `fuzz_lzma2_chunks` | `xzippy::decode::decode_7z(stream, &props_byte, unpacked_size)` — the LZMA2 chunk walk behind `pipeline::lzma2::decode` | any byte stream yields `Ok` or a clean `Err`; the props byte (dict-size code) rides the input |
 | `fuzz_lzma_stream` | `lazippy::decode::decode(.lzma-file)` over a rebuilt 13-byte header (props byte raw; dict/size folded ≤ 8 MiB in-harness) | any byte stream yields `Ok` or a clean `Err`; the sized and `u64::MAX`-marker (`decode_to_marker`) paths both ride the input |
+| `fuzz_decode_chain` | `ArchiveBuilder`-built chain archive → input-driven mangle (XOR patch program + tail truncation) → `Archive::parse` → `reader().extract_all()` (+ `extract_all_with_password` when the parsed folder set holds an AES coder) | the folder-decode dispatch behind chained-coder folders (generic `decode_chain` + the dedicated BCJ2 / AES routes); clean `Err` or successful decode only — panics/UB are the finding |
 
 The codec targets ride the same path deps the root crate uses
 (`../../lazippy`, `../../lazippier` — anchored at this repo's parent, which is
@@ -21,6 +22,20 @@ walkers themselves stay fully input-driven. Seeds per codec target: streams
 built with the repo's own `encode_7z` writers + garbage-tail and truncation
 shapes.
 
+The chain target (`fuzz_decode_chain`, the `fuzz/decode-chain` slice) drives
+the *archive* route instead: byte 0 of the input picks 1 of 16 bounded
+CoderSpec lanes (copy; lzma2; lzma; memory-safe pairs — copy→copy,
+delta→copy, delta→lzma, delta→lzma2; BCJ x86 / ARM / ARM-Thumb / PPC / IA64
+/ SPARC before lzma2; x86 before raw lzma; BCJ2 four-stream; AES+LZMA2),
+byte 1 the level over bounded dicts (64 KiB–1 MiB) and delta distances
+(1–8 — the harness cap sits far under `DeltaCoder`'s own spec clamp of 256),
+byte 2 the shape (patch steps 0–7 + tail truncation none/7-8/3-4/1-2), and
+bytes 3.. are both the live payload (rebuilt through `ArchiveBuilder` each
+exec, ≤ 4 KiB) and the patch program — 3-byte `(offset LE u16, xor-value)`
+steps applied to the built archive before parse. Zeroed shape bytes keep the
+archive pristine, so seeds land the corpus directly on the deep chain-decode
+paths.
+
 ## Run
 
 ```bash
@@ -29,6 +44,7 @@ cargo fuzz run fuzz_parse_extract     -- -max_total_time=120
 cargo fuzz run fuzz_parse_extract_solid -- -max_total_time=120
 cargo fuzz run fuzz_lzma2_chunks      -- -max_total_time=120
 cargo fuzz run fuzz_lzma_stream       -- -max_total_time=120
+cargo fuzz run fuzz_decode_chain      -- -max_total_time=120
 ```
 
 - Build needs nightly (`rustup toolchain install nightly --profile minimal`)
@@ -45,8 +61,13 @@ cargo fuzz run fuzz_lzma_stream       -- -max_total_time=120
 - Seed corpus (`fuzz/corpus/<target>/`, committed): the fixture archives
   (`corpora/fixtures/archives/*.7z`), one multi-file archive built by this
   repo's `7zippy a`, a 4 KiB head of a census bundle, and hex garbage
-  (signature-only/leading-garbage shapes). Run-grown units are discarded
-  before committing — the committed seeds are the reproducible floor.
+  (signature-only/leading-garbage shapes); for `fuzz_decode_chain`: 18
+  lanes/shape seeds — every prospective chain archive round-trips through
+  the repo's own writer + parser before it becomes a seed, two payloads ride
+  7zz-crafted chain archives (`-m0=delta:3 -m1=lzma2:d=64k`,
+  `-m0=bcj -m1=lzma2:d=64k`), plus one truncated-tail seed and one
+  header-garbage patch pod. Run-grown units are discarded before committing
+  — the committed seeds are the reproducible floor.
 
 ## Crash protocol (this slice's receipt)
 
@@ -113,3 +134,30 @@ lazippy main with both patches:
 - `fuzz_parse*` targets: all clean (see the post-#13 entry above).
 
 The quarantined crash inputs stay committed as regression gates.
+
+## Third probe — the chained-coder lanes (2026-12-02, `fuzz/decode-chain`)
+
+Sixth target `fuzz_decode_chain`: the harness builds a chain archive per
+exec from the input's own live payload through `ArchiveBuilder` (16 bounded
+CoderSpec lanes — copy / lzma / lzma2 singles, copy→copy, delta→copy,
+delta→lzma, delta→lzma2, BCJ x86/ARM/ARM-Thumb/PPC/IA64/SPARC→lzma2,
+x86→lzma, BCJ2 four-stream, AES+LZMA2), then the input's patch program +
+truncation selector mangle the built bytes before
+`Archive::parse → reader().extract_all()` (+ the password-routed pass only
+when the parsed folder set actually holds an AES coder). Runnable with the
+same nightly + `ASAN_OPTIONS=detect_leaks=0` recipe; no `7zz` needed for the
+run itself.
+
+- 120 s receipt: **clean** — 6,442 runs (~53/s), cov 6,540 / ft 17,888,
+  corpus grew 18 seeds → 974 units (all run-grown units discarded; the
+  committed corpus stays the 18 reproducible seeds), no artifacts, no
+  panic/sanitizer hit.
+- The lanes ride the generic `decode_chain` bond-graph walk (2-coder
+  one-bond folders with dict sizes 64k/256k/1m riding the input) and the
+  BCJ2 four-stream / AES+LZMA2 dedicated paths; mangled folder metadata and
+  truncated tails ride the same parse → extract route the container targets
+  already cover. Every mutated input ended in a clean `Err` or a successful
+  decode — the folder-decode surface stayed solid behind the same write
+  path that produces it.
+- `STATUS.md` Fuzz cells for the BCJ ×6 / Delta / BCJ2 chain rows move
+  ⬜ → 🟡 (harness-landed, clean); LZMA2 already rides 🟡.

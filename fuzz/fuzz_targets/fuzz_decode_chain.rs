@@ -1,0 +1,269 @@
+//! Fuzz the chained-coder folder-decode dispatch behind `x`/`t`: the generic
+//! bond-graph walk (`pipeline::decode_chain`) and the dedicated BCJ2 / AES
+//! folder routes it hands off to.
+//!
+//! Unlike the codec targets (#64) this one does not drive a sibling decode
+//! API directly — it drives the *archive* route: the harness builds a real
+//! chain archive with this repo's own writer (`ArchiveBuilder`, the same
+//! encode path the CLI rides), then the fuzz input mangles those bytes
+//! before `Archive::parse → reader().extract*()` runs. Everything the
+//! builder emits must not panic the reader: a clean `Err` (invalid header,
+//! CRC reject, codec error, unsupported coder, …) or a successful decode is
+//! the only acceptable outcome; a panic, hang, or sanitizer abort is a
+//! finding.
+//!
+//! The input's first three bytes pick a bounded CoderSpec over the layer5 /
+//! layer1 route (the same shapes `oracle::CoderSpec` encodes as `-m`
+//! arguments):
+//!
+//! - byte 0: lane selector (`% 16`): copy, lzma2, lzma, memory-safe pairs
+//!   (copy→copy, delta→copy, delta→lzma, delta→lzma2), the BCJ family ×6
+//!   before lzma2 (7zz's default-shaped two-coder folders) plus x86→lzma,
+//!   the BCJ2 four-stream lane, and the AES+LZMA2 lane.
+//! - byte 1: level selector over bounded dicts (64 KiB–1 MiB) and bounded
+//!   delta distances (1–8; `DeltaCoder` itself clamps the spec max 256 —
+//!   the harness cap sits far under the format's ceiling).
+//! - byte 2: shape selector: low 3 bits = patch steps (0 → the lane's
+//!   pristine archive), high 2 bits = tail truncation (none / 7/8 / 3/4 /
+//!   1/2 of the bytes kept).
+//! - bytes 3..: the live payload for the builder **and** the patch program —
+//!   3-byte steps `(offset LE u16, xor-value)` applied to the built archive.
+//!   Zeroed steps keep the archive valid, so the corpus lands directly on
+//!   deep decode paths; a step flips one byte anywhere in the container
+//!   (coded streams, folder metadata, CRC fields).
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use sevenzippy::container::{Bond, Coder as CoderMeta, Folder, MethodId};
+use sevenzippy::pipeline::bcj::{BcjArch, BcjCoder};
+use sevenzippy::pipeline::delta::DeltaCoder;
+use sevenzippy::pipeline::lzma::LzmaCoder;
+use sevenzippy::pipeline::lzma2::Lzma2Coder;
+use sevenzippy::pipeline::{Coder, CopyCoder};
+use sevenzippy::ArchiveBuilder;
+
+/// Password for the AES+LZMA2 lane (`ArchiveBuilder::add_encrypted_file`)
+/// and the password-routed extraction pass.
+const PASSWORD: &str = "decode-chain-fuzz";
+
+/// Bounded dictionary sizes for the LZMA / LZMA2 lanes (byte 1 picks).
+const DICTS: [u32; 3] = [1 << 16, 1 << 18, 1 << 20];
+
+/// Caller-side payload cap: chain encodes run per exec, so keep the live
+/// payload (and each exec's encode work) bounded.
+const PAYLOAD_CAP: usize = 4 * 1024;
+
+/// Patch-program cap: at most 7 byte flips per input.
+const PATCH_STEP_CAP: usize = 7;
+
+/// Fallback payloads for inputs too short to carry bytes (keeps every lane
+/// reachable from sub-8-byte inputs).
+const LEVEL0_PAYLOADS: [&[u8]; 4] = [
+    b"7zippy decode-chain fuzzer empty lane payload",
+    &[0u8; 64],
+    b"x86\x90binary-ish\x90payload\x90e8e8ebebebc3c3c3909090",
+    b"audio-ish interleaved channels \x40\x80\x41\x81\x42\x82 for delta lanes",
+];
+
+/// Delta distances the harness calls good practice (spec max is 256 and
+/// `DeltaCoder` clamps to it; the fuzz-side cap stays far under).
+const DELTA_DISTANCES: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Chain-fold one inner filter (applied first on encode) under one outer
+/// compressor: the two-coder one-bond folder shape 7zz writes for
+/// `-m0=<filter> -m1=<coder>` (gotcha #2: plain `7zz a` at `-mx≥5` emits
+/// these chains by default, so the reader's bond-graph path must be honest).
+fn filter_under_compressor(
+    filter: &dyn Coder,
+    compressor: &dyn Coder,
+    payload: &[u8],
+) -> Option<(Folder, Vec<u8>)> {
+    let filtered: Vec<u8> = filter.encode(payload).ok()?;
+    let packed: Vec<u8> = compressor.encode(&filtered).ok()?;
+    let folder = Folder {
+        coders: vec![
+            // Outer coder: reads the packed stream, outputs `filtered`.
+            CoderMeta {
+                method_id: compressor.method_id(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: compressor.properties(),
+            },
+            // Inner coder: bonded to the outer coder's output, its own output
+            // is the folder's final stream (the plaintext).
+            CoderMeta {
+                method_id: filter.method_id(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: filter.properties(),
+            },
+        ],
+        bonds: vec![Bond {
+            in_index: 1,
+            out_index: 0,
+        }],
+        packed_stream_indices: vec![0],
+        unpack_sizes: vec![filtered.len() as u64, payload.len() as u64],
+        unpack_crc: None,
+    };
+    Some((folder, packed))
+}
+
+fuzz_target!(|data: &[u8]| {
+    // ── Spec selection (bounded; short inputs fall back to defaults) ──────────
+    let lane = data.first().map_or(0, |&b| b % 16);
+    let level = data.get(1).map_or(0, |&b| b);
+    let shape = data.get(2).map_or(0, |&b| b);
+    let dict_size = DICTS[level as usize % DICTS.len()];
+    let delta_distance = DELTA_DISTANCES[(level % 8) as usize];
+
+    // ── Live payload: the archive is rebuilt from in-memory bytes per exec ───
+    let mut payload: Vec<u8> = data.get(3..).map_or(Vec::new(), |d| d.to_vec());
+    if payload.len() > PAYLOAD_CAP {
+        payload.truncate(PAYLOAD_CAP);
+    }
+    if payload.is_empty() {
+        payload = LEVEL0_PAYLOADS[(level >> 3) as usize & 3].to_vec();
+    }
+
+    // ── Build the lane's chain archive with the repo's own writer ────────────
+    // `add_encoded_file` carries the pre-built folder metadata; the file CRC
+    // rides as 0 here (extract() never verifies SubStreams CRCs, and mangled
+    // header CRCs are exactly the surface under test — the real writer path
+    // emits crc32(content)).
+    let mut builder = ArchiveBuilder::new();
+    let mut build_ok = true;
+    match lane {
+        0 => {
+            builder.add_copy_file("f", payload.clone());
+        }
+        1 => {
+            builder.add_file(
+                "f",
+                payload,
+                Box::new(Lzma2Coder::with_dict_size(dict_size)),
+            );
+        }
+        2 => {
+            builder.add_file("f", payload, Box::new(LzmaCoder::with_dict_size(dict_size)));
+        }
+        3 | 6 => {
+            // Memory-safe pairs whose outer coder is Copy: copy→copy (pure
+            // two-coder bond-graph identity) and delta→copy (the filter rides
+            // the generic chain walk, no codec between it and the output).
+            let inner: Box<dyn Coder> = match lane {
+                3 => Box::new(CopyCoder),
+                _ => Box::new(DeltaCoder::new(delta_distance)),
+            };
+            if let Some((folder, packed)) =
+                filter_under_compressor(inner.as_ref(), &CopyCoder, &payload)
+            {
+                builder.add_encoded_file("f", vec![packed], folder, 0);
+            } else {
+                build_ok = false;
+            }
+        }
+        4 => {
+            if let Some((folder, packed)) = filter_under_compressor(
+                &DeltaCoder::new(delta_distance),
+                &Lzma2Coder::with_dict_size(dict_size),
+                &payload,
+            ) {
+                builder.add_encoded_file("f", vec![packed], folder, 0);
+            } else {
+                build_ok = false;
+            }
+        }
+        5 => {
+            if let Some((folder, packed)) = filter_under_compressor(
+                &DeltaCoder::new(delta_distance),
+                &LzmaCoder::with_dict_size(dict_size),
+                &payload,
+            ) {
+                builder.add_encoded_file("f", vec![packed], folder, 0);
+            } else {
+                build_ok = false;
+            }
+        }
+        7..=13 => {
+            let arch = match lane {
+                8 => BcjArch::Arm,
+                9 => BcjArch::ArmThumb,
+                10 => BcjArch::PowerPc,
+                11 => BcjArch::Ia64,
+                12 => BcjArch::Sparc,
+                _ => BcjArch::X86,
+            };
+            // Lane 7 wires x86 under lzma2 (7zz's default two-coder shape);
+            // lane 13 is the alternate pair x86 under raw lzma.
+            let outer: Box<dyn Coder> = if lane == 13 {
+                Box::new(LzmaCoder::with_dict_size(dict_size))
+            } else {
+                Box::new(Lzma2Coder::with_dict_size(dict_size))
+            };
+            if let Some((folder, packed)) =
+                filter_under_compressor(&BcjCoder::new(arch), outer.as_ref(), &payload)
+            {
+                builder.add_encoded_file("f", vec![packed], folder, 0);
+            } else {
+                build_ok = false;
+            }
+        }
+        14 => {
+            builder.add_bcj2_file("f", payload);
+        }
+        _ => {
+            builder.add_encrypted_file("f", payload, PASSWORD);
+        }
+    }
+    if !build_ok {
+        return;
+    }
+    let mut arc = match builder.build() {
+        Ok(bytes) => bytes,
+        // Encoder rejects are the writer's own clean behavior, not findings.
+        Err(_) => return,
+    };
+
+    // ── Mangle the built archive with the fuzz input's patch program ─────────
+    if shape >> 3 != 0 {
+        // Tail truncation: drop the last ~1/8, ~1/4, or ~1/2 of the bytes.
+        let (num, den) = match (shape >> 3) & 0x3 {
+            1 => (7, 8),
+            2 => (3, 4),
+            _ => (1, 2),
+        };
+        arc.truncate(arc.len().max(32) * num / den);
+    }
+    let steps = ((shape & 0x07) as usize).min(PATCH_STEP_CAP);
+    let ctl = data.get(3..).map_or(&[][..], |d| d);
+    if !arc.is_empty() {
+        for k in 0..steps {
+            if k * 3 + 2 >= ctl.len() {
+                break;
+            }
+            let off = u16::from_le_bytes([ctl[k * 3], ctl[k * 3 + 1]]) as usize;
+            let arc_len = arc.len();
+            arc[off % arc_len] ^= ctl[k * 3 + 2];
+        }
+    }
+
+    // ── Parse + extract: clean Err or success; panic/UB is the finding ───────
+    if let Ok(archive) = sevenzippy::Archive::parse(&arc) {
+        let _ = archive.reader().extract_all();
+        // The password pass only re-decodes when the parsed folder set really
+        // holds an AES coder (the other 15 lanes would just repeat the work).
+        let has_aes_coder = archive.header().main_streams.as_ref().is_some_and(|ms| {
+            ms.folders.iter().any(|folder| {
+                folder
+                    .coders
+                    .iter()
+                    .any(|c| c.method_id == MethodId::aes_sha256())
+            })
+        });
+        if has_aes_coder {
+            let _ = archive.reader().extract_all_with_password(PASSWORD);
+        }
+    }
+});
