@@ -60,3 +60,16 @@ First probe (2026-12-02, ~120 s per target):
   artifact, sha256 c04da0a21637…506b). The fix belongs to lazippier (validate
   the prop or wrap the shift upstream of `literal_sub_index`) — out of this
   repo's slice, tracked as a HIGH PRIORITY follow-up.
+
+## Post-fix re-run (2026-12-02)
+
+The lc=0 class found in the first session was fixed on xzippy's side by
+`fix(decode)` (xzippy#13, merged): the literal sub-coder index no longer
+shifts by 8 for the legal lc=0 props. Re-run with lazippier at that main:
+
+- `fuzz_parse`: clean.
+- `fuzz_parse_extract`: 620,349 runs in 121 s, clean.
+- `fuzz_parse_extract_solid`: 1,025,376 runs in 121 s, clean.
+
+The quarantined inputs in `fuzz/crashes/` all pass single-input runs
+against the fixed build; they stay committed as regression gates.
