@@ -45,17 +45,27 @@ pub(crate) mod decode_tap {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static FOLDER_DECODES: AtomicUsize = AtomicUsize::new(0);
+    // Tests that reset+assert the tap are mutually exclusive: they run
+    // concurrently in the test binary (cargo's default parallel runner),
+    // and one test's reset() would otherwise erase the window another
+    // test is asserting in — a count-pollution race that failed this
+    // suite only on faster cross-arch runners.
+    static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(crate) fn bump() {
+        let _guard = WINDOW.lock().expect("decode tap lock");
         FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn count() -> usize {
-        FOLDER_DECODES.load(Ordering::Relaxed)
+    pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = WINDOW.lock().expect("decode tap lock");
+        FOLDER_DECODES.store(0, Ordering::Relaxed);
+        f()
     }
 
-    pub fn reset() {
-        FOLDER_DECODES.store(0, Ordering::Relaxed);
+    /// Count the tap inside an already-open window.
+    pub fn count_scoped() -> usize {
+        FOLDER_DECODES.load(Ordering::Relaxed)
     }
 }
 
