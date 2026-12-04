@@ -42,25 +42,34 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 /// src/read.rs). Compiled nowhere outside `cargo test`.
 #[cfg(test)]
 pub(crate) mod decode_tap {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static FOLDER_DECODES: AtomicUsize = AtomicUsize::new(0);
-    // Tests that reset+assert the tap are mutually exclusive: they run
-    // concurrently in the test binary (cargo's default parallel runner),
-    // and one test's reset() would otherwise erase the window another
-    // test is asserting in — a count-pollution race that failed this
-    // suite only on faster cross-arch runners.
+    // Window exclusivity: tests that assert the tap must not run their
+    // reset+assert windows concurrently (cargo's default parallel runner —
+    // the x86_64 runner hit the zero-info count race once). The decode side
+    // must NOT take this lock: `bump` runs inside the open window (on the
+    // window's own thread and its parallel-batch workers), and a lock there
+    // would re-enter the mutex the window already holds and hang the suite.
+    // The WINDOW_OPEN flag keeps runs windowless-by-default: only decodes
+    // inside an open window are counted, so out-of-window extraction
+    // traffic in other tests is a no-op.
     static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
     pub(crate) fn bump() {
-        let _guard = WINDOW.lock().expect("decode tap lock");
-        FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+        if WINDOW_OPEN.load(Ordering::Relaxed) {
+            FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
         let _guard = WINDOW.lock().expect("decode tap lock");
         FOLDER_DECODES.store(0, Ordering::Relaxed);
-        f()
+        WINDOW_OPEN.store(true, Ordering::Relaxed);
+        let out = f();
+        WINDOW_OPEN.store(false, Ordering::Relaxed);
+        out
     }
 
     /// Count the tap inside an already-open window.
