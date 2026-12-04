@@ -1,6 +1,12 @@
-//! AES-256-CBC multi-coder folder decoder.
+//! AES-256-CBC folder decode/encode support.
 //!
-//! 7z AES archives use a 2-coder folder topology:
+//! In 7z the AES coder is the folder's **outer** stage: its input is the
+//! folder's packed stream, and its decrypted output feeds the folder's
+//! remaining coder graph through a bond. What holds that inner graph decides
+//! the decode route:
+//!
+//! - The 7zz default at `-mx<5` (and 7zippy's own writer) emits the bare
+//!   2-coder pair — [`decode_aes_folder`]:
 //!
 //! ```text
 //! Coders (in order):
@@ -17,16 +23,30 @@
 //!                            → LZMA2 decompresses → final output
 //! ```
 //!
-//! The inner compressor is typically LZMA2 (the 7zz default), but may be
-//! any single-stream coder. This Phase 1 implementation handles only
-//! AES+LZMA2.
+//! - At `-mx≥5` 7zz auto-inserts a filter before the compressor (the BCJ
+//!   x86 filter on winexe-like members), so the AES folder wraps a *chain*:
+//!   `7zz a -t7z -m0=lzma2 -md=1m -mx=5 -p…` on an x86 PE emits coders
+//!   `[AES, LZMA2, BCJ-x86]` with bonds `{(1,0),(2,1)}` and one packed
+//!   stream. The parser already models that shape; the folder decodes
+//!   through the generic `decode_chain` bond-graph walk with the AES coder
+//!   swapped in as a password-carrying decrypt stage
+//!   ([`AesDecryptCoder`]) — the decryption output is one of the folder's
+//!   input streams for the inner coder graph, exactly as without AES, and
+//!   after decrypt the post-AES chain decodes like any unencrypted chain.
 //!
 //! ## Password API
 //!
 //! AES decryption requires a user-supplied password. The password is passed
 //! separately from the packed data and is not stored in the archive.
 
+use crate::container::{Coder as CoderMeta, MethodId};
 use crate::error::{SevenZippyError, SevenZippyResult};
+
+/// Is this folder coder the AES-256 + SHA-256 coder (`[0x06,0xF1,0x07,0x01]`)?
+#[cfg(feature = "aes")]
+pub(crate) fn is_aes_coder(coder: &CoderMeta) -> bool {
+    coder.method_id == MethodId(vec![0x06, 0xF1, 0x07, 0x01])
+}
 
 /// Is this a canonical AES+LZMA2 folder?
 ///
@@ -35,30 +55,78 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 /// - Exactly 1 bond: in_index=1, out_index=0
 /// - Exactly 1 packed stream index
 pub fn is_aes_lzma2_folder(folder: &crate::container::Folder) -> bool {
-    use crate::container::MethodId;
-    if folder.coders.len() != 2 {
-        return false;
-    }
-    if folder.bonds.len() != 1 {
-        return false;
-    }
-    if folder.packed_stream_indices.len() != 1 {
-        return false;
-    }
-    let aes_id = MethodId(vec![0x06, 0xF1, 0x07, 0x01]);
     let lzma2_id = MethodId(vec![0x21]);
-    folder.coders[0].method_id == aes_id && folder.coders[1].method_id == lzma2_id
+    folder.coders.len() == 2
+        && folder.bonds.len() == 1
+        && folder.packed_stream_indices.len() == 1
+        && is_aes_coder(&folder.coders[0])
+        && folder.coders[1].method_id == lzma2_id
 }
 
 /// Is this any folder encrypted with AES (regardless of the inner coder)?
 ///
 /// Returns `true` if the first coder's method ID is `[0x06,0xF1,0x07,0x01]`.
-/// Used by `decode_folder` to route to `decode_aes_folder` and to give the
-/// caller a useful error if no password was provided.
+/// Used by `decode_folder` (reject without password) and
+/// `decode_folder_with_password` (route into the generic chain walk with the
+/// decrypt stage) to recognize encrypted folders.
 pub fn has_aes_coder(folder: &crate::container::Folder) -> bool {
-    use crate::container::MethodId;
-    let aes_id = MethodId(vec![0x06, 0xF1, 0x07, 0x01]);
-    folder.coders.first().is_some_and(|c| c.method_id == aes_id)
+    folder.coders.first().is_some_and(is_aes_coder)
+}
+
+/// The AES stage as a [`Coder`] for the generic chain walk: takes the packed
+/// (encrypted) bytes, decrypts them, and trims to the header-declared output
+/// size. AES-CBC ciphertext is zero-padded out to the 16-byte block; the
+/// folder header records the true stream length (both 7zz and our own writer
+/// put the pre-encryption size in that stream's unpack size), so the trim
+/// restores the exact stream the inner coders expect.
+#[cfg(feature = "aes")]
+pub(crate) struct AesDecryptCoder {
+    props: Vec<u8>,
+    password: String,
+}
+
+#[cfg(feature = "aes")]
+impl AesDecryptCoder {
+    /// Build the decrypt stage for one folder coder: its properties blob
+    /// (NumCyclesPower + IV) and the archive password.
+    pub(crate) fn new(coder_meta: &CoderMeta, password: &str) -> Self {
+        Self {
+            props: coder_meta.properties.clone(),
+            password: password.to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "aes")]
+impl crate::pipeline::Coder for AesDecryptCoder {
+    fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        let mut decrypted = lockzippy::decrypt::decrypt_7z(packed, &self.props, &self.password)
+            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+        let declared = unpacked_size as usize;
+        if decrypted.len() < declared {
+            return Err(SevenZippyError::invalid_header(format!(
+                "AES stream decrypts to {} bytes, header declares {unpacked_size}",
+                decrypted.len()
+            )));
+        }
+        // Everything past the declared length is the CBC block padding.
+        decrypted.truncate(declared);
+        Ok(decrypted)
+    }
+
+    fn encode(&self, _unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
+        Err(SevenZippyError::not_yet_implemented(
+            "AES decode stage (encryption rides encode_aes_folder)",
+        ))
+    }
+
+    fn method_id(&self) -> MethodId {
+        MethodId::aes_sha256()
+    }
+
+    fn properties(&self) -> Vec<u8> {
+        self.props.clone()
+    }
 }
 
 /// Result of encoding an AES+LZMA2 folder.
@@ -141,7 +209,15 @@ pub fn encode_aes_folder(
     }
 }
 
-/// Decode an AES+LZMA2 folder from a single packed stream byte slice.
+/// Decode the canonical AES+LZMA2 folder from a single packed stream byte slice.
+///
+/// This is the bare 2-coder pair route (`-mx<5` 7zz default, our own
+/// writer): decrypt the packed stream, then LZMA2-decompress it directly.
+/// AES folders whose inner coder graph is a *chain* (7zz's `-mx≥5`
+/// auto-filter on winexe-like members, e.g. BCJ→LZMA2 under AES) decode via
+/// `pipeline::decode_folder_with_password`, which substitutes the
+/// [`AesDecryptCoder`] stage into the generic bond-graph walk instead of
+/// coming here.
 ///
 /// # Arguments
 ///

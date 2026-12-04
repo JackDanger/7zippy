@@ -29,6 +29,11 @@ path = "../../lazippy"
 package = "xzippy"
 path = "../../lazippier"
 
+# The AES-over-chain lane encrypts the chain's packed stream with the same
+# sibling tree the library's aes feature links (checkout_siblings.sh list).
+[dependencies.lockzippy]
+path = "../../lockzippy"
+
 # The codec-streams target adds pippyzippy and bzippy2 the same way (both are
 # in checkout_siblings.sh's clone list, so `../../` resolves the same trees
 # the root crate links). gzippy stays registry-resolved on purpose: the root
