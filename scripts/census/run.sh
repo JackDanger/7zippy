@@ -6,6 +6,41 @@
 #   decode  "t" round-trip with CRC verification
 # Plus cross-checks: each engine must successfully decode the other's archive.
 #
+# Codec-breadth extension (v19, actions ADVERSARIAL_REVIEW.md F3 / F2 / F14 +
+# F28 / F8-R4): setting CENSUS_CODECS (default "lzma2", i.e. the v18 lanes)
+# turns on the extended census:
+#
+#   per-codec wall cells (F3: the 8 non-LZMA2 codecs had zero wall cells):
+#   one lane per coder in the list, matched settings through the pairs
+#     ours    `-m<method>[:<dict>]`     (src/cli.rs make_coder grammar)
+#     7zz     `-m0=<method[:dict]>`     (props pinned to the same settings)
+#   each lane emits encode_<codec>_us / encode_<codec>_7zz,
+#   decode_<codec>_us / decode_<codec>_7zz rows + cross-check byte-exact
+#   rows (each engine extracts the other's archive, diff -r against a truth
+#   copy of the member). Lanes the CLI cannot encode through the one
+#   production path (delta, bcj_x86, aes_lzma2 — no filter-chain or AES
+#   folder-encode route in `a`, F22) ride 7zz-written archives and measure
+#   the decode side; their us-encode cell simply does not exist (absence is
+#   the receipt's record — env.json's codec_writers table).
+#
+#   x walls (F2: every census decode wall was a `t` wall): an
+#   extract-to-disk wall row (`x`) for both engines, alongside `t`, on the
+#   LZMA2 lane and every codec lane. Receipt semantics note (F20): `7zippy x`
+#   does NOT verify SubStreams CRCs (src/cli.rs::cmd_extract — the only CLI
+#   CRC gate is cmd_test), `7zz x` does; the x rows carry the untimed
+#   byte-exactness verdict in an `exact` field instead.
+#
+#   CENSUS_REPEAT / member cap / lane metadata / sibling-crate heads are
+#   recorded in env.json so the receipt can self-certify (F14/F28).
+#
+#   CENSUS_LARGE_MB opens the large-member tier as a second sweep over
+#   members >= the cap (tool.bin / monorepo.tar / data.sqlite /
+#   weights.safetensors under the shipped caps), same lanes, corpus rows
+#   prefixed `large/` (F8/F25 slot: per-member decode at scale).
+#
+# With CENSUS_CODECS unset the harness is the v18 shape: the LZMA2 cells and
+# rows are byte-identical (no x rows, no codec lanes, no large tier).
+#
 # Output: $CENSUS_OUT/census.jsonl (one JSON object per line) and
 #         $CENSUS_OUT/env.json    (hardware/software receipt).
 # Postprocess with scripts/census/report.py.
@@ -15,6 +50,14 @@
 #   CENSUS_THREADS  threads recorded per cell (default: nproc)
 #   CENSUS_MAX_MB   skip members larger than this (default 64)
 #   CENSUS_LEVELS   7zz -mx levels, space separated (default: "5")
+#   CENSUS_CODECS   codec lanes, space separated (default: "lzma2").
+#                   Merely SETTING the var turns on the extended census;
+#                   known lanes: lzma ppmd bzip2 deflate deflate64 delta
+#                   bcj_x86 aes_lzma2. An unknown name records clean FAIL
+#                   rows for that lane and does not stop the sweep.
+#   CENSUS_REPEAT   repeats per timed call; median-of-N is the row value
+#                   (default 1; recorded in env.json)
+#   CENSUS_LARGE_MB large-member tier cap (default: unset/0 = tier off)
 #   Z7ZIPPY         path to our CLI (default target/release/7zippy)
 #   ZZ              path to 7zz (default vendor/bin/7zz, else PATH)
 
@@ -28,11 +71,19 @@ cpu_count() { nproc 2>/dev/null || sysctl -n hw.ncpu; }
 THREADS="${CENSUS_THREADS:-$(cpu_count)}"
 MAX_MB="${CENSUS_MAX_MB:-64}"
 LEVELS="${CENSUS_LEVELS:-5}"
+REPEAT="${CENSUS_REPEAT:-1}"
+CODECS="${CENSUS_CODECS:-lzma2}"
+LARGE_MB="${CENSUS_LARGE_MB:-0}"
 Z7ZIPPY="${Z7ZIPPY:-$REPO/target/release/7zippy}"
 ZZ="${ZZ:-$REPO/vendor/bin/7zz}"
 command -v "$ZZ" >/dev/null 2>&1 || ZZ="$(command -v 7zz || command -v 7z)"
 
+# Extended census engages whenever CENSUS_CODECS was set at all; unsetting
+# it keeps the v18 shape byte-for-byte.
+if [ -z "${CENSUS_CODECS+x}" ]; then EXTENDED=0; else EXTENDED=1; fi
+
 DICT="1m"   # matched dictionary size (-binary 7zz -md=$DICT ↔ ours -mlzma2:$DICT)
+AES_PASS="7zippy-census"   # AES lane password (data encryption only; recorded in env.json)
 JSONL="$OUT/census.jsonl"
 ENVF="$OUT/env.json"
 
@@ -51,6 +102,18 @@ cores=$(cpu_count)
 zz_ver=$("$ZZ" 2>&1 | grep -F "7-Zip" | head -1 || true)
 zip_ver=$("$Z7ZIPPY" --version)
 
+# Receipt metadata the review flagged missing (F14/F28): repeat count,
+# member cap, lane list + who writes each folder, and the sibling-crate
+# HEADs this build rides (path deps ../<crate>).
+_codecs_csv="$(echo "$CODECS" | sed -E 's/[[:space:]]+/ /g; s/^ +//; s/ +$//; s/ /","/g')"
+codecs_json="[\"${_codecs_csv}\"]"
+sibling_heads="{"
+for s in lazippy lazippier bzippy2 pippyzippy jumpzippy jumpzippier deltazippy lockzippy; do
+    h="$(git -C "$REPO/../$s" rev-parse --short HEAD 2>/dev/null || echo absent)"
+    sibling_heads="$sibling_heads\"$s\":\"$h\","
+done
+sibling_heads="${sibling_heads%,}}"
+
 cat > "$ENVF" <<EOF
 {
   "commit": "$commit",
@@ -60,6 +123,14 @@ cat > "$ENVF" <<EOF
   "cpu": "$cpu",
   "cores": $cores,
   "threads_recorded": $THREADS,
+  "repeat": $REPEAT,
+  "max_mb": $MAX_MB,
+  "large_mb": $LARGE_MB,
+  "codecs": $codecs_json,
+  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"7zz_only"},
+  "sibling_heads": $sibling_heads,
+  "aes_password": "$AES_PASS",
+  "x_semantics": "x wall = extract-to-disk for both engines; 7zippy x never CRC-verifies (src/cli.rs::cmd_extract — the only CLI CRC gate is cmd_test) while 7zz x does; byte-exactness rides the untimed diff -r against a truth copy (ADVERSARIAL_REVIEW F2/F20)",
   "dict": "$DICT",
   "levels": [$LEVELS],
   "7zz": "$zz_ver",
@@ -86,19 +157,26 @@ now_ns() {
 
 # Median-of-N timing (CENSUS_REPEAT, default 1): single-shot wall times on a
 # shared box bounce ±6%, which used to bury real moves; the receipt's rows
-# get the same discipline criterion gives benches.
+# get the same discipline criterion gives benches. The function fails when
+# every repeat's command failed, so `t=$(timed ...) || record-FAIL` catches a
+# dying engine (a $() inside a || list suppresses set -e for everything
+# inside it — the status must be carried out explicitly).
 timed() {
-    local r median=() t0 t1
-    for _ in $(seq 1 "${CENSUS_REPEAT:-1}"); do
+    local ok=0 median=() t0 t1
+    for _ in $(seq 1 "$REPEAT"); do
         t0=$(now_ns)
-        "$@" >/dev/null 2>"$OUT/last-err"
+        if "$@" >/dev/null 2>"$OUT/last-err"; then ok=1; fi
         t1=$(now_ns)
         median+=($((t1 - t0)))
     done
     printf '%s\n' "${median[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'
+    [ "$ok" = 1 ]
 }
 
 row() { echo "$1" >> "$JSONL"; }
+
+WORK="$OUT/work"
+mkdir -p "$WORK"
 
 # Corpus: silesia members (staged by corpora/Makefile) + squishy members
 # (staged by corpora/stage_squishy.py), capped at CENSUS_MAX_MB.
@@ -115,21 +193,140 @@ collect() {
     fi
 }
 
-WORK="$OUT/work"
-mkdir -p "$WORK"
-ENGINE=1
+# ── codec lanes (extended census; CENSUS_CODECS) ─────────────────────────────
+# Matched-settings table, `-m0=<method[:dict]>` ↔ 7zz `-m0=<spec>`:
+#   lzma       ours -mlzma:1m (lc=3/lp=0/pb=2, dict 1 MiB)  ↔ -m0=lzma -md=1m
+#   ppmd       ours -mppmd (order 6, mem 16 MiB)            ↔ -m0=ppmd:mem=16m:o=6
+#   bzip2      ours -mbzip2 (level 6 = 600k block)          ↔ -m0=bzip2 -md=600k
+#   deflate    ours -mdeflate (fixed level 6, DEFLATE_LEVEL in
+#              src/pipeline/deflate.rs)                     ↔ -m0=deflate -mx=6 (pinned)
+#   deflate64  ours -mdeflate64                             ↔ -m0=deflate64
+#   delta      decode-only: -m0=delta:4 -m1=lzma2 (no CLI chain-encode route; -md is
+#              E_INVALIDARG on 7-Zip 25.x for filter-chain writes, so 7zz's level
+#              dict rides — both decoders read the stored props)
+#   bcj_x86    decode-only: -m0=bcj -m1=lzma2 (the x86 filter is named bcj in 7-Zip 25.x)
+#   aes_lzma2  decode-only: -m0=lzma2 -md=1m -p... (7zz wraps the folder coder in AES
+#              when a password is set; data encryption only — no -mhe, our parser
+#              reads plain headers)
+codec_is_writer_us() { case "$1" in lzma|ppmd|bzip2|deflate|deflate64) return 0 ;; *) return 1 ;; esac; }
+codec_is_decode_only() { case "$1" in delta|bcj_x86|aes_lzma2) return 0 ;; *) return 1 ;; esac; }
 
-for level in $LEVELS; do
-  collect | sort |
-  while IFS=$'\t' read -r corpus src; do
-    [ -f "$src" ] || continue
-    sz=$(need_bytes "$src")
-    if [ $sz -gt $((MAX_MB * 1024 * 1024)) ]; then
-        echo "  [skip] $corpus/$(basename "$src") (${sz}B > ${MAX_MB}MB)"
-        continue
+in_codecs() {   # $1 codec id — is the lane named in the CENSUS_CODECS list?
+    local c
+    for c in $CODECS; do [ "$c" = "$1" ] && return 0; done
+    return 1
+}
+
+codec_us_args() {
+    case "$1" in
+        lzma)      printf '%s' "-mlzma:$DICT" ;;
+        ppmd)      printf '%s' "-mppmd" ;;
+        bzip2)     printf '%s' "-mbzip2" ;;
+        deflate)   printf '%s' "-mdeflate" ;;
+        deflate64) printf '%s' "-mdeflate64" ;;
+    esac
+}
+
+codec_7zz_args() {   # $1 codec, $2 level
+    case "$1" in
+        lzma)      printf '%s' "-m0=lzma -md=$DICT -mmt=1 -mx=$2" ;;
+        ppmd)      printf '%s' "-m0=ppmd:mem=16m:o=6 -mmt=1 -mx=$2" ;;
+        bzip2)     printf '%s' "-m0=bzip2 -md=600k -mmt=1 -mx=$2" ;;
+        deflate)   printf '%s' "-m0=deflate -mx=6 -mmt=1" ;;          # level pinned to ours' fixed 6
+        deflate64) printf '%s' "-m0=deflate64 -mmt=1 -mx=$2" ;;
+        delta)     printf '%s' "-m0=delta:4 -m1=lzma2 -mmt=1 -mx=$2" ;;
+        bcj_x86)   printf '%s' "-m0=bcj -m1=lzma2 -mmt=1 -mx=$2" ;;
+        aes_lzma2) printf '%s' "-m0=lzma2 -md=$DICT -mmt=1 -mx=$2 -p$AES_PASS" ;;
+    esac
+}
+
+# One codec lane's cell for one member. Failures land as clean FAIL rows and
+# the lane returns — a failing coder never stops the sweep (an unknown codec
+# name gets the same treatment: both engines Err, receipt keeps going).
+run_codec_cell() {   # $1 codec, $2 mem, $3 src, $4 level
+    local codec=$1 mem=$2 src=$3 level=$4
+    # Rows carry the level actually applied: the deflate lane pins 7zz to
+    # -mx=6 (ours' fixed DEFLATE_LEVEL) regardless of the sweep's level.
+    local lvl=$level
+    [ "$codec" = "deflate" ] && lvl=6
+    local arc7="$WORK/i-$codec.7z" arcu="$WORK/u-$codec.7z"
+    local arc_own="$arc7"
+    local t st st2 s7 sus verdict xc
+    s7=0; sus=0
+    local pw=()
+    if [ "$codec" = "aes_lzma2" ]; then pw=(-p"$AES_PASS"); fi
+    if codec_is_writer_us "$codec"; then arc_own="$arcu"; fi
+    rm -f "$arc7" "$arcu"
+    rm -rf "$WORK/xu" "$WORK/x7" "$WORK/xc"
+
+    if codec_is_writer_us "$codec"; then
+        # ── ours encode (matched CLI spec) ──────────────────────────────────
+        t=$(timed "$Z7ZIPPY" a "$(codec_us_args "$codec")" "$arcu" "$src") || {
+            row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"status\":\"FAIL\"}"
+            echo "  [FAIL] our encode[$codec] $mem"; return 0; }
+        sus=$(need_bytes "$arcu")
+        row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"ok\",\"bytes_out\":$sus,\"bytes_in\":$sz}"
+    elif ! codec_is_decode_only "$codec"; then
+        # unknown lane: both engines Err — clean FAIL rows, sweep continues.
+        t=$(timed "$Z7ZIPPY" a "-m$codec" "$arcu" "$src") \
+            || row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"status\":\"FAIL\"}"
+        t=$(timed "$ZZ" a -t7z "-m0=$codec" -mmt=1 -mx=$level "$arc7" "$src") \
+            || row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_7zz\",\"level\":$lvl,\"status\":\"FAIL\"}"
+        echo "  [FAIL] unknown codec lane [$codec] $mem — clean Err rows recorded"
+        return 0
     fi
-    mem="${corpus}/$(basename "$src")"
 
+    # ── 7zz encode (its spec is also the archive both decode walls read) ──
+    t=$(timed "$ZZ" a -t7z $(codec_7zz_args "$codec" "$level") "$arc7" "$src") || {
+        row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_7zz\",\"level\":$lvl,\"status\":\"FAIL\"}"
+        echo "  [FAIL] 7zz encode[$codec] $mem"; return 0; }
+    s7=$(need_bytes "$arc7")
+    row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_7zz\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"ok\",\"bytes_out\":$s7,\"bytes_in\":$sz}"
+
+    # ── decode walls: 7zz t across thread counts; ours t once (recorded
+    # thread:1 like the legacy rows).
+    for st in $(seq 1 $THREADS); do
+        t=$(timed "$ZZ" t -mmt=$st "${pw[@]+"${pw[@]}"}" "$arc7") && st2=ok || st2=FAIL
+        row "{\"corpus\":\"$mem\",\"kind\":\"decode_${codec}_7zz\",\"level\":$lvl,\"thread\":$st,\"ns\":$t,\"status\":\"$st2\",\"bytes_out\":$sz,\"bytes_in\":$s7}"
+    done
+    t=$(timed "$Z7ZIPPY" t "${pw[@]+"${pw[@]}"}" "$arc_own") && st2=ok || st2=FAIL
+    row "{\"corpus\":\"$mem\",\"kind\":\"decode_${codec}_us\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"$st2\",\"bytes_out\":$sz,\"bytes_in\":$sus}"
+
+    # ── x walls (F2): extract-to-disk, both engines on the lane archive;
+    # untimed diff -r against the truth copy is the row's `exact` field.
+    t=$(timed "$Z7ZIPPY" x -o"$WORK/xu" "${pw[@]+"${pw[@]}"}" "$arc_own") && st2=ok || st2=FAIL
+    diff -rq "$WORK/truth" "$WORK/xu" >/dev/null 2>&1 && verdict=ok || verdict=FAIL
+    row "{\"corpus\":\"$mem\",\"kind\":\"x_${codec}_us\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"$st2\",\"bytes_out\":$sz,\"bytes_in\":$sus,\"exact\":\"$verdict\"}"
+    t=$(timed "$ZZ" x -o"$WORK/x7" -y "${pw[@]+"${pw[@]}"}" "$arc7") && st2=ok || st2=FAIL
+    diff -rq "$WORK/truth" "$WORK/x7" >/dev/null 2>&1 && verdict=ok || verdict=FAIL
+    row "{\"corpus\":\"$mem\",\"kind\":\"x_${codec}_7zz\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"$st2\",\"bytes_out\":$sz,\"bytes_in\":$s7,\"exact\":\"$verdict\"}"
+
+    # ── interop cross-checks (untimed): who reads whose archive, byte-exact.
+    if codec_is_writer_us "$codec"; then
+        "$ZZ" x -o"$WORK/xc" -y "$arcu" >/dev/null 2>&1 \
+            && diff -rq "$WORK/truth" "$WORK/xc" >/dev/null 2>&1 && xc=ok || xc=FAIL
+        row "{\"corpus\":\"$mem\",\"kind\":\"cross_${codec}_7zz_reads_us\",\"level\":$lvl,\"status\":\"$xc\"}"
+    fi
+    "$Z7ZIPPY" x -o"$WORK/xc" "${pw[@]+"${pw[@]}"}" "$arc7" >/dev/null 2>&1 \
+        && diff -rq "$WORK/truth" "$WORK/xc" >/dev/null 2>&1 && xc=ok || xc=FAIL
+    row "{\"corpus\":\"$mem\",\"kind\":\"cross_${codec}_us_reads_7zz\",\"level\":$lvl,\"status\":\"$xc\"}"
+
+    echo "  [cell] $mem [$codec]  in=$sz  7zz=$s7  us=$sus"
+}
+
+# One member's full cell: the LZMA2 reference lane (v18 row shape byte-for-
+# byte; x walls appended when extended), then every named codec lane in
+# list order.
+run_member_cell() {   # $1 mem, $2 src, $3 level
+    local mem=$1 src=$2 level=$3
+    local sz c7zz7z cus7z t_c7zz t_cus s7zz sus t_d7zz t_dus t_xu t_x7 st xc t xcu
+
+    sz=$(need_bytes "$src")
+    rm -rf "$WORK/truth" "$WORK/xu" "$WORK/x7" "$WORK/xc"
+    mkdir -p "$WORK/truth"
+    cp "$src" "$WORK/truth/$(basename "$src")"
+
+    if in_codecs lzma2; then
     c7zz7z="$WORK/i.7z"
     cus7z="$WORK/u.7z"
     rm -f "$c7zz7z" "$cus7z"
@@ -137,12 +334,12 @@ for level in $LEVELS; do
     # ── encode: same algorithm (LZMA2), same dict, one thread ──────────────
     t_c7zz=$(timed "$ZZ" a -t7z -m0=lzma2 -md=$DICT -mmt=1 -mx=$level "$c7zz7z" "$src") || {
         row "{\"corpus\":\"$mem\",\"kind\":\"encode_7zz\",\"level\":$level,\"status\":\"FAIL\"}"
-        echo "  [FAIL] 7zz encode $mem"; continue; }
+        echo "  [FAIL] 7zz encode $mem"; return 0; }
     s7zz=$(need_bytes "$c7zz7z")
 
     t_cus=$(timed "$Z7ZIPPY" a -mlzma2:$DICT "$cus7z" "$src") || {
         row "{\"corpus\":\"$mem\",\"kind\":\"encode_us\",\"level\":$level,\"status\":\"FAIL\"}"
-        echo "  [FAIL] our encode $mem"; continue; }
+        echo "  [FAIL] our encode $mem"; return 0; }
     sus=$(need_bytes "$cus7z")
 
     # ── decode (t = extract + CRC) ────────────────────────────────────────
@@ -166,6 +363,38 @@ for level in $LEVELS; do
     row "{\"corpus\":\"$mem\",\"kind\":\"cross_us_reads_7zz\",\"level\":$level,\"status\":\"$xc\"}"
 
     echo "  [cell] $mem  in=$sz  7zz=$s7zz  us=$sus  enc 7zz/us: $t_c7zz/$t_cus ns  dec: $t_d7zz/$t_dus ns"
+
+    # ── x walls (F2): extract-to-disk alongside `t`, both engines — the
+    # extended census only; 7zippy x never CRC-verifies (env x_semantics).
+    if [ "$EXTENDED" = 1 ]; then
+        t_xu=$(timed "$Z7ZIPPY" x -o"$WORK/xu" "$cus7z") && st=ok || st=FAIL
+        diff -rq "$WORK/truth" "$WORK/xu" >/dev/null 2>&1 && xcu=ok || xcu=FAIL
+        row "{\"corpus\":\"$mem\",\"kind\":\"x_us\",\"level\":$level,\"thread\":1,\"ns\":$t_xu,\"status\":\"$st\",\"bytes_out\":$sz,\"bytes_in\":$sus,\"exact\":\"$xcu\"}"
+        t_x7=$(timed "$ZZ" x -o"$WORK/x7" -y "$c7zz7z") && st=ok || st=FAIL
+        diff -rq "$WORK/truth" "$WORK/x7" >/dev/null 2>&1 && xcu=ok || xcu=FAIL
+        row "{\"corpus\":\"$mem\",\"kind\":\"x_7zz\",\"level\":$level,\"thread\":1,\"ns\":$t_x7,\"status\":\"$st\",\"bytes_out\":$sz,\"bytes_in\":$s7zz,\"exact\":\"$xcu\"}"
+    fi
+    fi # in_codecs lzma2
+
+    # ── the census's other codec lanes, list order ─────────────────────────
+    local codec
+    for codec in $CODECS; do
+        [ "$codec" = "lzma2" ] && continue
+        run_codec_cell "$codec" "$mem" "$src" "$level"
+    done
+}
+
+for level in $LEVELS; do
+  collect | sort |
+  while IFS=$'\t' read -r corpus src; do
+    [ -f "$src" ] || continue
+    sz=$(need_bytes "$src")
+    if [ $sz -gt $((MAX_MB * 1024 * 1024)) ]; then
+        echo "  [skip] $corpus/$(basename "$src") (${sz}B > ${MAX_MB}MB)"
+        continue
+    fi
+    mem="${corpus}/$(basename "$src")"
+    run_member_cell "$mem" "$src" "$level"
   done
 done
 
@@ -228,6 +457,27 @@ if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
   else
     echo "  [bundle skip] fewer than 4 staged members — no thread-scaling cell"
   fi
+fi
+
+# ── optional: the large-member tier (CENSUS_LARGE_MB, F8/R4) ─────────────
+# Second sweep over members >= the cap (the census corpora's tool.bin,
+# monorepo.tar, data.sqlite, weights.safetensors at the default caps).
+# Same lanes as the small sweep; corpus rows prefixed `large/`. Unset
+# keeps the tier closed entirely.
+if [ "$LARGE_MB" -gt 0 ]; then
+  echo "== large-member tier (>= ${LARGE_MB}MB) =="
+  for level in $LEVELS; do
+  collect | sort |
+  while IFS=$'\t' read -r corpus src; do
+    [ -f "$src" ] || continue
+    sz=$(need_bytes "$src")
+    if [ "$sz" -lt $((LARGE_MB * 1024 * 1024)) ]; then
+        continue
+    fi
+    mem="large/$(basename "$src")"
+    run_member_cell "$mem" "$src" "$level"
+  done
+  done
 fi
 
 echo "census complete -> $JSONL"
