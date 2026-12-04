@@ -111,9 +111,33 @@ pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyRes
 /// the output stream that feeds no bond, and materialize coder outputs from
 /// the packed bytes in dependency order.
 ///
-/// Only single-input single-output coders are supported inside chains; the
-/// four-input BCJ2 case is handled by its dedicated path before this runs.
+/// The AES-encrypted variant routes through this walk too — see
+/// [`decode_chain_with_password`]; [`decode_folder_with_password`] supplies
+/// the password. Only single-input single-output coders are supported inside
+/// chains; the four-input BCJ2 case is handled by its dedicated path before
+/// this runs.
 fn decode_chain(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
+    decode_chain_with_password(folder, packed_streams, None)
+}
+
+/// [`decode_chain`] with an optional archive password. When one is supplied,
+/// every AES coder in the graph swaps in [`aes_folder::AesDecryptCoder`] (the
+/// password-carrying decrypt stage; [`dispatch::coder_for`] has no AES entry)
+/// instead of erroring, so an AES-outer folder decodes as the graph it
+/// already is: decrypt, then the folder's inner chain — e.g. the BCJ→LZMA2
+/// shape 7zz auto-inserts at `-mx≥5` — rides the same generic walk as an
+/// unencrypted chain.
+fn decode_chain_with_password(
+    folder: &Folder,
+    packed_streams: &[&[u8]],
+    password: Option<&str>,
+) -> SevenZippyResult<Vec<u8>> {
+    // The password-carrying decrypt stage only exists with the aes feature;
+    // without it no AES folder can reach this walk (decode_folder errors
+    // first), so the argument stays unused there.
+    #[cfg(not(feature = "aes"))]
+    let _ = password;
+
     // Global in/out stream numbering (coder order).
     let mut out_cursor = 0usize;
     let mut in_cursor = 0usize;
@@ -218,11 +242,35 @@ fn decode_chain(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<V
             });
     }
 
-    // One decode box per coder (props pre-attached, e.g. filter settings).
+    // The walk resolves exactly one input slot per coder (the first of its
+    // in-streams), so a multi-stream coder inside the graph would decode
+    // silently-wrong data: keep the single-in/single-out invariant explicit.
+    // BCJ2's four-pack shape is handled by its dedicated route before this
+    // runs (a BCJ2 folder strapped under AES lands here and is refused).
+    for (ci, c) in folder.coders.iter().enumerate() {
+        if c.num_in_streams != 1 || c.num_out_streams != 1 {
+            return Err(SevenZippyError::invalid_header(format!(
+                "multi-stream coder {ci} inside a general bond-graph chain"
+            )));
+        }
+    }
+
+    // One decode box per coder (props pre-attached, e.g. filter settings);
+    // AES coders take the password-carrying decrypt stage when one rides in.
     let boxes: Vec<Box<dyn Coder>> = folder
         .coders
         .iter()
-        .map(coder_for)
+        .map(|meta| {
+            #[cfg(feature = "aes")]
+            if let Some(pw) = password {
+                if aes_folder::is_aes_coder(meta) {
+                    return Ok(
+                        Box::new(aes_folder::AesDecryptCoder::new(meta, pw)) as Box<dyn Coder>
+                    );
+                }
+            }
+            coder_for(meta)
+        })
         .collect::<SevenZippyResult<Vec<_>>>()?;
 
     let mut ctx = ChainCtx {
@@ -317,6 +365,13 @@ fn eval_coder<'a, 'p>(
 
 /// Decode an AES-encrypted folder using the supplied password.
 ///
+/// The AES coder rides the generic bond-graph walk ([`decode_chain`]) with
+/// the decrypt stage swapped in ([`aes_folder::AesDecryptCoder`]): the
+/// decryption output is one of the folder's input streams for the remaining
+/// coder graph, so after decrypt the post-AES graph — 7zz's `-mx≥5` chainer
+/// wraps a BCJ→LZMA2 chain under AES on winexe-like members, the bare
+/// LZMA2 pair elsewhere — decodes like any unencrypted chain.
+///
 /// For non-AES folders, delegates to [`decode_folder`].
 #[cfg(feature = "aes")]
 pub fn decode_folder_with_password(
@@ -325,8 +380,7 @@ pub fn decode_folder_with_password(
     password: &str,
 ) -> SevenZippyResult<Vec<u8>> {
     if aes_folder::has_aes_coder(folder) {
-        let packed = packed_streams.first().copied().unwrap_or(&[]);
-        aes_folder::decode_aes_folder(folder, packed, password)
+        decode_chain_with_password(folder, packed_streams, Some(password))
     } else {
         decode_folder(folder, packed_streams)
     }

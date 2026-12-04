@@ -514,6 +514,7 @@ dependencies = [
  "gzippy",
  "lazippy",
  "libfuzzer-sys",
+ "lockzippy",
  "pippyzippy",
  "sevenzippy",
  "xzippy",

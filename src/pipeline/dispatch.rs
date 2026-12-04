@@ -159,6 +159,10 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
                 Err(SevenZippyError::missing_coder("LZMA2"))
             }
         }
+        // AES never dispatches as a Box<dyn Coder> from this table: without a
+        // password the folder routes are rejected upstream (decode_folder's
+        // EncryptedContent), and pipeline::decode_folder_with_password swaps
+        // in aes_folder::AesDecryptCoder for AES coders before dispatch.
         [0x06, 0xF1, 0x07, 0x01] => Err(SevenZippyError::missing_coder("AES+SHA-256")),
 
         _ => Err(SevenZippyError::unsupported_method(
