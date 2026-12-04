@@ -7,8 +7,8 @@ named, measured, and closed with the code the census rows ride on.
 ## The wall gap
 
 `native (lazippy) ≈ 105 MiB/s` vs `lzma-rust2 wrapper ≈ 117 MiB/s` on the
-2 MiB decode sample; vs 7zz, per-member decode rows land 1.12–1.45×
-(aarch64) / 1.13–1.26× (x86_64 runner); the bundle rows now decode
+2 MiB decode sample; vs 7zz, per-member decode rows land 1.24–1.60×
+(aarch64 receipts recomputed) / 1.13–1.26× (x86_64 runner cells); the bundle rows now decode
 **faster than 7zz** (0.82–0.94×) after the extract fan-out work.
 
 ## Arithmetic identity (#9 — emit-census)
