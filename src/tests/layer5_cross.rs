@@ -1056,6 +1056,131 @@ fn extract_without_password_returns_encrypted_error() {
     );
 }
 
+// ── AES over a chained inner coder (the census v19 recorded gap) ─────────────
+
+/// Read the committed AES-over-chain fixture and extract it with 7zippy.
+///
+/// `7zz a` at `-mx≥5` auto-inserts a filter before the compressor (repo
+/// gotcha #2), so on an x86 PE the AES folder wraps a *chain*:
+///
+/// ```text
+/// 7zz a -t7z -m0=lzma2 -md=1m -mmt=1 -mx=5 -p"bcj-chain-2026" \
+///      bcj_lzma2_aes.7z winexe.exe
+/// ```
+///
+/// Payload: the leading 51200 bytes of the pinned squishy `winexe.exe`
+/// member (manifest sha256 4c9d082e…; the slice's own sha256 is 9a1b8d1e…).
+/// The folder shape 7zz emits is the census v19 probe's FAIL shape on
+/// `squishy/winexe.exe` (3 rows): coders `[AES, LZMA2, BCJ-x86]`, bonds
+/// `{(1,0),(2,1)}`, one packed stream.
+///
+/// This test is hermetic (no `7zz` at runtime): byte-exactness rides the
+/// SubStreamsInfo CRC that 7zz recorded from the true input — the exact
+/// thing the extraction must reproduce.
+///
+/// Password: `bcj-chain-2026` (stamped in corpora/fixtures/archives/README.md).
+#[cfg(feature = "aes")]
+#[test]
+fn we_read_committed_bcj_lzma2_aes_fixture() {
+    use crate::container::{crc as crc_mod, MethodId};
+
+    let bytes = std::fs::read(fixture_path("bcj_lzma2_aes.7z"))
+        .expect("bcj_lzma2_aes.7z must be committed");
+    let archive = Archive::parse(&bytes).expect("must parse bcj_lzma2_aes.7z");
+    let header = archive.header();
+    assert_eq!(archive.file_count(), 1);
+    assert_eq!(archive.file_name(0), Some("winexe.exe"));
+
+    // The folder is AES over a chain, exactly as 7zz wrote it for the census.
+    let folder = &header.main_streams.as_ref().expect("main streams").folders[0];
+    assert_eq!(folder.coders.len(), 3, "AES over a 2-coder chain");
+    assert_eq!(folder.coders[0].method_id, MethodId::aes_sha256());
+    assert_eq!(folder.coders[1].method_id, MethodId::lzma2());
+    assert_eq!(folder.coders[2].method_id, MethodId::bcj());
+    assert!(
+        !crate::pipeline::aes_folder::is_aes_lzma2_folder(folder),
+        "the fixture must not be the bare AES+LZMA2 pair"
+    );
+    assert_eq!(
+        header.main_streams.as_ref().unwrap().unpack_stream_crcs[0],
+        Some(0x95F6_6D54),
+        "the fixture pins the 7zz-recorded payload CRC (winexe.exe slice)"
+    );
+
+    let content = archive
+        .reader()
+        .extract_with_password(0, "bcj-chain-2026")
+        .expect("extract_with_password failed");
+    assert_eq!(content.len(), 51_200, "payload is the winexe.exe slice");
+    assert_eq!(
+        crc_mod::crc32(&content),
+        0x95F6_6D54,
+        "extraction must match the CRC 7zz recorded for the input"
+    );
+}
+
+/// A wrong password on the AES-over-chain fixture fails cleanly (the
+/// decrypted garbage must not survive as if it were the archive's data).
+#[cfg(feature = "aes")]
+#[test]
+fn bcj_lzma2_aes_wrong_password_is_rejected() {
+    let bytes = std::fs::read(fixture_path("bcj_lzma2_aes.7z"))
+        .expect("bcj_lzma2_aes.7z must be committed");
+    let archive = Archive::parse(&bytes).expect("must parse bcj_lzma2_aes.7z");
+    let result = archive.reader().extract_with_password(0, "wrong-password");
+    assert!(result.is_err(), "wrong password must not decode the folder");
+}
+
+/// Bit-exactness fence versus the oracle: 7zippy's extraction of the
+/// committed AES-over-chain fixture must be byte-identical to `7zz`'s own
+/// extraction of the same archive.
+#[cfg(feature = "aes")]
+#[test]
+fn we_match_seven_zips_extraction_of_bcj_lzma2_aes_fixture() {
+    use std::process::{Command, Stdio};
+
+    require_7zz!();
+    let bytes = std::fs::read(fixture_path("bcj_lzma2_aes.7z"))
+        .expect("bcj_lzma2_aes.7z must be committed");
+    let sevenzip = seven_zz_path().expect("7zz must be installed");
+
+    let tmp = tempfile::tempdir().expect("tempdir failed");
+    let archive_path = tmp.path().join("archive.7z");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir failed");
+    std::fs::write(&archive_path, &bytes).expect("write archive failed");
+
+    let output = Command::new(&sevenzip)
+        .arg("x")
+        .arg(format!("-o{}", out_dir.display()))
+        .arg("-pbcj-chain-2026")
+        .arg("-y")
+        .arg(&archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("failed to spawn 7zz");
+
+    let extracted_path = out_dir.join("winexe.exe");
+    if !(output.status.success() && extracted_path.exists()) {
+        panic!(
+            "7zz fixture-extraction failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    let oracle = std::fs::read(&extracted_path).expect("read 7zz extraction");
+
+    let ours = Archive::parse(&bytes)
+        .expect("must parse bcj_lzma2_aes.7z")
+        .reader()
+        .extract_with_password(0, "bcj-chain-2026")
+        .expect("extract_with_password failed");
+
+    assert_eq!(ours.len(), oracle.len(), "extraction sizes must match 7zz");
+    assert_slices_eq!(ours, oracle);
+}
+
 /// Read the committed PPMd fixture (generated by `7zz`) and extract it with 7zippy.
 #[cfg(feature = "ppmd")]
 #[test]

@@ -21,7 +21,10 @@
 //! - byte 0: lane selector (`% 16`): copy, lzma2, lzma, memory-safe pairs
 //!   (copy→copy, delta→copy, delta→lzma, delta→lzma2), the BCJ family ×6
 //!   before lzma2 (7zz's default-shaped two-coder folders) plus x86→lzma,
-//!   the BCJ2 four-stream lane, and the AES+LZMA2 lane.
+//!   the BCJ2 four-stream lane, and the AES lanes (bit 5 of byte 2 picks
+//!   between the bare AES+LZMA2 pair and AES wrapped over the BCJ→LZMA2
+//!   chain — the shape 7zz's own `-mx≥5` chainer writes on winexe-like
+//!   members, the census v19 probe's FAIL shape).
 //! - byte 1: level selector over bounded dicts (64 KiB–1 MiB) and bounded
 //!   delta distances (1–8; `DeltaCoder` itself clamps the spec max 256 —
 //!   the harness cap sits far under the format's ceiling).
@@ -113,6 +116,7 @@ fn filter_under_compressor(
     Some((folder, packed))
 }
 
+
 /// Chain-fold a head filter under LZMA2 through the hook surface — the
 /// `ChainCoder` route (`encode_all`'s own surface; the writer path
 /// `cmd_add`'s `-m0/-m1` chain spec rides). Same two-coder one-bond folder
@@ -124,6 +128,52 @@ fn chain_under_lzma2(
     let (packed, folder) =
         sevenzippy::pipeline::chain::encode_chain_folder(chain, payload).ok()?;
     Some((folder, packed))
+
+/// Wrap a `filter_under_compressor`-shaped chain in the AES coder: encrypt
+/// the chain's packed stream (raw, the same way 7zz straps AES over an
+/// already-compressed stream). The folder keeps the chain's coder list and
+/// gains the outer AES stage: coders `[AES, compressor, filter]`, bonds
+/// `{(1,0),(2,1)}`, one implicit packed stream, and unpack sizes
+/// `[plain chain stream, filtered, payload]` — the pre-encryption length
+/// goes on the AES coder's output, exactly as 7zz records it.
+fn aes_over_chain(
+    chain: (Folder, Vec<u8>),
+    password: &str,
+) -> Option<(Folder, Vec<u8>)> {
+    let (inner, packed) = chain;
+    if inner.coders.len() != 2 || inner.bonds.len() != 1 {
+        return None;
+    }
+    let enc = lockzippy::encrypt::encrypt_7z(&packed, password).ok()?;
+    let (compressor, filter) = (inner.coders[0].clone(), inner.coders[1].clone());
+    let folder = Folder {
+        coders: vec![
+            CoderMeta {
+                method_id: MethodId::aes_sha256(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: enc.props,
+            },
+            compressor,
+            filter,
+        ],
+        bonds: vec![
+            Bond {
+                in_index: 1,
+                out_index: 0,
+            },
+            Bond {
+                in_index: 2,
+                out_index: 1,
+            },
+        ],
+        packed_stream_indices: vec![0],
+        unpack_sizes: vec![packed.len() as u64, inner.unpack_sizes[0], inner.unpack_sizes[1]],
+        unpack_crc: None,
+    };
+    Some((folder, enc.ciphertext))
+
+
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -242,7 +292,26 @@ fuzz_target!(|data: &[u8]| {
             builder.add_bcj2_file("f", payload);
         }
         _ => {
-            builder.add_encrypted_file("f", payload, PASSWORD);
+            // AES lanes — `shape` bit 5 picks the topology:
+            //   0: the bare AES+LZMA2 pair (7zz `-mx<5 -p…`, our writer).
+            //   1: AES over the BCJ→LZMA2 chain (7zz `-mx≥5` auto-filter on
+            //      winexe-like members — census v19's decoded-gap shape).
+            match filter_under_compressor(
+                &BcjCoder::new(BcjArch::X86),
+                &Lzma2Coder::with_dict_size(dict_size),
+                &payload,
+            ) {
+                Some(chain) if shape & 0x20 != 0 => match aes_over_chain(chain, PASSWORD) {
+                    Some((folder, packed)) => {
+                        builder.add_encoded_file("f", vec![packed], folder, 0);
+                    }
+                    None => build_ok = false,
+                },
+                Some(_) => {
+                    builder.add_encrypted_file("f", payload, PASSWORD);
+                }
+                None => build_ok = false,
+            }
         }
     }
     if !build_ok {
