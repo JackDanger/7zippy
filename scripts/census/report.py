@@ -19,6 +19,13 @@ legacy table and its geomeans are untouched. Rows for large-member tier
 members (corpus prefixed large/, F8/F25) leave the main table and render
 in their own section, off the same recipes. x_us / x_7zz (the LZMA2 lane's
 extract walls) render a small section of their own.
+
+Chain extension (v20): chain_arm / chain_bcj / chain_delta writer lanes
+(#71) ride the same codec-lane sections; the chain thread-scaling cell
+(CENSUS_CHAIN_MULTI) emits kinds with a chain_ lane infix and a
+_threadscal_ marker (encode_chain_arm_threadscal_7zz …), keyed per lane
+and rendered after the LZMA2 fan-out curve; its cross rows reuse the
+legacy cross kinds on corpus chain/<lane>, which the main table drops.
 """
 
 from __future__ import annotations
@@ -35,9 +42,13 @@ MB = 1024 * 1024
 # The codec lane ids (mirrors scripts/census/run.sh's lane table).
 CODEC_KIND = re.compile(r"^(encode|decode|x)_([a-z0-9_]+?)_(us|7zz)$")
 CROSS_KIND = re.compile(r"^cross_([a-z0-9_]+?)_(us_reads_7zz|7zz_reads_us)$")
+# Chain thread-scaling rows (CENSUS_CHAIN_MULTI): the lane infix rides the
+# kind so the LZMA2 fan-out curves stay keyed on thread alone.
+CHAIN_SCAL_KIND = re.compile(r"^(encode|decode)_(chain_[a-z0-9_]+?)_threadscal_(us|7zz)$")
 CODEC_ORDER = [
     "lzma", "ppmd", "bzip2", "deflate", "deflate64",
     "delta", "bcj_x86", "aes_lzma2",
+    "chain_arm", "chain_bcj", "chain_delta",
 ]
 
 def human(b: int) -> str:
@@ -87,6 +98,10 @@ def main() -> int:
     codec_cells: dict[tuple[str, str], CodecCell] = defaultdict(CodecCell)
     enc_scal: dict[int, dict[str, dict]] = defaultdict(dict)
     dec_scal: dict[int, dict[str, dict]] = defaultdict(dict)
+    # Chain thread-scaling curves, keyed (lane, thread): per-lane infix in
+    # the kind keeps the LZMA2 fan-out rows collision-free.
+    chain_enc_scal: dict[tuple[str, int], dict[str, dict]] = defaultdict(dict)
+    chain_dec_scal: dict[tuple[str, int], dict[str, dict]] = defaultdict(dict)
     failures: list[str] = []
     for r in rows:
         mem = r["corpus"]
@@ -96,8 +111,14 @@ def main() -> int:
                 failures.append(f"{mem} {kind} returned status={r.get('status')}")
                 continue
             engine = "us" if kind.endswith("_us") else "7zz"
-            target = enc_scal if kind.startswith("encode_") else dec_scal
-            target[r.get("thread", 0)][engine] = r
+            chm = CHAIN_SCAL_KIND.match(kind) if kind else None
+            if chm:
+                target = chain_enc_scal if chm.group(1) == "encode" else chain_dec_scal
+                tkey = (chm.group(2), r.get("thread", 0))
+            else:
+                target = enc_scal if kind.startswith("encode_") else dec_scal
+                tkey = r.get("thread", 0)
+            target[tkey][engine] = r
             continue
         m = CROSS_KIND.match(kind) if kind else None
         if m:
@@ -161,11 +182,13 @@ def main() -> int:
         if kind.startswith("cross_"):
             if r["status"] != "ok":
                 failures.append(f"{mem} cross-check {kind} FAILED")
-    # Thread-only members (the fan-out cell) have no per-member cells; keep
-    # them out of the main table (their story lives in the scaling section).
+    # Thread-only members (the fan-out cells) have no per-member cells; keep
+    # them out of the main table (their story lives in the scaling
+    # sections). chain/<lane> mems carry the chain thread-scaling cell's
+    # bundle rows.
     bundle_mems = {
         mem for mem, c in cells.items()
-        if mem.startswith("fanout/")
+        if mem.startswith("fanout/") or mem.startswith("chain/")
     }
     for mem in bundle_mems:
         cells.pop(mem, None)
@@ -289,6 +312,45 @@ def main() -> int:
                 f"- decode (max {full} CPUs): 7zz {m7:,.0f} ms vs us {mu:,.0f} ms "
                 f"({mu / m7:.2f}x); bundle: {in_b / MB:,.1f} MB in, {arc_b / MB:,.1f} MB 7zz archive"
             )
+        lines.append("")
+
+    if chain_enc_scal:
+        lines.append("**Chain thread-scaling (`-m0=<filter> -m1=lzma2` two-coder "
+                     "fan-out, CENSUS_CHAIN_MULTI; ours rides #71's fragment queue "
+                     "via XZIPPY_PAR_THREADS, 7zz rides -mmt):**")
+        lines.append("")
+        lanes = sorted({lane for (lane, t) in chain_enc_scal})
+        for lane in lanes:
+            threads = [
+                t for (l_, t) in sorted(chain_enc_scal)
+                if l_ == lane
+                and chain_enc_scal[(lane, t)].get("7zz")
+                and chain_enc_scal[(lane, t)].get("us")
+            ]
+            if len(threads) < 2:
+                continue
+            lines.append(f"**{lane}:**")
+            lines.append("")
+            lines.append("| CPU count | encode 7zz (ms) | encode us (ms) | us/7zz |")
+            lines.append("|---:|---:|---:|---:|")
+            for t in threads:
+                m7 = chain_enc_scal[(lane, t)]["7zz"]["ns"] / 1e6
+                mu = chain_enc_scal[(lane, t)]["us"]["ns"] / 1e6
+                lines.append(f"| {t} | {m7:,.0f} | {mu:,.0f} | {mu / m7:.2f} |")
+            full = threads[-1]
+            dec = chain_dec_scal.get((lane, full))
+            if dec and dec.get("7zz") and dec.get("us"):
+                m7 = dec["7zz"]["ns"] / 1e6
+                mu = dec["us"]["ns"] / 1e6
+                in_b = chain_enc_scal[(lane, full)]["7zz"].get("bytes_in") or 0
+                arc_b = chain_enc_scal[(lane, full)]["7zz"].get("bytes_out") or 0
+                lines.append("")
+                lines.append(
+                    f"- decode (max {full} CPUs): 7zz {m7:,.0f} ms vs us {mu:,.0f} ms "
+                    f"({mu / m7:.2f}x); bundle: {in_b / MB:,.1f} MB in, "
+                    f"{arc_b / MB:,.1f} MB 7zz archive"
+                )
+            lines.append("")
         lines.append("")
 
     def render_codec_sections(bucket: str, title: str, sub: str = "") -> None:
