@@ -377,8 +377,8 @@ fn eval_coder<'a, 'p>(
 
 /// Decode an AES-encrypted folder using the supplied password.
 ///
-/// The AES coder rides the generic bond-graph walk ([`decode_chain`]) with
-/// the decrypt stage swapped in ([`aes_folder::AesDecryptCoder`]): the
+/// The AES coder rides the generic bond-graph walk (`decode_chain`) with
+/// the decrypt stage swapped in (`aes_folder::AesDecryptCoder`): the
 /// decryption output is one of the folder's input streams for the remaining
 /// coder graph, so after decrypt the post-AES graph — 7zz's `-mx≥5` chainer
 /// wraps a BCJ→LZMA2 chain under AES on winexe-like members, the bare
