@@ -8,8 +8,9 @@ named, measured, and closed with the code the census rows ride on.
 
 `native (lazippy) ≈ 105 MiB/s` vs `lzma-rust2 wrapper ≈ 117 MiB/s` on the
 2 MiB decode sample; vs 7zz, per-member decode rows land 1.24–1.60×
-(aarch64 receipts recomputed) / 1.13–1.26× (x86_64 runner cells); the bundle rows now decode
-**faster than 7zz** (0.82–0.94×) after the extract fan-out work.
+(aarch64 receipts recomputed) / 1.13–1.26× (x86_64 runner cells); the bundle rows decode **0.82–0.94× of 7zz on the 2-CPU runner cells**
+(v14–v16; the box curve reads 1.38–1.68× — census v17/v18, and 1.38× in
+v20) after the extract fan-out work.
 
 ## Arithmetic identity (#9 — emit-census)
 
@@ -80,6 +81,22 @@ measurement gap.
   census v20 carries the chain lanes + thread-scaling cell
   (`data/census-v20-chain-lanes.jsonl`);
 - fuzz breadth on the sibling crates' own encode APIs;
+
+## Where the remaining decode walls live (adversarial review F50)
+
+The LZMA campaign owns the range-coder walls; census v19/v20 also carry
+decode rows for the other codec lanes the ledger does not attribute:
+bzip2 1.75×, deflate64 1.61×, bcj family 1.50×, delta 1.55×, aes_lzma2
+2.11× (up to 2.52× on symbols.dwarf), and the chain lanes' 1.44–1.56×
+(bundle-chain decode 2.14×/2.19× at full width). Candidate levers for a
+sibling-roots campaign, none measured here yet: lockzippy's AES decrypt
+loop vs 7zz's C impl (armv8 AES/SHA extensions unexploited?), bzippy2's
+block decode, gzippy's deflate64 tree walk, the bond-graph chain decode's
+double-buffer + one full-stream clone per coder hop
+(src/pipeline/mod.rs decode_chain), and per-folder one-worker decode vs
+7zz's container chunking. The numbers are receipted (v19/v20); the
+attribution is not — the same recipe the LZMA ledger ran (census cell →
+bit-class weights → emit identity) opens it.
 - PPMd/BZip2 archive seeds beyond codec-good form — CLOSED 2026-12-05:
   `fuzz_decode_chain`'s lane selector widened 16 → 32, new archive-level
   lanes ppmd / bzip2 / deflate / deflate64 with 4 committed lane seeds;

@@ -101,6 +101,10 @@ enum Command {
         m0: Option<String>,
         /// `-m1=<compressor>` — the chain's outer coder (must be lzma2).
         m1: Option<String>,
+        /// `-pPASS` — data-encrypt every input as an AES-256-CBC-wrapped
+        /// LZMA2 folder (`encode_aes_lzma2_folder_with_coder`; `-m` must be
+        /// `lzma2[:<dict>]`, which sets the inner coder's dict).
+        password: Option<String>,
     },
     Extract {
         archive: PathBuf,
@@ -208,6 +212,7 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 method,
                 m0,
                 m1,
+                password,
             })
         }
         "x" | "e" => {
@@ -286,7 +291,15 @@ pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
             method,
             m0,
             m1,
-        } => cmd_add(&archive, &files, &method, m0.as_deref(), m1.as_deref()),
+            password,
+        } => cmd_add(
+            &archive,
+            &files,
+            &method,
+            m0.as_deref(),
+            m1.as_deref(),
+            password.as_deref(),
+        ),
         Command::Extract {
             archive,
             out_dir,
@@ -327,6 +340,7 @@ fn cmd_add(
     method: &str,
     m0: Option<&str>,
     m1: Option<&str>,
+    password: Option<&str>,
 ) -> Result<ExitCode, String> {
     use std::thread;
 
@@ -340,6 +354,21 @@ fn cmd_add(
             return Err("-m1 needs its chain pair -m0=<filter> (e.g. -m0=arm)".to_string())
         }
         (None, None) | (Some(_), Some(_)) => {}
+    }
+
+    // The `-p` AES route: data-encrypt every input as an AES-256-CBC-wrapped
+    // LZMA2 folder (`encode_aes_lzma2_folder_with_coder`, the bare pair shape
+    // 7zz writes at `-mx<5 -p…`). The inner coder's dict rides `-mlzma2[:<dict>]`;
+    // the chain pairs don't take `-p` yet (their encrypt stage is the
+    // aes-over-chain shape, decode-only here).
+    let aes_password: Option<&str> = password;
+    if aes_password.is_some() && (m0.is_some() || m1.is_some()) {
+        return Err("-p expects the bare LZMA2 route (drop the -m0/-m1 pair)".to_string());
+    }
+    if aes_password.is_some() && !method.starts_with("lzma2") {
+        return Err(format!(
+            "the -p AES route pairs only with -mlzma2[:<dict>] (got -m{method})"
+        ));
     }
 
     let mut bytes_in = 0u64;
@@ -381,44 +410,44 @@ fn cmd_add(
     // without a batched route rides the shared-budget fan-out below; a bad
     // method spec errors there too, per file, unchanged.
     let par_threads = par_env_threads();
-    let batched: Option<Vec<SevenZippyResult<EncodedJob>>> = if par_threads.is_some()
-        && !files.is_empty()
-    {
-        if let Some(chain) = chain_coder {
-            batched_chain_encode(chain, &contents)
-        } else {
-            match make_coder(method) {
-                Ok(coder) => {
-                    let slices: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
-                    match pipeline::encode_single_coder_folders_batched(coder.as_ref(), &slices) {
-                        Some(outcomes) => match outcomes {
-                            Ok(pairs) => Some(
-                                pairs
-                                    .into_iter()
-                                    .zip(&contents)
-                                    .map(|((packed, folder), content)| {
-                                        Ok(EncodedJob {
-                                            packed_streams: vec![packed],
-                                            folder,
-                                            unpacked_crc: crate::container::crc::crc32(content),
+    let batched: Option<Vec<SevenZippyResult<EncodedJob>>> =
+        if par_threads.is_some() && !files.is_empty() && aes_password.is_none() {
+            if let Some(chain) = chain_coder {
+                batched_chain_encode(chain, &contents)
+            } else {
+                match make_coder(method) {
+                    Ok(coder) => {
+                        let slices: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
+                        match pipeline::encode_single_coder_folders_batched(coder.as_ref(), &slices)
+                        {
+                            Some(outcomes) => match outcomes {
+                                Ok(pairs) => Some(
+                                    pairs
+                                        .into_iter()
+                                        .zip(&contents)
+                                        .map(|((packed, folder), content)| {
+                                            Ok(EncodedJob {
+                                                packed_streams: vec![packed],
+                                                folder,
+                                                unpacked_crc: crate::container::crc::crc32(content),
+                                            })
                                         })
-                                    })
-                                    .collect(),
-                            ),
-                            // One failed fragment failed the whole queue
-                            // call; report it (unreachable for the
-                            // production coder's supported inputs).
-                            Err(e) => return Err(format!("chunk-parallel encode: {e}")),
-                        },
-                        None => None,
+                                        .collect(),
+                                ),
+                                // One failed fragment failed the whole queue
+                                // call; report it (unreachable for the
+                                // production coder's supported inputs).
+                                Err(e) => return Err(format!("chunk-parallel encode: {e}")),
+                            },
+                            None => None,
+                        }
                     }
+                    Err(_) => None,
                 }
-                Err(_) => None,
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     // Encode in parallel — one folder per file makes each file an
     // independent encode job, so a plain scoped fan-out over the inputs
@@ -460,6 +489,44 @@ fn cmd_add(
                     #[allow(clippy::needless_range_loop)]
                     for idx in *chunk_start..*chunk_end {
                         let job_of = || -> SevenZippyResult<EncodedJob> {
+                            #[cfg(feature = "aes")]
+                            let outcome_aes: Option<EncodedJob> = match aes_password {
+                                Some(pw) => {
+                                    // -p: AES-256-CBC-wrapped LZMA2 folder per
+                                    // file (inner coder's dict rides
+                                    // -mlzma2[:<dict>]; the fan-out keeps the
+                                    // route parallel the same way).
+                                    let lzma2 = match method {
+                                        "lzma2" => pipeline::lzma2::Lzma2Coder::default(),
+                                        spec => pipeline::lzma2::Lzma2Coder::with_dict_size(
+                                            parse_dict_size(&spec["lzma2:".len()..])?,
+                                        ),
+                                    };
+                                    let (packed, folder) =
+                                        pipeline::encode_aes_lzma2_folder_with_coder(
+                                            &contents[idx],
+                                            pw,
+                                            &lzma2,
+                                        )?;
+                                    Some(EncodedJob {
+                                        packed_streams: vec![packed],
+                                        folder,
+                                        unpacked_crc: crate::container::crc::crc32(&contents[idx]),
+                                    })
+                                }
+                                None => None,
+                            };
+                            #[cfg(not(feature = "aes"))]
+                            if aes_password.is_some() {
+                                return Err(crate::error::SevenZippyError::not_yet_implemented(
+                                    "-p route requires the aes feature",
+                                ));
+                            }
+                            #[cfg(not(feature = "aes"))]
+                            let outcome_aes: Option<EncodedJob> = None;
+                            if let Some(job) = outcome_aes {
+                                return Ok(job);
+                            }
                             if let Some(chain) = chain_coder {
                                 chain_encode_one(chain, &contents[idx])
                             } else {
@@ -974,6 +1041,17 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let a = read_archive(archive)?;
     let t_parse = t_start.map(|t| t.elapsed());
     let ms = a.header().main_streams.as_ref();
+    // Zero-stream archives (only empty-file/directory entries — 7zz builds
+    // them with `a` on a zero-byte member): `x`/`l` accept them, and `t`'s
+    // "Everything is Ok" answer is the same success without any decode work.
+    if ms.is_none() {
+        if !debug {
+            println!("Everything is Ok");
+            println!("File(s): {}", a.file_count());
+        }
+        let _t = t_start.map(|t| t.elapsed());
+        return Ok(ExitCode::SUCCESS);
+    }
     // CRCs are per sub-stream (solid bundles share folders between files).
     let slot_crcs = ms.map(|m| &m.unpack_stream_crcs);
     let slots = a
@@ -1033,6 +1111,7 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::MethodId;
     use tempfile::TempDir;
 
     /// Run a parsed command directly (bypassing arg parsing).
@@ -1044,7 +1123,15 @@ mod tests {
                 method,
                 m0,
                 m1,
-            } => cmd_add(&archive, &files, &method, m0.as_deref(), m1.as_deref()),
+                password,
+            } => cmd_add(
+                &archive,
+                &files,
+                &method,
+                m0.as_deref(),
+                m1.as_deref(),
+                password.as_deref(),
+            ),
             Command::Extract {
                 archive,
                 out_dir,
@@ -1066,10 +1153,70 @@ mod tests {
             method: "copy".to_string(),
             m0: None,
             m1: None,
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS, "add_copy must succeed");
         archive
+    }
+
+    #[test]
+    fn add_password_uses_aes_route() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("secret.txt");
+        std::fs::write(&src, b"classified bytes for the -p route").unwrap();
+        let archive = dir.path().join("enc.7z");
+        let code = exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src],
+            method: "lzma2:1m".to_string(),
+            m0: None,
+            m1: None,
+            password: Some("pw-2026".to_string()),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the -p AES route must succeed");
+
+        // The written folder set carries an AES coder (data-encryption only).
+        let bytes = std::fs::read(&archive).unwrap();
+        let parsed = Archive::parse(&bytes).unwrap();
+        let ms = parsed.header().main_streams.as_ref().expect("not empty");
+        assert!(
+            ms.folders.iter().any(|f| f
+                .coders
+                .iter()
+                .any(|c| c.method_id == MethodId::aes_sha256())),
+            "the -p route must write AES folders, not plaintext"
+        );
+
+        // Wrong password fails (the CLI surfaces either an explicit
+        // non-SUCCESS exit code or the decode error); the right one
+        // CRC-verifies.
+        let bad = exec_cmd(Command::Test {
+            archive: archive.clone(),
+            password: Some("wrong-password".to_string()),
+        });
+        assert!(
+            matches!(bad, Err(_) | Ok(ExitCode::FAILURE)),
+            "wrong password must fail: {bad:?}"
+        );
+        let good = exec_cmd(Command::Test {
+            archive: archive.clone(),
+            password: Some("pw-2026".to_string()),
+        })
+        .unwrap();
+        assert_eq!(good, ExitCode::SUCCESS);
+
+        // The method reject: a chain pair and the -p route don't combine.
+        let reject = exec_cmd(Command::Add {
+            archive: dir.path().join("bad.7z"),
+            files: vec![dir.path().join("secret.txt")],
+            method: "lzma".to_string(),
+            m0: Some("arm".to_string()),
+            m1: Some("lzma2:1m".to_string()),
+            password: Some("pw-2026".to_string()),
+        });
+        assert!(reject.is_err(), "chain pair + -p must reject");
     }
 
     #[test]
@@ -1082,12 +1229,14 @@ mod tests {
                 method,
                 m0,
                 m1,
+                password,
             } => {
                 assert_eq!(archive, PathBuf::from("out.7z"));
                 assert_eq!(files, vec![PathBuf::from("one.txt")]);
                 assert_eq!(method, "lzma");
                 assert_eq!(m0, None);
                 assert_eq!(m1, None);
+                assert_eq!(password, None);
             }
             _ => panic!("expected Add"),
         }
@@ -1265,6 +1414,7 @@ mod tests {
             method: "copy".to_string(),
             m0: None,
             m1: None,
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1308,6 +1458,7 @@ mod tests {
             method: "lzma".to_string(),
             m0: None,
             m1: None,
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1373,6 +1524,7 @@ mod tests {
             method: "lzma2:1m".to_string(),
             m0: None,
             m1: None,
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);

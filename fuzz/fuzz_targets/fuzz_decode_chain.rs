@@ -128,14 +128,29 @@ fn filter_under_compressor(
 /// Chain-fold a head filter under LZMA2 through the hook surface — the
 /// `ChainCoder` route (`encode_all`'s own surface; the writer path
 /// `cmd_add`'s `-m0/-m1` chain spec rides). Same two-coder one-bond folder
-/// shape, bytes written by the chain's serial leg (the fuzz runs knob-off).
+/// shape, written through the BATCHED entry so both of its legs ride: the
+/// knob-off serial shape reads byte-identical to the singular form, and a
+/// set `XZIPPY_PAR_THREADS`/`XZIPPY_PAR_CHUNK` env (the shape byte's
+/// 0x40 bit flips it per exec, adversarial review F51) drives the same
+/// fragment framer the census's CENSUS_CHAIN_MULTI cell and the A/B
+/// receipts ride — the fuzz now covers both, not knob-off only.
 fn chain_under_lzma2(
     chain: &ChainCoder,
     payload: &[u8],
 ) -> Option<(Folder, Vec<u8>)> {
-    let (packed, folder) =
-        sevenzippy::pipeline::chain::encode_chain_folder(chain, payload).ok()?;
-    Some((folder, packed))
+    let out = sevenzippy::pipeline::chain::encode_chain_folders_batched(chain, &[payload])?;
+    match out {
+        Ok(mut streams) => {
+            if streams.len() != 1 {
+                return None;
+            }
+            streams.pop().map(|(packed, folder)| (folder, packed))
+        }
+        // One failed fragment failed the queue call; the target's build-ok
+        // bookkeeping treats a writer reject as a non-finding, same as the
+        // other lanes' `.ok()?`-style rejections.
+        Err(_) => None,
+    }
 }
 
 /// Wrap a `filter_under_compressor`-shaped chain in the AES coder: encrypt
@@ -190,6 +205,14 @@ fuzz_target!(|data: &[u8]| {
     let lane = data.first().map_or(0, |&b| b % 32);
     let level = data.get(1).map_or(0, |&b| b);
     let shape = data.get(2).map_or(0, |&b| b);
+    // shape bit 6 (0x40): the chain lanes build through the knob-ON fragment
+    // queue (XZIPPY_PAR_THREADS=2, 64 KiB fragments); off: the serial leg.
+    // The env flips per exec and is removed at the target's end so a class
+    // of execs never leaks into the next one (adversarial review F51).
+    if shape & 0x40 != 0 {
+        std::env::set_var("XZIPPY_PAR_THREADS", "2");
+        std::env::set_var("XZIPPY_PAR_CHUNK", "65536");
+    }
     let dict_size = DICTS[level as usize % DICTS.len()];
     let delta_distance = DELTA_DISTANCES[(level % 8) as usize];
 
@@ -387,5 +410,9 @@ fuzz_target!(|data: &[u8]| {
         if has_aes_coder {
             let _ = archive.reader().extract_all_with_password(PASSWORD);
         }
+    }
+    if shape & 0x40 != 0 {
+        std::env::remove_var("XZIPPY_PAR_THREADS");
+        std::env::remove_var("XZIPPY_PAR_CHUNK");
     }
 });
