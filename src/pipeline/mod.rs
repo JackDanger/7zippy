@@ -12,6 +12,8 @@ pub mod bcj;
 pub mod bcj2_folder;
 #[cfg(feature = "bzip2")]
 pub mod bzip2;
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+pub mod chain;
 mod coder_trait;
 mod copy;
 #[cfg(feature = "deflate")]
@@ -40,20 +42,58 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 /// src/read.rs). Compiled nowhere outside `cargo test`.
 #[cfg(test)]
 pub(crate) mod decode_tap {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
     static FOLDER_DECODES: AtomicUsize = AtomicUsize::new(0);
+    // Window exclusivity: tests that assert the tap must not run their
+    // reset+assert regions concurrently (cargo's default parallel runner —
+    // the x86_64 runner hit the zero-info count race once).
+    static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // Counting membership rides the thread: opening a window marks THIS
+    // thread, and the batch decode's spawned workers adopt their parent's
+    // mark (read.rs::extract_all_parallel worker spawn). A decode whose
+    // thread never joined a window (the rest of the suite running in
+    // parallel) is a no-op in bump — their decode traffic can never
+    // pollute an open window's count, and with no window anywhere the
+    // counter stays 0 (nothing asserts it).
+    thread_local! {
+        static IN_WINDOW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// True when the calling thread's decodes belong to an open window.
+    /// The batch decode survey reads it before spawning workers so they
+    /// adopt the same membership (see read.rs's parallel route).
+    pub fn in_window() -> bool {
+        IN_WINDOW.with(Cell::get)
+    }
+
+    /// Batch workers adopt the spawning thread's window state.
+    pub fn worker_adopts_parent_in_window(parent_in_window: bool) {
+        IN_WINDOW.with(|cell| cell.set(parent_in_window));
+    }
+
+    pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = WINDOW.lock().expect("decode tap lock");
+        FOLDER_DECODES.store(0, Ordering::Relaxed);
+        // Nested windows on one thread restore the outer state, not unset
+        // (there are no nested callers today; the restore is for safety).
+        let was = IN_WINDOW.with(Cell::get);
+        IN_WINDOW.with(|cell| cell.set(true));
+        let out = f();
+        IN_WINDOW.with(|cell| cell.set(was));
+        out
+    }
 
     pub(crate) fn bump() {
-        FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+        if IN_WINDOW.with(Cell::get) {
+            FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    pub fn count() -> usize {
+    /// Count the tap inside an already-open window.
+    pub fn count_scoped() -> usize {
         FOLDER_DECODES.load(Ordering::Relaxed)
-    }
-
-    pub fn reset() {
-        FOLDER_DECODES.store(0, Ordering::Relaxed);
     }
 }
 
@@ -365,8 +405,8 @@ fn eval_coder<'a, 'p>(
 
 /// Decode an AES-encrypted folder using the supplied password.
 ///
-/// The AES coder rides the generic bond-graph walk ([`decode_chain`]) with
-/// the decrypt stage swapped in ([`aes_folder::AesDecryptCoder`]): the
+/// The AES coder rides the generic bond-graph walk (`decode_chain`) with
+/// the decrypt stage swapped in (`aes_folder::AesDecryptCoder`): the
 /// decryption output is one of the folder's input streams for the remaining
 /// coder graph, so after decrypt the post-AES graph — 7zz's `-mx≥5` chainer
 /// wraps a BCJ→LZMA2 chain under AES on winexe-like members, the bare

@@ -401,6 +401,12 @@ impl<'a> ArchiveReader<'a> {
             Ok(out)
         };
 
+        // Batch workers must count folder decodes exactly when the thread
+        // that spawned them counts (only tap-window tests assert counts):
+        // the flag is read once here and adopted inside each worker.
+        #[cfg(test)]
+        let parent_in_window = crate::pipeline::decode_tap::in_window();
+
         let t_spawn = debug.then(Instant::now);
         let workers = threads.max(1).min(jobs.len().max(1));
         // Shared job tail: workers claim the next unclaimed folder decode.
@@ -428,6 +434,8 @@ impl<'a> ArchiveReader<'a> {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(move || {
+                    #[cfg(test)]
+                    crate::pipeline::decode_tap::worker_adopts_parent_in_window(parent_in_window);
                     let mut out = Vec::new();
                     loop {
                         let claim = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -662,28 +670,36 @@ mod tests {
         let archive = Archive::parse(&bytes).unwrap();
         assert_eq!(archive.file_count(), 5);
 
-        pipeline::decode_tap::reset(); // ignore any decode done while parsing
-        let batch = archive.reader().extract_all().unwrap();
-        assert_eq!(batch.len(), 5);
-        assert_eq!(
-            pipeline::decode_tap::count(),
-            1,
-            "solid bundle: one folder decode for all member files"
-        );
-
-        pipeline::decode_tap::reset();
-        for (idx, (_, batch_bytes)) in batch.iter().enumerate() {
-            let per_file = archive.reader().extract(idx).unwrap();
+        // One decode per member:
+        //   - the batch route decodes the owning folder once,
+        //   - 5 files over 4 slots serve 4 sub-stream decode jobs + the
+        //     directory entry skip (the per-file route decodes per member).
+        // The tap window is exclusive: other tests' concurrent taps must
+        // not pollute this test's count (they run in parallel in the test
+        // binary — the x86_64 runner hit the zero-info count race once).
+        pipeline::decode_tap::scoped(|| {
+            let batch = archive.reader().extract_all().unwrap();
+            assert_eq!(batch.len(), 5);
             assert_eq!(
-                &per_file, batch_bytes,
-                "file {idx} byte-exact vs per-file extract"
+                pipeline::decode_tap::count_scoped(),
+                1,
+                "solid bundle: one folder decode for all member files"
             );
-        }
-        assert_eq!(
-            pipeline::decode_tap::count(),
-            3,
-            "per-file extracts decode the owning folder once per member"
-        );
+
+            let before = pipeline::decode_tap::count_scoped();
+            for (idx, (_, batch_bytes)) in batch.iter().enumerate() {
+                let per_file = archive.reader().extract(idx).unwrap();
+                assert_eq!(
+                    &per_file, batch_bytes,
+                    "file {idx} byte-exact vs per-file extract"
+                );
+            }
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                before + 3,
+                "per-file extracts decode the owning folder once per member"
+            );
+        });
     }
 
     /// The parallel batch route decodes each folder once too, regardless of
@@ -694,16 +710,17 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
 
-        pipeline::decode_tap::reset();
-        let parallel = archive
-            .reader()
-            .extract_all_parallel_with_threads(4)
-            .unwrap();
-        assert_eq!(parallel.len(), 5);
-        assert_eq!(
-            pipeline::decode_tap::count(),
-            1,
-            "parallel fan-out: one folder decode for all member files"
-        );
+        pipeline::decode_tap::scoped(|| {
+            let parallel = archive
+                .reader()
+                .extract_all_parallel_with_threads(4)
+                .unwrap();
+            assert_eq!(parallel.len(), 5);
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                1,
+                "parallel fan-out: one folder decode for all member files"
+            );
+        });
     }
 }

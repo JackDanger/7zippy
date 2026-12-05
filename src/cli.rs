@@ -36,6 +36,26 @@ use crate::ArchiveBuilder;
 
 const NAME: &str = "7zippy";
 
+// ── the chain route's cfg shaping ────────────────────────────────────────────
+//
+// The filter+LZMA2 chaincoder (src/pipeline/chain.rs) exists when the build
+// carries `lzma2` plus a head-lane feature (`bcj` or `delta`). The CLI
+// accepts `-m0/-m1` chain specs in every config: builds without the chain
+// module name the pair cleanly at parse time instead of failing to compile,
+// so the two cfg halves share one `ChainRoute` type surface — an uninhabited
+// stand-in where the chain module is absent (its `parse_chain_spec` twin can
+// then only return `Err`).
+
+/// The chain coder the `-m0/-m1` spec builds, when the chain module is in
+/// the build.
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+type ChainRoute = crate::pipeline::chain::ChainCoder;
+
+/// The uninhabited stand-in for the chain coder in builds without the
+/// chain module (no `lzma2`, or `lzma2` without a head-lane feature).
+#[cfg(not(all(feature = "lzma2", any(feature = "bcj", feature = "delta"))))]
+enum ChainRoute {}
+
 const HELP_STRING: &str = "\
 Usage: 7zippy <COMMAND> [OPTIONS] [ARCHIVE] [FILES...]
 
@@ -50,7 +70,13 @@ Commands:
 
 Options:
   -mMETHOD   Compression method for `a`
-             (copy, lzma, lzma2, deflate, deflate64, bzip2, ppmd; default lzma)
+             (copy, lzma[:dict], lzma2[:dict], deflate, deflate64, bzip2, ppmd; default lzma)
+  -m0=<filter> -m1=<coder>
+             Compression chain for `a` — a filter under an outer coder,
+             the two-coder folder 7zz writes for `-m0=bcj -m1=lzma2`:
+               -m0: bcj (x86), arm, armt, ppc, ia64, sparc, delta[:DIST]
+               -m1: lzma2[:dict]
+             e.g. 7zippy a -m0=arm -m1=lzma2:1m out.7z payload.elf
   -oDIR      Output directory for `x`/`e` (default: current directory)
   -pPASS     Password (encrypted archives)
   -h, --help Print this help
@@ -71,6 +97,10 @@ enum Command {
         archive: PathBuf,
         files: Vec<PathBuf>,
         method: String,
+        /// `-m0=<filter>` — the head filter of a filter+LZMA2 chain folder.
+        m0: Option<String>,
+        /// `-m1=<compressor>` — the chain's outer coder (must be lzma2).
+        m1: Option<String>,
     },
     Extract {
         archive: PathBuf,
@@ -120,6 +150,8 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
         .ok_or_else(|| "missing command (a, x, e, l, t)".to_string())?;
 
     let mut method = "lzma".to_string();
+    let mut m0: Option<String> = None;
+    let mut m1: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut password: Option<String> = None;
     let mut archive: Option<PathBuf> = None;
@@ -127,6 +159,18 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
 
     while let Some(arg) = it.next() {
         if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
+            // The chain spec rides attached `-m0=<filter>` / `-m1=<coder>`
+            // values (7zz's filter-chain form); their detached forms are
+            // accepted too. Intercepted before the flag char loop, which
+            // would otherwise read `-m0=arm` as `-m "0=arm"`.
+            if rest == "m0" || rest.starts_with("m0=") {
+                m0 = Some(take_value("m0", rest.strip_prefix("m0="), &mut it)?);
+                continue;
+            }
+            if rest == "m1" || rest.starts_with("m1=") {
+                m1 = Some(take_value("m1", rest.strip_prefix("m1="), &mut it)?);
+                continue;
+            }
             let mut chars = rest.chars();
             let flag = chars.next().unwrap_or_default();
             let inline = {
@@ -162,6 +206,8 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 archive,
                 files,
                 method,
+                m0,
+                m1,
             })
         }
         "x" | "e" => {
@@ -170,6 +216,9 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
             }
             if method != "lzma" {
                 return Err(not_owner("-m", &cmd));
+            }
+            if m0.is_some() || m1.is_some() {
+                return Err(not_owner("-m0/-m1", &cmd));
             }
             let archive = archive.ok_or_else(|| format!("`{cmd}` requires an archive filename"))?;
             Ok(Command::Extract {
@@ -219,7 +268,7 @@ pub fn run_extract() -> ExitCode {
     }
 }
 
-fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
+pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
     let first = args.first().map(String::as_str).unwrap_or_default();
     if first == "--help" || first == "-h" || first.is_empty() {
         print!("{HELP_STRING}");
@@ -235,7 +284,9 @@ fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
             archive,
             files,
             method,
-        } => cmd_add(&archive, &files, &method),
+            m0,
+            m1,
+        } => cmd_add(&archive, &files, &method, m0.as_deref(), m1.as_deref()),
         Command::Extract {
             archive,
             out_dir,
@@ -270,8 +321,26 @@ fn encode_worker_count(files: usize, cpus: usize, par_threads: Option<usize>) ->
     }
 }
 
-fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, String> {
+fn cmd_add(
+    archive: &Path,
+    files: &[PathBuf],
+    method: &str,
+    m0: Option<&str>,
+    m1: Option<&str>,
+) -> Result<ExitCode, String> {
     use std::thread;
+
+    // The chain pair's shape is validated before the inputs are read: a
+    // lone `-m0`/`-m1` is a spec error, not a per-file read error.
+    match (m0, m1) {
+        (Some(_), None) => {
+            return Err("-m0 needs its chain pair -m1=<coder> (e.g. -m1=lzma2:1m)".to_string())
+        }
+        (None, Some(_)) => {
+            return Err("-m1 needs its chain pair -m0=<filter> (e.g. -m0=arm)".to_string())
+        }
+        (None, None) | (Some(_), Some(_)) => {}
+    }
 
     let mut bytes_in = 0u64;
     let mut names: Vec<String> = Vec::with_capacity(files.len());
@@ -288,6 +357,20 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
         contents.push(content);
     }
 
+    // The filter+LZMA2 chain route: `-m0=<filter> -m1=lzma2[:dict]` emits a
+    // two-coder one-bond chain folder per file (the shape 7zz writes for
+    // `-m0=bcj -m1=lzma2`). The chain rides the same two encode routes the
+    // batched LZMA2 coder has — knob engaged: the chain's encode_all (the
+    // fragment framer feeds the same fragment-queue route); knob off: the
+    // serial per-file encode below.
+    let chain_spec: Option<ChainRoute> = match (m0, m1) {
+        (Some(filter_spec), Some(compress_spec)) => {
+            Some(parse_chain_spec(filter_spec, compress_spec)?)
+        }
+        _ => None,
+    };
+    let chain_coder: Option<&ChainRoute> = chain_spec.as_ref();
+
     // The fragment-queue route: when the chunk-parallel knob owns the CPU
     // budget (XZIPPY_PAR_THREADS > 1) and the coder has a batched route, ONE
     // queue call spans the whole file set — xzippy's queue spawns the knob's
@@ -298,8 +381,12 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
     // without a batched route rides the shared-budget fan-out below; a bad
     // method spec errors there too, per file, unchanged.
     let par_threads = par_env_threads();
-    let batched: Option<Vec<SevenZippyResult<EncodedJob>>> =
-        if par_threads.is_some() && !files.is_empty() {
+    let batched: Option<Vec<SevenZippyResult<EncodedJob>>> = if par_threads.is_some()
+        && !files.is_empty()
+    {
+        if let Some(chain) = chain_coder {
+            batched_chain_encode(chain, &contents)
+        } else {
             match make_coder(method) {
                 Ok(coder) => {
                     let slices: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
@@ -328,9 +415,10 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
                 }
                 Err(_) => None,
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     // Encode in parallel — one folder per file makes each file an
     // independent encode job, so a plain scoped fan-out over the inputs
@@ -365,21 +453,27 @@ fn cmd_add(archive: &Path, files: &[PathBuf], method: &str) -> Result<ExitCode, 
         thread::scope(|scope| {
             let mut handles = Vec::new();
             for (chunk_start, chunk_end) in &chunks {
+                let chain_coder = &chain_coder;
                 let contents = &contents;
                 handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(*chunk_end - *chunk_start);
                     #[allow(clippy::needless_range_loop)]
                     for idx in *chunk_start..*chunk_end {
-                        let outcome = (|| {
-                            let coder = make_coder(method)?;
-                            let (packed_streams, folder, crc) =
-                                encode_job(&contents[idx], coder.as_ref())?;
-                            Ok(EncodedJob {
-                                packed_streams,
-                                folder,
-                                unpacked_crc: crc,
-                            })
-                        })();
+                        let job_of = || -> SevenZippyResult<EncodedJob> {
+                            if let Some(chain) = chain_coder {
+                                chain_encode_one(chain, &contents[idx])
+                            } else {
+                                let coder = make_coder(method)?;
+                                let (packed_streams, folder, crc) =
+                                    encode_job(&contents[idx], coder.as_ref())?;
+                                Ok(EncodedJob {
+                                    packed_streams,
+                                    folder,
+                                    unpacked_crc: crc,
+                                })
+                            }
+                        };
+                        let outcome = job_of();
                         out.push((idx, outcome));
                     }
                     out
@@ -496,6 +590,187 @@ fn make_coder(method: &str) -> SevenZippyResult<Box<dyn Coder>> {
              copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd",
         )),
     }
+}
+
+/// Build the `-m0=<filter> -m1=<compressor>` chain coder (the cfg halves
+/// that carry the chain module: `lzma2` plus a head-lane feature).
+///
+/// Filter names (7zz's): `bcj`/`x86` (BCJ x86), `arm`, `armt`
+/// (arm-thumb), `ppc`, `ia64`, `sparc`, and `delta[:<distance>]`
+/// (distance `1..=256`, the 7zz default `delta` = 1 when omitted).
+/// Compressor: `lzma2[:<dict-size>]` — the only outer coder the chain
+/// route's batched leg drives today.
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+fn parse_chain_spec(
+    filter_spec: &str,
+    compress_spec: &str,
+) -> Result<pipeline::chain::ChainCoder, String> {
+    let (name, filter_arg) = filter_spec.split_once(':').unwrap_or((filter_spec, ""));
+    // Each name has a cfg'd pair of arms: the feature-on body and the
+    // feature-off error, so no arm is unreachable in any build config.
+    let pre = match name {
+        #[cfg(feature = "bcj")]
+        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" => {
+            let arch = match name {
+                "arm" => crate::pipeline::bcj::BcjArch::Arm,
+                "armt" => crate::pipeline::bcj::BcjArch::ArmThumb,
+                "ppc" => crate::pipeline::bcj::BcjArch::PowerPc,
+                "ia64" => crate::pipeline::bcj::BcjArch::Ia64,
+                "sparc" => crate::pipeline::bcj::BcjArch::Sparc,
+                _ => crate::pipeline::bcj::BcjArch::X86,
+            };
+            pipeline::chain::PreStage::Bcj { arch, start_pos: 0 }
+        }
+        #[cfg(not(feature = "bcj"))]
+        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" => {
+            return Err(format!(
+                "chain filter -m0={filter_spec} needs the `bcj` feature"
+            ))
+        }
+        #[cfg(feature = "delta")]
+        "delta" | "d" => {
+            let distance: usize = if filter_arg.is_empty() {
+                1
+            } else {
+                filter_arg
+                    .parse()
+                    .map_err(|_| format!("bad delta distance '-m0={filter_spec}'"))?
+            };
+            if !(1..=256).contains(&distance) {
+                return Err(format!(
+                    "-m0=delta distance {distance} outside 1..=256 (7z spec cap)"
+                ));
+            }
+            pipeline::chain::PreStage::Delta(distance)
+        }
+        #[cfg(not(feature = "delta"))]
+        "delta" | "d" => {
+            return Err(format!(
+                "chain filter -m0={filter_spec} needs the `delta` feature"
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "unsupported chain filter -m0={filter_spec}; supported: \
+                 bcj (x86), arm, armt, ppc, ia64, sparc, delta[:DIST]"
+            ))
+        }
+    };
+
+    let (compress_name, dict_spec) = compress_spec.split_once(':').unwrap_or((compress_spec, ""));
+    if compress_name != "lzma2" {
+        return Err(format!(
+            "-m1={compress_spec} invalid; the chain route's outer coder is \
+             lzma2 (e.g. -m1=lzma2:1m)"
+        ));
+    }
+    Ok(match dict_spec {
+        "" => pipeline::chain::ChainCoder::new(pre),
+        // An empty `lzma2:` (trailing colon) means the default dict.
+        dict => pipeline::chain::ChainCoder::with_dict_size(
+            pre,
+            parse_dict_size(dict).map_err(|e| e.to_string())?,
+        ),
+    })
+}
+
+/// The chain module's cfg-off twins: builds without `lzma2` or without a
+/// head-lane feature accept the `‑m0/-m1` pair in the arg parser but error
+/// cleanly at parse time; the uninhabited [`ChainRoute`] stand-in makes the
+/// failure the only possible outcome, so no chain call site compiles away.
+#[cfg(all(feature = "lzma2", not(any(feature = "bcj", feature = "delta"))))]
+fn parse_chain_spec(filter_spec: &str, _compress_spec: &str) -> Result<ChainRoute, String> {
+    Err(format!(
+        "-m0={filter_spec} chain needs a head-lane codec feature; \
+         rebuild with the bcj or delta feature"
+    ))
+}
+
+#[cfg(all(feature = "lzma2", not(any(feature = "bcj", feature = "delta"))))]
+fn batched_chain_encode(
+    _chain: &ChainRoute,
+    _contents: &[Vec<u8>],
+) -> Option<Vec<SevenZippyResult<EncodedJob>>> {
+    None
+}
+
+#[cfg(all(feature = "lzma2", not(any(feature = "bcj", feature = "delta"))))]
+fn chain_encode_one(_chain: &ChainRoute, _content: &[u8]) -> SevenZippyResult<EncodedJob> {
+    Err(SevenZippyError::not_yet_implemented(
+        "chain encode without a head-lane codec feature",
+    ))
+}
+
+#[cfg(not(feature = "lzma2"))]
+fn parse_chain_spec(_filter_spec: &str, _compress_spec: &str) -> Result<ChainRoute, String> {
+    Err(
+        "filter chains (-m0/-m1) need the chain module: rebuild with \
+         the lzma2 feature plus a bcj or delta head-lane feature"
+            .to_string(),
+    )
+}
+
+#[cfg(not(feature = "lzma2"))]
+fn batched_chain_encode(
+    _chain: &ChainRoute,
+    _contents: &[Vec<u8>],
+) -> Option<Vec<SevenZippyResult<EncodedJob>>> {
+    None
+}
+
+#[cfg(not(feature = "lzma2"))]
+fn chain_encode_one(_chain: &ChainRoute, _content: &[u8]) -> SevenZippyResult<EncodedJob> {
+    Err(SevenZippyError::not_yet_implemented(
+        "chain encode needs the chain module: lzma2 plus a bcj or delta head-lane feature",
+    ))
+}
+
+/// The batched chain route when the chain module is in the build: one
+/// `encode_all` call across the whole file set — the fragment framer
+/// feeding the same fragment-queue route `Lzma2Coder::encode_all` drives.
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+fn batched_chain_encode(
+    chain: &pipeline::chain::ChainCoder,
+    contents: &[Vec<u8>],
+) -> Option<Vec<SevenZippyResult<EncodedJob>>> {
+    let slices: Vec<&[u8]> = contents.iter().map(|c| c.as_slice()).collect();
+    match pipeline::chain::encode_chain_folders_batched(chain, &slices) {
+        Some(outcomes) => match outcomes {
+            Ok(pairs) => Some(
+                pairs
+                    .into_iter()
+                    .zip(contents)
+                    .map(|((packed, folder), content)| {
+                        Ok(EncodedJob {
+                            packed_streams: vec![packed],
+                            folder,
+                            unpacked_crc: crate::container::crc::crc32(content),
+                        })
+                    })
+                    .collect(),
+            ),
+            // One failed fragment failed the whole chain encode; report it
+            // (beyond supported-input errors the framer has no per-file
+            // fallback).
+            Err(e) => Some(vec![Err(e)]),
+        },
+        None => None,
+    }
+}
+
+/// The fan-out chain route when the chain module is in the build: the
+/// serial per-file encode (filter once, one LZMA2 encode call).
+#[cfg(all(feature = "lzma2", any(feature = "bcj", feature = "delta")))]
+fn chain_encode_one(
+    chain: &pipeline::chain::ChainCoder,
+    content: &[u8],
+) -> SevenZippyResult<EncodedJob> {
+    let (packed, folder) = pipeline::chain::encode_chain_folder(chain, content)?;
+    Ok(EncodedJob {
+        packed_streams: vec![packed],
+        folder,
+        unpacked_crc: crate::container::crc::crc32(content),
+    })
 }
 
 /// Parse a dictionary-size suffix (256k, 64m, 1g) or raw byte count.
@@ -767,7 +1042,9 @@ mod tests {
                 archive,
                 files,
                 method,
-            } => cmd_add(&archive, &files, &method),
+                m0,
+                m1,
+            } => cmd_add(&archive, &files, &method, m0.as_deref(), m1.as_deref()),
             Command::Extract {
                 archive,
                 out_dir,
@@ -787,6 +1064,8 @@ mod tests {
             archive: archive.clone(),
             files: vec![src],
             method: "copy".to_string(),
+            m0: None,
+            m1: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS, "add_copy must succeed");
@@ -801,10 +1080,14 @@ mod tests {
                 archive,
                 files,
                 method,
+                m0,
+                m1,
             } => {
                 assert_eq!(archive, PathBuf::from("out.7z"));
                 assert_eq!(files, vec![PathBuf::from("one.txt")]);
                 assert_eq!(method, "lzma");
+                assert_eq!(m0, None);
+                assert_eq!(m1, None);
             }
             _ => panic!("expected Add"),
         }
@@ -980,6 +1263,8 @@ mod tests {
             archive: archive.clone(),
             files: payloads.iter().map(|(p, _)| p.clone()).collect(),
             method: "copy".to_string(),
+            m0: None,
+            m1: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1021,6 +1306,8 @@ mod tests {
             archive: archive.clone(),
             files: vec![src],
             method: "lzma".to_string(),
+            m0: None,
+            m1: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1084,6 +1371,8 @@ mod tests {
             archive: archive.clone(),
             files: vec![src],
             method: "lzma2:1m".to_string(),
+            m0: None,
+            m1: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);

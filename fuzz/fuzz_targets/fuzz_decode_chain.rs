@@ -5,8 +5,10 @@
 //! Unlike the codec targets (#64) this one does not drive a sibling decode
 //! API directly — it drives the *archive* route: the harness builds a real
 //! chain archive with this repo's own writer (`ArchiveBuilder`, the same
-//! encode path the CLI rides), then the fuzz input mangles those bytes
-//! before `Archive::parse → reader().extract*()` runs. Everything the
+//! encode path the CLI rides — the LZMA2-outer chain lanes through the
+//! `chain` hook surface those writes ride since `encode_all` opened up),
+//! then the fuzz input mangles those bytes before
+//! `Archive::parse → reader().extract*()` runs. Everything the
 //! builder emits must not panic the reader: a clean `Err` (invalid header,
 //! CRC reject, codec error, unsupported coder, …) or a successful decode is
 //! the only acceptable outcome; a panic, hang, or sanitizer abort is a
@@ -40,6 +42,7 @@
 use libfuzzer_sys::fuzz_target;
 use sevenzippy::container::{Bond, Coder as CoderMeta, Folder, MethodId};
 use sevenzippy::pipeline::bcj::{BcjArch, BcjCoder};
+use sevenzippy::pipeline::chain::{ChainCoder, PreStage};
 use sevenzippy::pipeline::delta::DeltaCoder;
 use sevenzippy::pipeline::lzma::LzmaCoder;
 use sevenzippy::pipeline::lzma2::Lzma2Coder;
@@ -113,6 +116,19 @@ fn filter_under_compressor(
     Some((folder, packed))
 }
 
+
+/// Chain-fold a head filter under LZMA2 through the hook surface — the
+/// `ChainCoder` route (`encode_all`'s own surface; the writer path
+/// `cmd_add`'s `-m0/-m1` chain spec rides). Same two-coder one-bond folder
+/// shape, bytes written by the chain's serial leg (the fuzz runs knob-off).
+fn chain_under_lzma2(
+    chain: &ChainCoder,
+    payload: &[u8],
+) -> Option<(Folder, Vec<u8>)> {
+    let (packed, folder) =
+        sevenzippy::pipeline::chain::encode_chain_folder(chain, payload).ok()?;
+    Some((folder, packed))
+
 /// Wrap a `filter_under_compressor`-shaped chain in the AES coder: encrypt
 /// the chain's packed stream (raw, the same way 7zz straps AES over an
 /// already-compressed stream). The folder keeps the chain's coder list and
@@ -156,6 +172,8 @@ fn aes_over_chain(
         unpack_crc: None,
     };
     Some((folder, enc.ciphertext))
+
+
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -213,9 +231,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         4 => {
-            if let Some((folder, packed)) = filter_under_compressor(
-                &DeltaCoder::new(delta_distance),
-                &Lzma2Coder::with_dict_size(dict_size),
+            if let Some((folder, packed)) = chain_under_lzma2(
+                &ChainCoder::with_dict_size(PreStage::Delta(delta_distance), dict_size),
                 &payload,
             ) {
                 builder.add_encoded_file("f", vec![packed], folder, 0);
@@ -243,16 +260,29 @@ fuzz_target!(|data: &[u8]| {
                 12 => BcjArch::Sparc,
                 _ => BcjArch::X86,
             };
-            // Lane 7 wires x86 under lzma2 (7zz's default two-coder shape);
-            // lane 13 is the alternate pair x86 under raw lzma.
-            let outer: Box<dyn Coder> = if lane == 13 {
-                Box::new(LzmaCoder::with_dict_size(dict_size))
-            } else {
-                Box::new(Lzma2Coder::with_dict_size(dict_size))
-            };
-            if let Some((folder, packed)) =
-                filter_under_compressor(&BcjCoder::new(arch), outer.as_ref(), &payload)
-            {
+            // Lane 13 is the alternate pair x86 under raw lzma (the chain
+            // hook's surface is LZMA2-outer only), which keeps the hand-run
+            // two-coder build; every other BCJ lane rides the hook surface.
+            if lane == 13 {
+                if let Some((folder, packed)) = filter_under_compressor(
+                    &BcjCoder::new(arch),
+                    &LzmaCoder::with_dict_size(dict_size),
+                    &payload,
+                ) {
+                    builder.add_encoded_file("f", vec![packed], folder, 0);
+                } else {
+                    build_ok = false;
+                }
+            } else if let Some((folder, packed)) = chain_under_lzma2(
+                &ChainCoder::with_dict_size(
+                    PreStage::Bcj {
+                        arch,
+                        start_pos: 0,
+                    },
+                    dict_size,
+                ),
+                &payload,
+            ) {
                 builder.add_encoded_file("f", vec![packed], folder, 0);
             } else {
                 build_ok = false;

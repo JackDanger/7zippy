@@ -20,7 +20,7 @@ use crate::pipeline::Coder;
 ///
 /// This matches 7zz's default for small files (`7zz a -m0=lzma2`).
 /// Use `Lzma2Coder::with_dict_size` to override for larger files.
-const DEFAULT_DICT_SIZE: u32 = 262_144; // 256 KiB
+pub(crate) const DEFAULT_DICT_SIZE: u32 = 262_144; // 256 KiB
 
 /// LZMA2 coder backed by the `lazippier` sub-crate (Phase 1).
 pub struct Lzma2Coder {
@@ -46,6 +46,12 @@ impl Lzma2Coder {
             props_byte: None,
             dict_size,
         }
+    }
+
+    /// The dictionary size this coder encodes with (the chain framer reads
+    /// it to size fragments and drive the queue route).
+    pub(crate) fn dict_size(&self) -> u32 {
+        self.dict_size
     }
 
     /// Construct an LZMA2 coder from the 7z archive's properties bytes.

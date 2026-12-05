@@ -30,6 +30,10 @@
 #   CRC gate is cmd_test), `7zz x` does; the x rows carry the untimed
 #   byte-exactness verdict in an `exact` field instead.
 #
+#   The chain lanes (#71) are writer lanes on BOTH engines: the chain
+#   encode_all route composes the head filter under one LZMA2 coder, and
+#   the generic bond-graph decode reads either engine's two-coder folder.
+#
 #   CENSUS_REPEAT / member cap / lane metadata / sibling-crate heads are
 #   recorded in env.json so the receipt can self-certify (F14/F28).
 #
@@ -53,8 +57,15 @@
 #   CENSUS_CODECS   codec lanes, space separated (default: "lzma2").
 #                   Merely SETTING the var turns on the extended census;
 #                   known lanes: lzma ppmd bzip2 deflate deflate64 delta
-#                   bcj_x86 aes_lzma2. An unknown name records clean FAIL
-#                   rows for that lane and does not stop the sweep.
+#                   bcj_x86 aes_lzma2 chain_arm chain_bcj chain_delta.
+#                   An unknown name records clean FAIL rows for that lane
+#                   and does not stop the sweep. The chain lanes are
+#                   writer lanes on both engines since #71 (chain
+#                   encode_all): a two-coder `-m0=<filter> -m1=lzma2`
+#                   folder per member.
+#   CENSUS_CHAIN_MULTI  1 = chain thread-scaling cell (`-m0=<filter>
+#                   -m1=lzma2` fan-out over the 8 smallest members,
+#                   both lanes arm and bcj) alongside the LZMA2 one.
 #   CENSUS_REPEAT   repeats per timed call; median-of-N is the row value
 #                   (default 1; recorded in env.json)
 #   CENSUS_LARGE_MB large-member tier cap (default: unset/0 = tier off)
@@ -74,6 +85,7 @@ LEVELS="${CENSUS_LEVELS:-5}"
 REPEAT="${CENSUS_REPEAT:-1}"
 CODECS="${CENSUS_CODECS:-lzma2}"
 LARGE_MB="${CENSUS_LARGE_MB:-0}"
+CHAIN_MULTI="${CENSUS_CHAIN_MULTI:-0}"
 Z7ZIPPY="${Z7ZIPPY:-$REPO/target/release/7zippy}"
 ZZ="${ZZ:-$REPO/vendor/bin/7zz}"
 command -v "$ZZ" >/dev/null 2>&1 || ZZ="$(command -v 7zz || command -v 7z)"
@@ -127,7 +139,8 @@ cat > "$ENVF" <<EOF
   "max_mb": $MAX_MB,
   "large_mb": $LARGE_MB,
   "codecs": $codecs_json,
-  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"7zz_only"},
+  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"7zz_only","chain_arm":"both","chain_bcj":"both","chain_delta":"both"},
+  "chain_multi": $CHAIN_MULTI,
   "sibling_heads": $sibling_heads,
   "aes_password": "$AES_PASS",
   "x_semantics": "x wall = extract-to-disk for both engines; 7zippy x never CRC-verifies (src/cli.rs::cmd_extract — the only CLI CRC gate is cmd_test) while 7zz x does; byte-exactness rides the untimed diff -r against a truth copy (ADVERSARIAL_REVIEW F2/F20)",
@@ -208,7 +221,16 @@ collect() {
 #   aes_lzma2  decode-only: -m0=lzma2 -md=1m -p... (7zz wraps the folder coder in AES
 #              when a password is set; data encryption only — no -mhe, our parser
 #              reads plain headers)
-codec_is_writer_us() { case "$1" in lzma|ppmd|bzip2|deflate|deflate64) return 0 ;; *) return 1 ;; esac; }
+#   chain_arm / chain_bcj / chain_delta   writer lanes (#71's chain encode_all):
+#   ours `-m0=<filter> -m1=lzma2:<dict>` ↔ 7zz `-m0=<filter> -m1=LZMA2:d=<dict>`.
+#   7zz needs the dict spelled on the LZMA2 coder (`d=1m`); a bare `lzma2:1m`
+#   shorthand is E_INVALIDARG there, while our make_coder grammar takes it.
+codec_is_writer_us() {
+    case "$1" in
+        lzma|ppmd|bzip2|deflate|deflate64|chain_arm|chain_bcj|chain_delta) return 0 ;;
+        *) return 1 ;;
+    esac;
+}
 codec_is_decode_only() { case "$1" in delta|bcj_x86|aes_lzma2) return 0 ;; *) return 1 ;; esac; }
 
 in_codecs() {   # $1 codec id — is the lane named in the CENSUS_CODECS list?
@@ -219,11 +241,14 @@ in_codecs() {   # $1 codec id — is the lane named in the CENSUS_CODECS list?
 
 codec_us_args() {
     case "$1" in
-        lzma)      printf '%s' "-mlzma:$DICT" ;;
-        ppmd)      printf '%s' "-mppmd" ;;
-        bzip2)     printf '%s' "-mbzip2" ;;
-        deflate)   printf '%s' "-mdeflate" ;;
-        deflate64) printf '%s' "-mdeflate64" ;;
+        lzma)       printf '%s' "-mlzma:$DICT" ;;
+        ppmd)       printf '%s' "-mppmd" ;;
+        bzip2)      printf '%s' "-mbzip2" ;;
+        deflate)    printf '%s' "-mdeflate" ;;
+        deflate64)  printf '%s' "-mdeflate64" ;;
+        chain_arm)  printf '%s' "-m0=arm -m1=lzma2:$DICT" ;;
+        chain_bcj)  printf '%s' "-m0=bcj -m1=lzma2:$DICT" ;;
+        chain_delta) printf '%s' "-m0=delta:4 -m1=lzma2:$DICT" ;;
     esac
 }
 
@@ -237,6 +262,9 @@ codec_7zz_args() {   # $1 codec, $2 level
         delta)     printf '%s' "-m0=delta:4 -m1=lzma2 -mmt=1 -mx=$2" ;;
         bcj_x86)   printf '%s' "-m0=bcj -m1=lzma2 -mmt=1 -mx=$2" ;;
         aes_lzma2) printf '%s' "-m0=lzma2 -md=$DICT -mmt=1 -mx=$2 -p$AES_PASS" ;;
+        chain_arm) printf '%s' "-m0=arm -m1=LZMA2:d=$DICT -mmt=1 -mx=$2" ;;
+        chain_bcj) printf '%s' "-m0=bcj -m1=LZMA2:d=$DICT -mmt=1 -mx=$2" ;;
+        chain_delta) printf '%s' "-m0=delta:4 -m1=LZMA2:d=$DICT -mmt=1 -mx=$2" ;;
     esac
 }
 
@@ -261,7 +289,10 @@ run_codec_cell() {   # $1 codec, $2 mem, $3 src, $4 level
 
     if codec_is_writer_us "$codec"; then
         # ── ours encode (matched CLI spec) ──────────────────────────────────
-        t=$(timed "$Z7ZIPPY" a "$(codec_us_args "$codec")" "$arcu" "$src") || {
+        # codec_us_args can be two tokens now (the chain lanes' filter +
+        # LZMA2 specs), so word-split it: an unquoted expansion stays one
+        # arg per `-m` spec. No glob chars, only those two verbs, safe.
+        t=$(timed "$Z7ZIPPY" a $(codec_us_args "$codec") "$arcu" "$src") || {
             row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"status\":\"FAIL\"}"
             echo "  [FAIL] our encode[$codec] $mem"; return 0; }
         sus=$(need_bytes "$arcu")
@@ -456,6 +487,68 @@ if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
     row "{\"corpus\":\"$mf\",\"kind\":\"cross_us_reads_7zz\",\"level\":$level,\"status\":\"$xc\"}"
   else
     echo "  [bundle skip] fewer than 4 staged members — no thread-scaling cell"
+  fi
+fi
+
+# ── optional: chain thread-scaling cell (CENSUS_CHAIN_MULTI=1, #71) ───────
+# The fan-out cell re-run through the two-coder route: `-m0=<filter>
+# -m1=lzma2` on both engines over the same 8-member bundle — 7zz spells
+# the dict attached (`-m1=LZMA2:d=1m`; bare shorthand is E_INVALIDARG),
+# ours `-m1=lzma2:1m` — taskset-capped per CPU count like the LZMA2 cell,
+# ours riding #71's fragment-queue route (XZIPPY_PAR_THREADS). Rows land
+# under corpus `chain/<lane>` with a chain_ lane infix in the kinds, so
+# report.py keeps them out of the LZMA2 scaling curves.
+if [ "$CHAIN_MULTI" = "1" ] && command -v taskset >/dev/null 2>&1; then
+  MULTI_IN="$WORK/multi-in"
+  mkdir -p "$MULTI_IN"
+  collect | sort | while IFS=$'\t' read -r corpus src; do
+    [ -f "$src" ] || continue
+    printf '%s\t%s\n' "$(need_bytes "$src")" "$src"
+  done | sort -n | head -8 | while IFS=$'\t' read -r _sz src; do
+    cp "$src" "$MULTI_IN/$(basename "$src")" 2>/dev/null || true
+  done
+  n_multi=$(ls "$MULTI_IN" 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$n_multi" -ge 4 ]; then
+    multi_bytes=0
+    for f in "$MULTI_IN"/*; do
+        bs=$(need_bytes "$f")
+        multi_bytes=$((multi_bytes + bs))
+    done
+    echo "  [chain bundle] $MULTI_IN: $n_multi files, ${multi_bytes}B"
+    for chain_lane in arm bcj; do
+      case "$chain_lane" in
+          arm) cspec7="arm"  ;; bcj) cspec7="bcj" ;;
+          *) echo "  [chain skip] no 7zz spec for lane $chain_lane"; continue ;;
+      esac
+      f7zz="$WORK/chain-$chain_lane.7zz.7z"
+      fus="$WORK/chain-$chain_lane.us.7z"
+      rm -f "$f7zz" "$fus"
+      for t in $(seq 1 $THREADS); do
+        mask="0-$((t-1))"
+        tf7zz=$(timed taskset -c "$mask" "$ZZ" a -t7z -m0=$cspec7 -m1=LZMA2:d=$DICT -mmt=$t -mx=$level "$f7zz" "$MULTI_IN") \
+          && st7=ok || st7=FAIL
+        sf7zz=$(need_bytes "$f7zz" 2>/dev/null || echo 0)
+        row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"encode_chain_${chain_lane}_threadscal_7zz\",\"level\":$level,\"thread\":$t,\"ns\":$tf7zz,\"status\":\"$st7\",\"bytes_out\":$sf7zz,\"bytes_in\":$multi_bytes}"
+        tfus=$(timed env XZIPPY_PAR_THREADS=$t XZIPPY_PAR_CHUNK=3145728 \
+              taskset -c "$mask" "$Z7ZIPPY" a -m0=$cspec7 -m1=lzma2:$DICT "$fus" "$MULTI_IN"/*) \
+          && stu=ok || stu=FAIL
+        sfus=$(need_bytes "$fus" 2>/dev/null || echo 0)
+        row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"encode_chain_${chain_lane}_threadscal_us\",\"level\":$level,\"thread\":$t,\"ns\":$tfus,\"status\":\"$stu\",\"bytes_out\":$sfus,\"bytes_in\":$multi_bytes}"
+        echo "    [chain-$chain_lane t=$t] 7zz=$tf7zz ns ($st7)  us=$tfus ns ($stu)"
+      done
+      # decode + interop at full width (one row each).
+      mb=$THREADS
+      t_d7zz=$(timed taskset -c "0-$((mb-1))" "$ZZ" t -mmt=$mb "$f7zz") && st=ok || st=FAIL
+      row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"decode_chain_${chain_lane}_threadscal_7zz\",\"level\":$level,\"thread\":$mb,\"ns\":$t_d7zz,\"status\":\"$st\",\"bytes_out\":$multi_bytes,\"bytes_in\":$sf7zz}"
+      t_dus=$(timed taskset -c "0-$((mb-1))" "$Z7ZIPPY" t "$fus") && st=ok || st=FAIL
+      row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"decode_chain_${chain_lane}_threadscal_us\",\"level\":$level,\"thread\":$mb,\"ns\":$t_dus,\"status\":\"$st\",\"bytes_out\":$multi_bytes,\"bytes_in\":$sfus}"
+      "$ZZ" t "$fus" >/dev/null 2>&1 && xc=ok || xc=FAIL
+      row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"cross_7zz_reads_us\",\"level\":$level,\"status\":\"$xc\"}"
+      "$Z7ZIPPY" t "$f7zz" >/dev/null 2>&1 && xc=ok || xc=FAIL
+      row "{\"corpus\":\"chain/$chain_lane\",\"kind\":\"cross_us_reads_7zz\",\"level\":$level,\"status\":\"$xc\"}"
+    done
+  else
+    echo "  [chain bundle skip] fewer than 4 staged members — no chain cell"
   fi
 fi
 

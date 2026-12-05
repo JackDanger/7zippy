@@ -1,0 +1,23 @@
+{
+  "commit": "e0203a9af00d3738a37e1a321c9aa0b88d060cb8",
+  "dirty": "5",
+  "arch": "aarch64",
+  "kernel": "6.8.0-1070-aws",
+  "cpu": "Neoverse-V1",
+  "cores": 4,
+  "threads_recorded": 4,
+  "repeat": 2,
+  "max_mb": 9,
+  "large_mb": 0,
+  "codecs": ["lzma2","lzma","ppmd","bzip2","deflate","deflate64","delta","bcj_x86","aes_lzma2","chain_arm","chain_bcj","chain_delta"],
+  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"7zz_only","chain_arm":"both","chain_bcj":"both","chain_delta":"both"},
+  "chain_multi": 1,
+  "sibling_heads": {"lazippy":"aa3472c","lazippier":"8d45a33","bzippy2":"absent","pippyzippy":"absent","jumpzippy":"absent","jumpzippier":"absent","deltazippy":"absent","lockzippy":"absent"},
+  "aes_password": "7zippy-census",
+  "x_semantics": "x wall = extract-to-disk for both engines; 7zippy x never CRC-verifies (src/cli.rs::cmd_extract — the only CLI CRC gate is cmd_test) while 7zz x does; byte-exactness rides the untimed diff -r against a truth copy (ADVERSARIAL_REVIEW F2/F20)",
+  "dict": "1m",
+  "levels": [5],
+  "7zz": "7-Zip (z) 25.01 (arm64) : Copyright (c) 1999-2025 Igor Pavlov : 2025-08-03",
+  "7zippy": "7zippy 0.0.1",
+  "date": "2026-12-04T23:49:26+00:00"
+}

@@ -30,7 +30,7 @@
 //!   stream. The parser already models that shape; the folder decodes
 //!   through the generic `decode_chain` bond-graph walk with the AES coder
 //!   swapped in as a password-carrying decrypt stage
-//!   ([`AesDecryptCoder`]) — the decryption output is one of the folder's
+//!   (the `AesDecryptCoder` stage) — the decryption output is one of the folder's
 //!   input streams for the inner coder graph, exactly as without AES, and
 //!   after decrypt the post-AES chain decodes like any unencrypted chain.
 //!
@@ -216,7 +216,7 @@ pub fn encode_aes_folder(
 /// AES folders whose inner coder graph is a *chain* (7zz's `-mx≥5`
 /// auto-filter on winexe-like members, e.g. BCJ→LZMA2 under AES) decode via
 /// `pipeline::decode_folder_with_password`, which substitutes the
-/// [`AesDecryptCoder`] stage into the generic bond-graph walk instead of
+/// `AesDecryptCoder` stage into the generic bond-graph walk instead of
 /// coming here.
 ///
 /// # Arguments

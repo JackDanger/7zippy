@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+  workflow_dispatch: {}
   pull_request:
     branches: [main]
 
@@ -46,7 +47,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release 2>&1 | tee /tmp/test-full.log; exit ${PIPESTATUS[0]}
+      - name: Test failures (diagnostic annotations)
+        if: failure()
+        run: |
+          grep -E "^test .* FAILED" /tmp/test-full.log | head -20 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          awk '/^failures:/{flag=1;next}/^$/{flag=0}flag' /tmp/test-full.log | head -20 | while read -r t; do
+            echo "::error::$t"
+          done
+          tail -40 /tmp/test-full.log
 
   # Aggregator check named exactly `test` — this is the status check name the
   # branch ruleset requires. It passes only if every matrix entry above passes.
