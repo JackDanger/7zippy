@@ -75,7 +75,15 @@ measurement gap.
   (instrument: the `XZIPPY_PAR_WARM` branch, holds −10..12% wall vs
   +0.16% bytes);
 - sibling coders adopting `encode_all` (BCJ/delta chains through the
-  queue route);
+  queue route) — CLOSED 2026-12-05: `src/pipeline/chain.rs` composes the
+  head filter under one LZMA2 coder and implements `Coder::encode_all`;
+  census v20 carries the chain lanes + thread-scaling cell
+  (`data/census-v20-chain-lanes.jsonl`);
 - fuzz breadth on the sibling crates' own encode APIs;
-- PPMd/BZip2 archive seeds beyond codec-good form (only fuzz_parse surfaces
-  them today).
+- PPMd/BZip2 archive seeds beyond codec-good form — CLOSED 2026-12-05:
+  `fuzz_decode_chain`'s lane selector widened 16 → 32, new archive-level
+  lanes ppmd / bzip2 / deflate / deflate64 with 4 committed lane seeds;
+  90 s ASAN receipt clean (1,491 runs). Two surviving rows for the next
+  campaign: the warm-dict fragments branch (XZIPPY_PAR_WARM) and the I3
+  cross-tree legality route (still recorded as a legality/theory
+  question).
