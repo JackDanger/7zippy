@@ -324,6 +324,17 @@ fn decode_chain_with_password(
         })
         .collect::<SevenZippyResult<Vec<_>>>()?;
 
+    // Sole-consumer hops (the bond-graph path's every stream feeding exactly
+    // one coder input) move their buffer instead of cloning it: the clone was
+    // a full-stream copy per hop, measured ~2-3% of a chain lane's decode
+    // wall (jumpzippy F50). Multi-consumer graphs keep the clone path — a
+    // taken buffer would be gone when the next consumer reads it.
+    let mut consumers = vec![0u32; total_out];
+    for src in in_src.iter().flatten() {
+        consumers[*src] += 1;
+    }
+    let sole_consumer: Vec<bool> = consumers.iter().map(|&c| c == 1).collect();
+
     let mut ctx = ChainCtx {
         coder_in_base: &coder_in_base,
         coder_out_base: &coder_out_base,
@@ -331,6 +342,7 @@ fn decode_chain_with_password(
         in_src: &in_src,
         packed_at: &packed_at,
         in_flight: vec![false; folder.coders.len()],
+        sole_consumer: &sole_consumer,
     };
 
     let mut cache: Vec<Option<Vec<u8>>> = vec![None; total_out];
@@ -357,6 +369,9 @@ struct ChainCtx<'a, 'p> {
     in_src: &'a [Option<usize>],
     packed_at: &'a std::collections::HashMap<usize, &'p [u8]>,
     in_flight: Vec<bool>,
+    /// `true` per output stream that exactly one bonded input consumes —
+    /// take those buffers instead of cloning them.
+    sole_consumer: &'a [bool],
 }
 
 /// Decode the coder that produces output `coder_idx`, depth-first: its
@@ -394,9 +409,19 @@ fn eval_coder<'a, 'p>(
                 let dep_coder = ctx.coder_of_out[dep_out];
                 eval_coder(dep_coder, folder, boxes, ctx, cache)?;
             }
-            cache[dep_out]
-                .clone()
-                .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
+            // Sole-consumer hops move the buffer; multi-consumer graphs
+            // clone (a taken buffer would break the next consumer — and
+            // it re-evaluates the producer cleanly if code paths ever
+            // change to take on a shared stream).
+            if ctx.sole_consumer[dep_out] {
+                cache[dep_out]
+                    .take()
+                    .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
+            } else {
+                cache[dep_out]
+                    .clone()
+                    .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
+            }
         }
     };
 

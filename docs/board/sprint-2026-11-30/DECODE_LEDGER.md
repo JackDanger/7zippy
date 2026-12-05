@@ -89,14 +89,24 @@ decode rows for the other codec lanes the ledger does not attribute:
 bzip2 1.75×, deflate64 1.61×, bcj family 1.50×, delta 1.55×, aes_lzma2
 2.11× (up to 2.52× on symbols.dwarf), and the chain lanes' 1.44–1.56×
 
-The AES row has since been attributed and cut: aeszippy#3 (2026-12-05,
-the F50 sibling-ask campaign) split the wall as 69% software SHA-256 KDF
-+ 25% software AES-CBC and moved the RustCrypto deps to the
-runtime-hardware-dispatch versions; the umbrella re-verified the lane at
-1.35× geomean on the frozen box (v20b addendum receipt — within the
-LZMA lanes' 1.24–1.60× class). The gzippy deflate64 campaign (the other
-sibling ask) landed a table-driven decoder at 0.47× of 7zz on its box —
-pending the umbrella re-verify on the frozen receipt round.
+The F50 sibling-ask campaign has since attributed or closed the named
+rows (2026-12-05, the v20b–v20f umbrella receipts): AES attributed by
+aeszippy#3 (69% software SHA-256 KDF + 25% software AES-CBC; the lane
+re-verified at 1.35× geomean on the frozen box) and bzippy2#2's native
+decoder cut bzip2 to 1.17×, gzippy 1.0.2's table-driven decoder put
+deflate64 at 0.715× — faster than 7zz everywhere — and jumpzippy#1's
+native x86 transform plus the umbrella's sole-consumer hop (decode_chain
+takes its buffer instead of cloning it when one input consumes the
+output) landed the bcj_x86/chain_bcj lanes at 1.36×/1.37×; the deltazippy
+NEON filter collapse took the RELIGION out of that lane's question (the
+filter is 0.21× of 7zz now; the lane's residual 1.45× is the LZMA2 leg
+that receipts #1–#13 own). The two rows that still stand over the LZMA
+band are aes_lzma2 at 2.11× on the census and the aes-family outliers
+inside the v20 receipt's x-walls — the aes row's umbrella re-verify now
+sits at 1.35× (inside the band), so what remains is the F50 letter's
+last two unmeasured levers: the bond-graph double-buffer shape beyond
+the sole-consumer hop (its multi-consumer path and the packed-stream
+copy) and per-folder one-worker decode vs 7zz's container chunking.
 (bundle-chain decode 2.14×/2.19× at full width). Candidate levers for a
 sibling-roots campaign, none measured here yet: lockzippy's AES decrypt
 loop vs 7zz's C impl (armv8 AES/SHA extensions unexploited?), bzippy2's
