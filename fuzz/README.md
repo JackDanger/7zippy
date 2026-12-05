@@ -37,10 +37,14 @@ clobber and garbage — every pristine seed round-trips through the same
 decode call the harness makes before it is committed.
 
 The chain target (`fuzz_decode_chain`, the `fuzz/decode-chain` slice) drives
-the *archive* route instead: byte 0 of the input picks 1 of 16 bounded
+the *archive* route instead: byte 0 of the input picks 1 of 32 bounded
 CoderSpec lanes (copy; lzma2; lzma; memory-safe pairs — copy→copy,
 delta→copy, delta→lzma, delta→lzma2; BCJ x86 / ARM / ARM-Thumb / PPC / IA64
-/ SPARC before lzma2; x86 before raw lzma; BCJ2 four-stream; AES+LZMA2),
+/ SPARC before lzma2; x86 before raw lzma; BCJ2 four-stream; AES+LZMA2
+(bit 5 of byte 2 picks between the bare pair and AES over the BCJ→LZMA2
+chain); 2026-12-05 decode-ledger extension: the codec-breadth singles ppmd,
+bzip2, deflate, deflate64 — the archive-level seeds row `fuzz_codec_streams`
+only covered codec-good form for; lanes 20..31 fall back to copy),
 byte 1 the level over bounded dicts (64 KiB–1 MiB) and delta distances
 (1–8 — the harness cap sits far under `DeltaCoder`'s own spec clamp of 256),
 byte 2 the shape (patch steps 0–7 + tail truncation none/7-8/3-4/1-2), and
@@ -149,6 +153,34 @@ lazippy main with both patches:
 - `fuzz_parse*` targets: all clean (see the post-#13 entry above).
 
 The quarantined crash inputs stay committed as regression gates.
+
+## Fourth probe — decode-ledger seeds row (2026-12-05, `fuzz/breadth-lanes`)
+
+Closing the DECODE_LEDGER's "what a next campaign can lift today" row
+"PPMd/BZip2 archive seeds beyond codec-good form (only fuzz_parse
+surfaces)": `fuzz_decode_chain`'s lane selector widens 16 → 32 bounded
+lanes. New lanes 16..19 build ppmd / bzip2 / deflate / deflate64
+single-coder folders per exec through `ArchiveBuilder` (the same encoder
+wrappers the census's codec lanes drive), so those codecs are now
+exercised at the *archive* level — folder metadata, sub-stream bookkeeping
+and the reader's single-coder route — with the same patch/truncate
+mangling as every other lane; `fuzz_codec_streams` keeps owning their
+codec-API surface. Lanes 20..31 fall back to copy so the selector stays
+bounded. While landing this, the branch's union of the chain-aes hooks
+was found missing one closing brace (the fuzz crate is its own workspace,
+so workspace CI never compiled it) — fixed; the target had not been
+buildable since that union.
+
+- 4 new committed seeds (`fuzz/corpus/fuzz_decode_chain/chain_{
+  ppmd,bzip2,deflate,deflate64}_archive_lane.bin`), each the lane bytes +
+  payload text that build their own real archive per exec.
+- 90 s ASAN receipt: **clean** — 1,491 runs over the extended corpus
+  (1,397+4 seeds), no artifact, no panic/sanitizer hit; run-grown units
+  discarded, the committed corpus stays tracked seeds + the 4 new ones
+  (44 files = 40 tracked + 4 new).
+- Sign-off build: `cargo fuzz build fuzz_decode_chain --sanitizer none`
+  compiles with the widened selector; `-runs=4000` replay of the
+  committed corpus crashes nothing (27 s).
 
 ## Third probe — the chained-coder lanes (2026-12-02, `fuzz/decode-chain`)
 

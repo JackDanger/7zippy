@@ -18,13 +18,17 @@
 //! layer1 route (the same shapes `oracle::CoderSpec` encodes as `-m`
 //! arguments):
 //!
-//! - byte 0: lane selector (`% 16`): copy, lzma2, lzma, memory-safe pairs
+//! - byte 0: lane selector (`% 32`): copy, lzma2, lzma, memory-safe pairs
 //!   (copy→copy, delta→copy, delta→lzma, delta→lzma2), the BCJ family ×6
 //!   before lzma2 (7zz's default-shaped two-coder folders) plus x86→lzma,
-//!   the BCJ2 four-stream lane, and the AES lanes (bit 5 of byte 2 picks
+//!   the BCJ2 four-stream lane, the AES lanes (bit 5 of byte 2 picks
 //!   between the bare AES+LZMA2 pair and AES wrapped over the BCJ→LZMA2
 //!   chain — the shape 7zz's own `-mx≥5` chainer writes on winexe-like
-//!   members, the census v19 probe's FAIL shape).
+//!   members, the census v19 probe's FAIL shape), and the codec-breadth
+//!   singles (ppmd, bzip2, deflate, deflate64) — the DECODE_LEDGER's
+//!   "archive seeds beyond codec-good form" row: these decode through the
+//!   archive route while `fuzz_codec_streams` drives the codec APIs;
+//!   lanes 20..31 fall back to copy so the selector stays bounded.
 //! - byte 1: level selector over bounded dicts (64 KiB–1 MiB) and bounded
 //!   delta distances (1–8; `DeltaCoder` itself clamps the spec max 256 —
 //!   the harness cap sits far under the format's ceiling).
@@ -46,6 +50,10 @@ use sevenzippy::pipeline::chain::{ChainCoder, PreStage};
 use sevenzippy::pipeline::delta::DeltaCoder;
 use sevenzippy::pipeline::lzma::LzmaCoder;
 use sevenzippy::pipeline::lzma2::Lzma2Coder;
+use sevenzippy::pipeline::bzip2::Bzip2Coder;
+use sevenzippy::pipeline::deflate::DeflateCoder;
+use sevenzippy::pipeline::deflate64::Deflate64Coder;
+use sevenzippy::pipeline::ppmd::PpmdCoder;
 use sevenzippy::pipeline::{Coder, CopyCoder};
 use sevenzippy::ArchiveBuilder;
 
@@ -128,6 +136,7 @@ fn chain_under_lzma2(
     let (packed, folder) =
         sevenzippy::pipeline::chain::encode_chain_folder(chain, payload).ok()?;
     Some((folder, packed))
+}
 
 /// Wrap a `filter_under_compressor`-shaped chain in the AES coder: encrypt
 /// the chain's packed stream (raw, the same way 7zz straps AES over an
@@ -178,7 +187,7 @@ fn aes_over_chain(
 
 fuzz_target!(|data: &[u8]| {
     // ── Spec selection (bounded; short inputs fall back to defaults) ──────────
-    let lane = data.first().map_or(0, |&b| b % 16);
+    let lane = data.first().map_or(0, |&b| b % 32);
     let level = data.get(1).map_or(0, |&b| b);
     let shape = data.get(2).map_or(0, |&b| b);
     let dict_size = DICTS[level as usize % DICTS.len()];
@@ -291,7 +300,7 @@ fuzz_target!(|data: &[u8]| {
         14 => {
             builder.add_bcj2_file("f", payload);
         }
-        _ => {
+        15 => {
             // AES lanes — `shape` bit 5 picks the topology:
             //   0: the bare AES+LZMA2 pair (7zz `-mx<5 -p…`, our writer).
             //   1: AES over the BCJ→LZMA2 chain (7zz `-mx≥5` auto-filter on
@@ -312,6 +321,22 @@ fuzz_target!(|data: &[u8]| {
                 }
                 None => build_ok = false,
             }
+        }
+        16..=19 => {
+            // Codec-breadth singles (DECODE_LEDGER "archive seeds beyond
+            // codec-good form"): the four encoder-only codecs decode at the
+            // archive level here; `fuzz_codec_streams` owns their codec-API
+            // surface. Lanes 20..31 are spare slots and fall through to copy.
+            let coder: Box<dyn Coder> = match lane {
+                16 => Box::new(PpmdCoder::new()),
+                17 => Box::new(Bzip2Coder),
+                18 => Box::new(DeflateCoder),
+                _ => Box::new(Deflate64Coder),
+            };
+            builder.add_file("f", payload, coder);
+        }
+        _ => {
+            builder.add_copy_file("f", payload.clone());
         }
     }
     if !build_ok {
