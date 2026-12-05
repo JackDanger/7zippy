@@ -401,6 +401,12 @@ impl<'a> ArchiveReader<'a> {
             Ok(out)
         };
 
+        // Batch workers must count folder decodes exactly when the thread
+        // that spawned them counts (only tap-window tests assert counts):
+        // the flag is read once here and adopted inside each worker.
+        #[cfg(test)]
+        let parent_in_window = crate::pipeline::decode_tap::in_window();
+
         let t_spawn = debug.then(Instant::now);
         let workers = threads.max(1).min(jobs.len().max(1));
         // Shared job tail: workers claim the next unclaimed folder decode.
@@ -428,6 +434,8 @@ impl<'a> ArchiveReader<'a> {
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 handles.push(scope.spawn(move || {
+                    #[cfg(test)]
+                    crate::pipeline::decode_tap::worker_adopts_parent_in_window(parent_in_window);
                     let mut out = Vec::new();
                     loop {
                         let claim = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

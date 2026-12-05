@@ -42,34 +42,53 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 /// src/read.rs). Compiled nowhere outside `cargo test`.
 #[cfg(test)]
 pub(crate) mod decode_tap {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     static FOLDER_DECODES: AtomicUsize = AtomicUsize::new(0);
     // Window exclusivity: tests that assert the tap must not run their
-    // reset+assert windows concurrently (cargo's default parallel runner —
-    // the x86_64 runner hit the zero-info count race once). The decode side
-    // must NOT take this lock: `bump` runs inside the open window (on the
-    // window's own thread and its parallel-batch workers), and a lock there
-    // would re-enter the mutex the window already holds and hang the suite.
-    // The WINDOW_OPEN flag keeps runs windowless-by-default: only decodes
-    // inside an open window are counted, so out-of-window extraction
-    // traffic in other tests is a no-op.
+    // reset+assert regions concurrently (cargo's default parallel runner —
+    // the x86_64 runner hit the zero-info count race once).
     static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
-    pub(crate) fn bump() {
-        if WINDOW_OPEN.load(Ordering::Relaxed) {
-            FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
-        }
+    // Counting membership rides the thread: opening a window marks THIS
+    // thread, and the batch decode's spawned workers adopt their parent's
+    // mark (read.rs::extract_all_parallel worker spawn). A decode whose
+    // thread never joined a window (the rest of the suite running in
+    // parallel) is a no-op in bump — their decode traffic can never
+    // pollute an open window's count, and with no window anywhere the
+    // counter stays 0 (nothing asserts it).
+    thread_local! {
+        static IN_WINDOW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// True when the calling thread's decodes belong to an open window.
+    /// The batch decode survey reads it before spawning workers so they
+    /// adopt the same membership (see read.rs's parallel route).
+    pub fn in_window() -> bool {
+        IN_WINDOW.with(Cell::get)
+    }
+
+    /// Batch workers adopt the spawning thread's window state.
+    pub fn worker_adopts_parent_in_window(parent_in_window: bool) {
+        IN_WINDOW.with(|cell| cell.set(parent_in_window));
     }
 
     pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
         let _guard = WINDOW.lock().expect("decode tap lock");
         FOLDER_DECODES.store(0, Ordering::Relaxed);
-        WINDOW_OPEN.store(true, Ordering::Relaxed);
+        // Nested windows on one thread restore the outer state, not unset
+        // (there are no nested callers today; the restore is for safety).
+        let was = IN_WINDOW.with(Cell::get);
+        IN_WINDOW.with(|cell| cell.set(true));
         let out = f();
-        WINDOW_OPEN.store(false, Ordering::Relaxed);
+        IN_WINDOW.with(|cell| cell.set(was));
         out
+    }
+
+    pub(crate) fn bump() {
+        if IN_WINDOW.with(Cell::get) {
+            FOLDER_DECODES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Count the tap inside an already-open window.
