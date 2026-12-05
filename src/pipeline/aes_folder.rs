@@ -41,6 +41,8 @@
 
 use crate::container::{Coder as CoderMeta, MethodId};
 use crate::error::{SevenZippyError, SevenZippyResult};
+#[cfg(all(feature = "aes", feature = "lzma2"))]
+use crate::pipeline::lzma2::Lzma2Coder;
 
 /// Is this folder coder the AES-256 + SHA-256 coder (`[0x06,0xF1,0x07,0x01]`)?
 #[cfg(feature = "aes")]
@@ -185,12 +187,31 @@ pub fn encode_aes_folder(
     }
 
     #[cfg(feature = "lzma2")]
+    encode_aes_folder_with_coder(plaintext, password, &Lzma2Coder::default())
+}
+
+/// `encode_aes_folder` with an explicit LZMA2 coder dict (the CLI's
+/// `-p` + `-mlzma2:<dict>` shape; the census's AES lane). Same
+/// LZMA2-then-AES pipeline and folder topology, one caller-chosen dict.
+#[cfg(feature = "aes")]
+pub fn encode_aes_folder_with_coder(
+    plaintext: &[u8],
+    password: &str,
+    lzma2: &Lzma2Coder,
+) -> crate::error::SevenZippyResult<AesFolderEncodeResult> {
+    #[cfg(not(feature = "lzma2"))]
     {
-        use crate::pipeline::lzma2::Lzma2Coder;
+        let _ = (plaintext, password);
+        return Err(crate::error::SevenZippyError::not_yet_implemented(
+            "AES+LZMA2 encoding requires the lzma2 feature",
+        ));
+    }
+
+    #[cfg(feature = "lzma2")]
+    {
         use crate::pipeline::Coder;
 
         // Step 1: LZMA2 compress.
-        let lzma2 = Lzma2Coder::default();
         let compressed = lzma2.encode(plaintext)?;
         let lzma2_props = lzma2.properties();
         let lzma2_compressed_size = compressed.len() as u64;

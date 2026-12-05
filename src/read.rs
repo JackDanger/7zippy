@@ -672,8 +672,10 @@ mod tests {
 
         // One decode per member:
         //   - the batch route decodes the owning folder once,
-        //   - 5 files over 4 slots serve 4 sub-stream decode jobs + the
-        //     directory entry skip (the per-file route decodes per member).
+        //   - 5 entries over the fixture's 4 files hold 3 sub-streams
+        //     (the directory entry carries none), so the per-file loop
+        //     runs 3 more folder decodes (the fixture's solid folder
+        //     serves 4 files; 5th entry has no stream of its own).
         // The tap window is exclusive: other tests' concurrent taps must
         // not pollute this test's count (they run in parallel in the test
         // binary — the x86_64 runner hit the zero-info count race once).

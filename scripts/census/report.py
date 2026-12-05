@@ -85,11 +85,24 @@ class CodecCell:
 
 
 def main() -> int:
-    path = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/7zippy-census/census.jsonl")
+    args = sys.argv[1:]
+    env_override: str | None = None
+    while "--env" in args:
+        i = args.index("--env")
+        env_override = args[i + 1]
+        del args[i : i + 2]
+    path = pathlib.Path(args[0] if args else "/tmp/7zippy-census/census.jsonl")
     rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
 
     env = {}
-    envpath = path.parent / "env.json"
+    # Committed receipts carry their env as data/env-v*.json (not the live
+    # run-dir's env.json), so reruns render the right writer labels: point
+    # --env at the sibling file (report.py was otherwise env-blind on the
+    # committed inputs — adversarial review F45).
+    if env_override:
+        envpath = pathlib.Path(env_override)
+    else:
+        envpath = path.parent / "env.json"
     if envpath.exists():
         env = json.loads(envpath.read_text())
     writers = env.get("codec_writers") or {}

@@ -121,7 +121,17 @@ _codecs_csv="$(echo "$CODECS" | sed -E 's/[[:space:]]+/ /g; s/^ +//; s/ +$//; s/
 codecs_json="[\"${_codecs_csv}\"]"
 sibling_heads="{"
 for s in lazippy lazippier bzippy2 pippyzippy jumpzippy jumpzippier deltazippy lockzippy; do
-    h="$(git -C "$REPO/../$s" rev-parse --short HEAD 2>/dev/null || echo absent)"
+    h="$(git -C "$REPO/../$s" rev-parse --short HEAD 2>/dev/null || true)"
+    if [ -z "$h" ]; then
+        # Not a git checkout (the sibling crates ride plain directories
+        # when scripts/checkout_siblings.sh hasn't cloned them): the
+        # crate's declared version is the next-best lineage line — the
+        # census binary literally links that tree, so "absent" would
+        # under-record what the walls ride (adversarial review F46).
+        h="v$(grep -m1 '^version' "$REPO/../$s/Cargo.toml" 2>/dev/null | sed -E 's/.*"([^"]*)".*/\1/')"
+        h="${h#v-}"
+        [ "$h" = "v" ] && h=absent
+    fi
     sibling_heads="$sibling_heads\"$s\":\"$h\","
 done
 sibling_heads="${sibling_heads%,}}"
@@ -182,7 +192,10 @@ timed() {
         t1=$(now_ns)
         median+=($((t1 - t0)))
     done
-    printf '%s\n' "${median[@]}" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'
+    # Even repeat counts take the UPPER middle (the slower of the two
+    # middle shots) — an even-N "median" was otherwise always the lower
+    # sample, a slight speedover reading for whichever engine.
+    printf '%s\n' "${median[@]}" | sort -n | awk '{a[NR]=$1} END { if (NR % 2) print a[(NR+1)/2]; else print a[NR/2+1] }'
     [ "$ok" = 1 ]
 }
 
@@ -299,8 +312,12 @@ run_codec_cell() {   # $1 codec, $2 mem, $3 src, $4 level
         row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"ok\",\"bytes_out\":$sus,\"bytes_in\":$sz}"
     elif ! codec_is_decode_only "$codec"; then
         # unknown lane: both engines Err — clean FAIL rows, sweep continues.
-        t=$(timed "$Z7ZIPPY" a "-m$codec" "$arcu" "$src") \
-            || row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"status\":\"FAIL\"}"
+        if t=$(timed "$Z7ZIPPY" a "-m$codec" "$arcu" "$src"); then
+            sus=$(need_bytes "$arcu" 2>/dev/null || echo 0)
+            row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"thread\":1,\"ns\":$t,\"status\":\"ok\",\"bytes_out\":$sus,\"bytes_in\":$sz}"
+        else
+            row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_us\",\"level\":$lvl,\"status\":\"FAIL\"}"
+        fi
         t=$(timed "$ZZ" a -t7z "-m0=$codec" -mmt=1 -mx=$level "$arc7" "$src") \
             || row "{\"corpus\":\"$mem\",\"kind\":\"encode_${codec}_7zz\",\"level\":$lvl,\"status\":\"FAIL\"}"
         echo "  [FAIL] unknown codec lane [$codec] $mem — clean Err rows recorded"
@@ -437,6 +454,7 @@ done
 # census runs stay byte-identical when the cell is off.
 if [ "${CENSUS_MULTI:-0}" = "1" ] && command -v taskset >/dev/null 2>&1; then
   MULTI_IN="$WORK/multi-in"
+  rm -rf "$MULTI_IN"
   mkdir -p "$MULTI_IN"
   n_multi=0
   multi_bytes=0
@@ -500,6 +518,7 @@ fi
 # report.py keeps them out of the LZMA2 scaling curves.
 if [ "$CHAIN_MULTI" = "1" ] && command -v taskset >/dev/null 2>&1; then
   MULTI_IN="$WORK/multi-in"
+  rm -rf "$MULTI_IN"
   mkdir -p "$MULTI_IN"
   collect | sort | while IFS=$'\t' read -r corpus src; do
     [ -f "$src" ] || continue

@@ -410,3 +410,35 @@ files).
 written is this one, uncommitted). No fuzz campaign was run; the listed
 reps were verified by recomputation from the committed JSONL, not
 re-measurement.*
+
+## Round 5 — v20 landings (2026-12-05, read-only + live probes)
+
+Reviewer scope: the chain census lanes + `CENSUS_CHAIN_MULTI` cell, the
+decode-tap window redesign, the 32-lane fuzz extension, the narrowed census
+v20 receipt. Method: full recomputation of the committed receipt from raw
+rows (not spot-checks), live cross-engine probes (arm / delta:4 / queue-knob
+routes, both directions, byte-compared), code-path reads on the tap/CLI
+surfaces. The reviewer wrote only this report (findings F41–F53).
+
+| # | verdict | what it was | landed as |
+|---|---|---|---|
+| F41 | error → fixed | STATUS quoted a chain-decode per-member band (1.27–1.66×) its own receipt contradicts (true band 1.28–2.45×, the 2.45 = chain_delta photo.jpg outlier) | STATUS band corrected receipt-verbatim, outlier named + annotated in the receipt |
+| F42 | error → fixed | the ledger's "bundle rows decode faster than 7zz (0.82–0.94×)" repeats the unscoped claim — that band exists only on the 2-CPU runner cells; the box curve reads 1.38–1.68× (and 1.38× in v20) | JWT-style scoping: "runner cells only; box curve 1.38–1.68×" |
+| F43 | error → fixed | `7zippy a -pPASS` silently wrote a plaintext archive (parsed `-p`, dropped by `Command::Add`, no `-o`-style rejection) | the `-p` AES encode route landed: `encode_aes_lzma2_folder_with_coder` in pipeline, `Command::Add.password` in the CLI, `-mlzma2[:<dict>]` as the inner coder's dict, chain-pair + non-lzma2 `-m` rejections, aes-feature-off config keeps compiling; CLI test pins AES-folder presence + wrong-password rejection, live probe: 7zz reads our AES archive with the password |
+| F44 | error (minor) → fixed | `t` rejected a zero-stream archive (only empty-file entries) while `x`/`l` accept it | cmd_test's zero-stream branch ("Everything is Ok", no decode work); probed live on a 7zz-built zero-byte-member archive |
+| F45 | error → fixed | report.py could not re-render the committed receipt (env loads only `parent/env.json`; the data dir keeps `env-v20-chain-lanes.json`) → wrong writer labels on rerun | `--env PATH` override; verified: the committed receipt regenerates byte-exact with the sibling env |
+| F46 | blind spot → fixed | `sibling_heads` recorded "absent" for 6/8 crates the census binary links (plain dirs, not git checkouts) | run.sh falls back to each crate's declared `Cargo.toml` version before "absent" |
+| F47 | blind spot → fixed | v20 outliers (chain_delta photo.jpg 2.45×/1.882×; winexe.exe x 0.682×) rode geomeans silently | annotated in the receipt as the unexplained residual |
+| F48 | blind spot → fixed | a panic inside a tap window poisoned the window mutex for every later windowed test, and the thread-local flag never restored on unwind | `unwrap_or_else(into_inner)` + a Drop guard restores `IN_WINDOW` |
+| F49 | nit → fixed | bump ran before decode_folder's AES early-return (failed password attempts counted) while the password route's decodes didn't count at all | bump moved after the AES check; the password route bumps its AES decodes |
+| F50 | missed opportunity → opened | six decode lanes lose 1.5–2.5× with no attribution letter anywhere in-tree (bzip2 1.75, deflate64 1.61, AES 2.11, bcj 1.50, delta 1.55, chain 1.44–1.56 + bundle 2.14/2.19) | DECODE_LEDGER's new "Where the remaining decode walls live" section names the receipted numbers + the unmeasured candidate levers (sibling decode loops, bond-graph clone hop, per-folder one-worker decode) |
+| F51 | nit → fixed | the fuzz never exercised the knob-ON fragment-queue route | the chain lanes build through `encode_chain_folders_batched` now, and shape bit 0x40 flips `XZIPPY_PAR_THREADS=2`/`XZIPPY_PAR_CHUNK=65536` per exec (removed after) — both legs covered |
+| F52 | nits → fixed | even-N "median" took the lower sample; `$WORK/multi-in` accumulated stale members across reruns; unknown-lane success wrote no `encode_*_us` row; a stale tap-test comment miscounted the fixture's slots | upper-middle even-N + comment; `rm -rf` before staging; if/else success row; comment corrected to the fixture's real 3 sub-streams |
+| F53 | nit → fixed | receipt provenance gap (env commit e0203a9, `dirty: 5` = untracked scratch, landed at later heads) | `_landed` provenance line in the receipt; the 5 scratch files deleted so future env `dirty` counters stay meaningful |
+
+Reviewer-verified-clean areas recorded as-is: chain lane interop
+(byte-exact both directions incl. the queue knob), tap worker-adoption
+completeness (the only thread fan-out is `extract_all_grouped`, all four
+extract surfaces ride it), receipt arithmetic (full recomputation), the
+chain-vs-sibling constants and lane alignments, the disclosed F8/F22
+semantics notes, and the fuzz seeds' lane-byte coverage.

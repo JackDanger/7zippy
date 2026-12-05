@@ -74,14 +74,26 @@ pub(crate) mod decode_tap {
     }
 
     pub fn scoped<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = WINDOW.lock().expect("decode tap lock");
+        let _guard = WINDOW
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         FOLDER_DECODES.store(0, Ordering::Relaxed);
         // Nested windows on one thread restore the outer state, not unset
         // (there are no nested callers today; the restore is for safety).
+        // The restore has to survive an unwind — a panicking assertion
+        // inside the window must not leave this thread counting (or leave
+        // the mutex poisoned for the window tests that follow it).
+        struct WindowFlagGuard(bool);
+        impl Drop for WindowFlagGuard {
+            fn drop(&mut self) {
+                IN_WINDOW.with(|cell| cell.set(self.0));
+            }
+        }
         let was = IN_WINDOW.with(Cell::get);
         IN_WINDOW.with(|cell| cell.set(true));
+        let _flag_guard = WindowFlagGuard(was);
         let out = f();
-        IN_WINDOW.with(|cell| cell.set(was));
+        drop(_flag_guard);
         out
     }
 
@@ -108,9 +120,6 @@ pub(crate) mod decode_tap {
 /// For AES-encrypted folders, use [`decode_folder_with_password`] instead;
 /// this function returns `SevenZippyError::EncryptedContent` for such folders.
 pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
-    #[cfg(test)]
-    decode_tap::bump();
-
     // ── AES-encrypted folder ─────────────────────────────────────────────────
     #[cfg(feature = "aes")]
     if aes_folder::has_aes_coder(folder) {
@@ -119,6 +128,8 @@ pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyRes
         ));
     }
 
+    #[cfg(test)]
+    decode_tap::bump();
     // ── BCJ2 multi-coder folder ──────────────────────────────────────────────
     #[cfg(feature = "bcj2")]
     if bcj2_folder::is_bcj2_lzma_folder(folder) {
@@ -420,6 +431,8 @@ pub fn decode_folder_with_password(
     password: &str,
 ) -> SevenZippyResult<Vec<u8>> {
     if aes_folder::has_aes_coder(folder) {
+        #[cfg(test)]
+        decode_tap::bump();
         decode_chain_with_password(folder, packed_streams, Some(password))
     } else {
         decode_folder(folder, packed_streams)
@@ -517,38 +530,71 @@ pub fn encode_aes_lzma2_folder(
     plaintext: &[u8],
     password: &str,
 ) -> SevenZippyResult<(Vec<u8>, Folder)> {
-    use crate::container::Bond;
+    #[cfg(feature = "lzma2")]
+    {
+        use crate::pipeline::lzma2::Lzma2Coder;
+        encode_aes_lzma2_folder_with_coder(plaintext, password, &Lzma2Coder::default())
+    }
+    #[cfg(not(feature = "lzma2"))]
+    {
+        let _ = (plaintext, password);
+        Err(SevenZippyError::not_yet_implemented(
+            "AES+LZMA2 encoding requires the lzma2 feature",
+        ))
+    }
+}
 
-    let result = aes_folder::encode_aes_folder(plaintext, password)?;
+/// [`encode_aes_lzma2_folder`] with an explicit LZMA2 coder (dict size
+/// choice): same AES-then-LZMA2 folder topology, `encode_aes_folder`'s
+/// facts, one caller-picked coder.
+#[cfg(feature = "aes")]
+pub fn encode_aes_lzma2_folder_with_coder(
+    plaintext: &[u8],
+    password: &str,
+    lzma2: &crate::pipeline::lzma2::Lzma2Coder,
+) -> SevenZippyResult<(Vec<u8>, Folder)> {
+    #[cfg(feature = "lzma2")]
+    {
+        use crate::container::Bond;
 
-    let folder = Folder {
-        coders: vec![
-            // Coder 0: AES (outer — reads the packed stream, outputs compressed bytes)
-            CoderMeta {
-                method_id: MethodId::aes_sha256(),
-                num_in_streams: 1,
-                num_out_streams: 1,
-                properties: result.aes_props,
-            },
-            // Coder 1: LZMA2 (inner — reads AES output, outputs plaintext)
-            CoderMeta {
-                method_id: MethodId::lzma2(),
-                num_in_streams: 1,
-                num_out_streams: 1,
-                properties: result.lzma2_props,
-            },
-        ],
-        bonds: vec![Bond {
-            // AES output (stream 0) feeds LZMA2 input (stream 1)
-            in_index: 1,
-            out_index: 0,
-        }],
-        packed_stream_indices: vec![0],
-        unpack_sizes: vec![result.lzma2_compressed_size, result.unpacked_size],
-        unpack_crc: Some(crc32(plaintext)),
-    };
+        let result = aes_folder::encode_aes_folder_with_coder(plaintext, password, lzma2)?;
 
-    Ok((result.ciphertext, folder))
+        let folder = Folder {
+            coders: vec![
+                // Coder 0: AES (outer — reads the packed stream, outputs compressed bytes)
+                CoderMeta {
+                    method_id: MethodId::aes_sha256(),
+                    num_in_streams: 1,
+                    num_out_streams: 1,
+                    properties: result.aes_props,
+                },
+                // Coder 1: LZMA2 (inner — reads AES output, outputs plaintext)
+                CoderMeta {
+                    method_id: MethodId::lzma2(),
+                    num_in_streams: 1,
+                    num_out_streams: 1,
+                    properties: result.lzma2_props,
+                },
+            ],
+            bonds: vec![Bond {
+                // AES output (stream 0) feeds LZMA2 input (stream 1)
+                in_index: 1,
+                out_index: 0,
+            }],
+            packed_stream_indices: vec![0],
+            unpack_sizes: vec![result.lzma2_compressed_size, result.unpacked_size],
+            unpack_crc: Some(crc32(plaintext)),
+        };
+
+        Ok((result.ciphertext, folder))
+    }
+    #[cfg(not(feature = "lzma2"))]
+    {
+        let _ = (plaintext, password, lzma2);
+        Err(SevenZippyError::not_yet_implemented(
+            "AES+LZMA2 encoding requires the lzma2 feature",
+        ))
+    }
 }
 
 /// Encode plaintext into a BCJ2+LZMA two-coder folder (4 packed streams).

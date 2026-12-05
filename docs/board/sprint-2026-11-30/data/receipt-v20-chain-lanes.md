@@ -314,3 +314,23 @@ _env: commit e0203a9af00d, Neoverse-V1, 4 cores, aarch64, 7zz 7-Zip (z) 25.01 (a
 - decode wall (ours/best 7zz): 1.56
 - x wall (ours/7zz): 1.43
 
+
+---
+
+_Outlier note (adversarial review F47): chain_delta `photo.jpg` decode
+2.45× and x 1.882×, and chain_delta `winexe.exe` x 0.682× (ours *faster*
+on x while 1.46× slower on `t`) stand inside the tables and ride the
+geomeans unchanged; no sibling cell reproduces either — they are the
+receipt's unexplained residual until a rerun turns them into signal or
+noise.
+
+_Landed (F53): the run's env.json records commit e0203a9 with
+`dirty: 5` — five untracked PR-scratch files (`body.md`, `title.txt`,
+`terms_overlap.txt`, `oracle_receipt.log`, `scripts/census/
+chain_ab_stdout.txt`), no source drift. The data landed at the branch
+heads after the tap-hang fix round (the release binary was rebuilt with
+the AES-over-chain decode that fixed winexe.exe's 3 aes_lzma2 rows —
+the earlier run's binary had cried "not yet implemented" there; see
+STATUS's machinery row). Regenerate this table with
+`scripts/census/report.py census-v20-chain-lanes.jsonl --env
+env-v20-chain-lanes.json` — labels and numbers reproduce byte-exact.
