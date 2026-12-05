@@ -50,6 +50,13 @@ jobs:
           CENSUS_THREADS: 2
           CENSUS_MAX_MB: 3
           CENSUS_MULTI: "1"
+          # The 12 codec lanes + the chain fan-out cell ride the runner
+          # sweep too: chain-vs-chain interop is exactly what the exotic
+          # runners exist to certify (the auto-inserted -mx>=5 filter
+          # chains, the census v20 chain lanes), and the small-member cap
+          # keeps the sweep inside the runner budget.
+          CENSUS_CODECS: "lzma2 lzma ppmd bzip2 deflate deflate64 delta bcj_x86 aes_lzma2 chain_arm chain_bcj chain_delta"
+          CENSUS_CHAIN_MULTI: "1"
         run: PATH="$PWD/vendor/bin:$PATH" scripts/census/run.sh
 
       - name: Summarize
@@ -94,6 +101,9 @@ jobs:
         env:
           CENSUS_THREADS: 2
           CENSUS_MAX_MB: 3
+          # Same 12 lanes + chain cell on the arm64 runner.
+          CENSUS_CODECS: "lzma2 lzma ppmd bzip2 deflate deflate64 delta bcj_x86 aes_lzma2 chain_arm chain_bcj chain_delta"
+          CENSUS_CHAIN_MULTI: "1"
         run: PATH="/opt/homebrew/bin:$PATH" scripts/census/run.sh
 
       - name: Summarize
