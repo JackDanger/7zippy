@@ -88,6 +88,15 @@ The LZMA campaign owns the range-coder walls; census v19/v20 also carry
 decode rows for the other codec lanes the ledger does not attribute:
 bzip2 1.75×, deflate64 1.61×, bcj family 1.50×, delta 1.55×, aes_lzma2
 2.11× (up to 2.52× on symbols.dwarf), and the chain lanes' 1.44–1.56×
+
+The AES row has since been attributed and cut: aeszippy#3 (2026-12-05,
+the F50 sibling-ask campaign) split the wall as 69% software SHA-256 KDF
++ 25% software AES-CBC and moved the RustCrypto deps to the
+runtime-hardware-dispatch versions; the umbrella re-verified the lane at
+1.35× geomean on the frozen box (v20b addendum receipt — within the
+LZMA lanes' 1.24–1.60× class). The gzippy deflate64 campaign (the other
+sibling ask) landed a table-driven decoder at 0.47× of 7zz on its box —
+pending the umbrella re-verify on the frozen receipt round.
 (bundle-chain decode 2.14×/2.19× at full width). Candidate levers for a
 sibling-roots campaign, none measured here yet: lockzippy's AES decrypt
 loop vs 7zz's C impl (armv8 AES/SHA extensions unexploited?), bzippy2's

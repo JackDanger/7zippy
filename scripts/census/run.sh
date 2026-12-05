@@ -149,7 +149,7 @@ cat > "$ENVF" <<EOF
   "max_mb": $MAX_MB,
   "large_mb": $LARGE_MB,
   "codecs": $codecs_json,
-  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"7zz_only","chain_arm":"both","chain_bcj":"both","chain_delta":"both"},
+  "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"both","chain_arm":"both","chain_bcj":"both","chain_delta":"both"},
   "chain_multi": $CHAIN_MULTI,
   "sibling_heads": $sibling_heads,
   "aes_password": "$AES_PASS",
@@ -231,16 +231,17 @@ collect() {
 #              E_INVALIDARG on 7-Zip 25.x for filter-chain writes, so 7zz's level
 #              dict rides — both decoders read the stored props)
 #   bcj_x86    decode-only: -m0=bcj -m1=lzma2 (the x86 filter is named bcj in 7-Zip 25.x)
-#   aes_lzma2  decode-only: -m0=lzma2 -md=1m -p... (7zz wraps the folder coder in AES
-#              when a password is set; data encryption only — no -mhe, our parser
-#              reads plain headers)
+#   aes_lzma2  writer lane (#71's -p route): ours -mlzma2:<dict> -p<pass> (AES-256-CBC
+#              wrapped LZMA2 folders, data encryption only — no -mhe, our parser
+#              reads plain headers); 7zz wraps the folder coder in AES when a
+#              password is set
 #   chain_arm / chain_bcj / chain_delta   writer lanes (#71's chain encode_all):
 #   ours `-m0=<filter> -m1=lzma2:<dict>` ↔ 7zz `-m0=<filter> -m1=LZMA2:d=<dict>`.
 #   7zz needs the dict spelled on the LZMA2 coder (`d=1m`); a bare `lzma2:1m`
 #   shorthand is E_INVALIDARG there, while our make_coder grammar takes it.
 codec_is_writer_us() {
     case "$1" in
-        lzma|ppmd|bzip2|deflate|deflate64|chain_arm|chain_bcj|chain_delta) return 0 ;;
+        lzma|ppmd|bzip2|deflate|deflate64|chain_arm|chain_bcj|chain_delta|aes_lzma2) return 0 ;;
         *) return 1 ;;
     esac;
 }
@@ -261,7 +262,8 @@ codec_us_args() {
         deflate64)  printf '%s' "-mdeflate64" ;;
         chain_arm)  printf '%s' "-m0=arm -m1=lzma2:$DICT" ;;
         chain_bcj)  printf '%s' "-m0=bcj -m1=lzma2:$DICT" ;;
-        chain_delta) printf '%s' "-m0=delta:4 -m1=lzma2:$DICT" ;;
+        chain_delta)  printf '%s' "-m0=delta:4 -m1=lzma2:$DICT" ;;
+        aes_lzma2)    printf '%s' "-mlzma2:$DICT -p$AES_PASS" ;;
     esac
 }
 
@@ -351,7 +353,11 @@ run_codec_cell() {   # $1 codec, $2 mem, $3 src, $4 level
 
     # ── interop cross-checks (untimed): who reads whose archive, byte-exact.
     if codec_is_writer_us "$codec"; then
-        "$ZZ" x -o"$WORK/xc" -y "$arcu" >/dev/null 2>&1 \
+        # The writer-lane cross: 7zz extracts OUR archive. The password MUST
+        # ride the AES lane here — 7zz without it drops to its password
+        # prompt on stdin, and that prompt eats the census reader's corpus
+        # pipe (found live when the aes lane became a writer lane).
+        "$ZZ" x -o"$WORK/xc" -y ${pw[@]+"${pw[@]}"} "$arcu" >/dev/null 2>&1 \
             && diff -rq "$WORK/truth" "$WORK/xc" >/dev/null 2>&1 && xc=ok || xc=FAIL
         row "{\"corpus\":\"$mem\",\"kind\":\"cross_${codec}_7zz_reads_us\",\"level\":$lvl,\"status\":\"$xc\"}"
     fi
