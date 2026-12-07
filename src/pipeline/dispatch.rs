@@ -143,7 +143,17 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
             BcjCoder::from_arch_props(BcjArch::Sparc, &coder_meta.properties)
                 .map(|c| Box::new(c) as Box<dyn Coder>)
         }
-        // BCJ fallback when feature is disabled, or unknown BCJ variant
+        // BCJ fallback when feature is disabled, or unknown BCJ variant.
+        // 7zz's BCJ2 coder ([0x03, 0x03, 0x01, 0x1B]) ALSO matches this arm
+        // on its first two bytes — a folder hitting `coder_for` for a BCJ2
+        // coder is a shape the dispatch's dedicated BCJ2 route did not take
+        // (bare 1-coder BCJ2 folders, or BCJ2 over LZMA2 inner order), and
+        // the "missing coder" text it produced on such folders mislabelled
+        // the hit: bcj2 ships enabled while the SHAPE is unsupported.
+        [0x03, 0x03, 0x01, 0x1B] => Err(SevenZippyError::invalid_argument(
+            "BCJ2 folder shape unsupported here (bare four-stream folders and BCJ2-over-LZMA2 \
+             inner order are the dedicated bcj2 route's accepted shapes)",
+        )),
         [0x03, 0x03, ..] => Err(SevenZippyError::missing_coder("BCJ family")),
 
         // ── LZMA2 — feature-gated ───────────────────────────────────────────

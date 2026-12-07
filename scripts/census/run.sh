@@ -120,21 +120,33 @@ zip_ver=$("$Z7ZIPPY" --version)
 _codecs_csv="$(echo "$CODECS" | sed -E 's/[[:space:]]+/ /g; s/^ +//; s/ +$//; s/ /","/g')"
 codecs_json="[\"${_codecs_csv}\"]"
 sibling_heads="{"
+sibling_src_trees="{"
 for s in lazippy lazippier bzippy2 pippyzippy jumpzippy jumpzippier deltazippy lockzippy; do
-    h="$(git -C "$REPO/../$s" rev-parse --short HEAD 2>/dev/null || true)"
+    srcdir="$REPO/../$s"
+    h="$(git -C "$srcdir" rev-parse --short HEAD 2>/dev/null || true)"
     if [ -z "$h" ]; then
         # Not a git checkout (the sibling crates ride plain directories
         # when scripts/checkout_siblings.sh hasn't cloned them): the
         # crate's declared version is the next-best lineage line — the
         # census binary literally links that tree, so "absent" would
-        # under-record what the walls ride (adversarial review F46).
-        h="v$(grep -m1 '^version' "$REPO/../$s/Cargo.toml" 2>/dev/null | sed -E 's/.*"([^"]*)".*/\1/')"
+        # under-record what the walls ride (adversarial review F46). A
+        # sibling's dirty worktree can also carry unmerged campaign
+        # commits (round 6's F56/F55 found the links riding one), so the
+        # hash of the actual src tree rides beside every head.
+        h="v$(grep -m1 '^version' "$srcdir/Cargo.toml" 2>/dev/null | sed -E 's/.*"([^"]*)".*/\1/')"
         h="${h#v-}"
         [ "$h" = "v" ] && h=absent
     fi
-    sibling_heads="$sibling_heads\"$s\":\"$h\","
+    # Guarded INSIDE: a plain-directory sibling has no git repo (exit 128),
+    # which would kill the loop under set -euo pipefail (round 6's missing
+    # siblings hit exactly that — the census died before its first row).
+    dirty="$( (git -C "$srcdir" status --porcelain 2>/dev/null || true) | wc -l | tr -d ' ')"
+    sibling_heads="$sibling_heads\"$s\":\"$h(d$dirty)\","
+    treeh="$( (tar -C "$srcdir" -cf - src 2>/dev/null || true) | sha256sum | cut -c1-12)"
+    sibling_src_trees="$sibling_src_trees\"$s\":\"$treeh\","
 done
 sibling_heads="${sibling_heads%,}}"
+sibling_src_trees="${sibling_src_trees%,}}"
 
 cat > "$ENVF" <<EOF
 {
@@ -152,6 +164,7 @@ cat > "$ENVF" <<EOF
   "codec_writers": {"lzma":"both","ppmd":"both","bzip2":"both","deflate":"both","deflate64":"both","delta":"7zz_only","bcj_x86":"7zz_only","aes_lzma2":"both","chain_arm":"both","chain_bcj":"both","chain_delta":"both"},
   "chain_multi": $CHAIN_MULTI,
   "sibling_heads": $sibling_heads,
+  "sibling_src_trees": $sibling_src_trees,
   "aes_password": "$AES_PASS",
   "x_semantics": "x wall = extract-to-disk for both engines; 7zippy x never CRC-verifies (src/cli.rs::cmd_extract — the only CLI CRC gate is cmd_test) while 7zz x does; byte-exactness rides the untimed diff -r against a truth copy (ADVERSARIAL_REVIEW F2/F20)",
   "dict": "$DICT",
