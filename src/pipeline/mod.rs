@@ -247,6 +247,13 @@ fn decode_chain_with_password(
 
     let mut packed_at: std::collections::HashMap<usize, &[u8]> =
         std::collections::HashMap::with_capacity(psi.len());
+    if psi.len() != packed_streams.len() {
+        return Err(SevenZippyError::invalid_header(format!(
+            "packed_stream_indices has {} entries for {} packed stream(s)",
+            psi.len(),
+            packed_streams.len()
+        )));
+    }
     for (k, &slot) in psi.iter().enumerate() {
         if slot >= total_in {
             return Err(SevenZippyError::invalid_header(format!(

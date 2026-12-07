@@ -59,15 +59,6 @@ fn lzma_coder_dispatches() {
 
 // ── LZMA2 / BZip2 / Deflate / PPMd: MissingCoder ────────────────────────────
 
-fn assert_missing_coder(method: &MethodId, name: &str) {
-    let result = coder_for(method);
-    match result {
-        Err(SevenZippyError::MissingCoder { .. }) => {}
-        Ok(_) => panic!("{name} dispatch returned Ok — expected MissingCoder"),
-        Err(e) => panic!("expected MissingCoder for {name}, got: {e}"),
-    }
-}
-
 fn assert_unsupported(method: &MethodId, label: &str) {
     let result = coder_for(method);
     match result {
@@ -214,10 +205,19 @@ fn bcj_dispatches_or_is_missing() {
     }
 }
 
-/// BCJ2 is not yet implemented regardless of feature flags.
+/// BCJ2 as an inline stage is a shape error (the family's dedicated BCJ2
+/// folder route handles the four-stream shapes before dispatch) — the
+/// dispatch names the unsupported shape instead of pretending the coder is
+/// missing (adversarial round 6, F59: the old MissingCoder text mislabelled
+/// a hit on a bcj2-ENABLED build).
 #[test]
-fn bcj2_is_missing() {
-    assert_missing_coder(&MethodId::bcj2(), "BCJ2");
+fn bcj2_cannot_ride_a_stage_slot() {
+    match coder_for(&MethodId::bcj2()) {
+        Err(SevenZippyError::InvalidArgument { .. }) => {}
+        Err(SevenZippyError::MissingCoder { .. }) if !cfg!(feature = "bcj2") => {}
+        Ok(_) => panic!("BCJ2 dispatch returned Ok — expected a clean shape rejection"),
+        Err(e) => panic!("expected the BCJ2 shape rejection, got: {e}"),
+    }
 }
 
 /// When built with `--features delta` (the default), dispatch returns a live
