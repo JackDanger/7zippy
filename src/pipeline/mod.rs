@@ -434,7 +434,9 @@ fn eval_coder<'a, 'p>(
 
     let out_slot = ctx.coder_out_base[coder_idx];
     let expected = folder.unpack_sizes[out_slot];
-    let bytes = boxes[coder_idx].decode(&input, expected)?;
+    // `input` is owned here (taken or cloned above), so in-place coders
+    // reuse it as their output.
+    let bytes = boxes[coder_idx].decode_owned(input, expected)?;
     if bytes.len() as u64 != expected {
         return Err(SevenZippyError::invalid_header(format!(
             "coder {coder_idx} produced {} bytes, header says {expected}",

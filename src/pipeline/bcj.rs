@@ -125,6 +125,21 @@ impl Coder for BcjCoder {
         Ok(self.apply_decode(packed))
     }
 
+    /// In place: jumpzippy's `<isa>::decode_in_place` rewrites the owned
+    /// buffer, so a BCJ hop costs no full-stream copy.
+    fn decode_owned(&self, mut buf: Vec<u8>, _unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        let pc = self.start_pos as u64;
+        match self.arch {
+            BcjArch::X86 => jumpzippy::x86::decode_in_place(&mut buf, pc),
+            BcjArch::PowerPc => jumpzippy::ppc::decode_in_place(&mut buf, pc),
+            BcjArch::Ia64 => jumpzippy::ia64::decode_in_place(&mut buf, pc),
+            BcjArch::Arm => jumpzippy::arm::decode_in_place(&mut buf, pc),
+            BcjArch::ArmThumb => jumpzippy::arm_thumb::decode_in_place(&mut buf, pc),
+            BcjArch::Sparc => jumpzippy::sparc::decode_in_place(&mut buf, pc),
+        }
+        Ok(buf)
+    }
+
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
         Ok(self.apply_encode(unpacked))
     }
@@ -193,6 +208,38 @@ mod tests {
     fn sparc_round_trip() {
         let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
         self_inverse_round_trip(BcjArch::Sparc, &data);
+    }
+
+    /// The production hop (`eval_coder` -> `decode_owned`) must be
+    /// byte-identical to `decode` for every arch, start offset and length.
+    #[test]
+    fn decode_owned_matches_decode() {
+        let data: Vec<u8> = (0u32..70_000)
+            .map(|i| match i % 7 {
+                0 => 0xE8,
+                3 => 0xEB,
+                5 => 0xF0 | (i as u8 & 0x0F),
+                _ => (i.wrapping_mul(2_654_435_761) >> 13) as u8,
+            })
+            .collect();
+        for arch in [
+            BcjArch::X86,
+            BcjArch::Arm,
+            BcjArch::ArmThumb,
+            BcjArch::PowerPc,
+            BcjArch::Ia64,
+            BcjArch::Sparc,
+        ] {
+            for props in [&[][..], &0x1000u32.to_le_bytes()[..]] {
+                let coder = BcjCoder::from_arch_props(arch, props).unwrap();
+                for n in [0usize, 1, 5, 63, 64, 67, 4097, data.len()] {
+                    let d = &data[..n];
+                    let want = coder.decode(d, n as u64).unwrap();
+                    let got = coder.decode_owned(d.to_vec(), n as u64).unwrap();
+                    assert_eq!(got, want, "{arch:?} props={props:?} n={n}");
+                }
+            }
+        }
     }
 
     #[test]

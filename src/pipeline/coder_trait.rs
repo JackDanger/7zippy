@@ -13,6 +13,14 @@ pub trait Coder: Send + Sync {
     /// output size (for sanity-checking and pre-allocation).
     fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>>;
 
+    /// Decode an owned input buffer. Filters that transform in place
+    /// (BCJ) override this to reuse `packed` as the output and skip the
+    /// full-stream copy `decode(&[u8]) -> Vec` forces; every other coder
+    /// keeps the default, which is exactly `decode`.
+    fn decode_owned(&self, packed: Vec<u8>, unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        self.decode(&packed, unpacked_size)
+    }
+
     /// Encode `unpacked` → packed bytes. The packed size is whatever the coder
     /// produces; the caller records it as the folder's pack_size.
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>>;
