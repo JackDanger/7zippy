@@ -132,7 +132,7 @@ CHECK  every committed receipt vs the repo tool regenerated from its own census 
 result PASS — wall/decode/x/encode-wall numeric lines identical (v19…v27), member tables identical
 command: for f in docs/board/sprint-2026-11-30/data/receipt-*.md; do stem=$(basename "$f" .md); r=/tmp/adv-ledger/report-census-${stem#receipt-}.md; d=$(diff <(grep -E "^- (archive ratio|encode wall|decode wall|x wall)" "$f") <(grep -E "^- (archive ratio|encode wall|decode wall|x wall)" "$r") | grep -c '^[<>]'); echo "$stem wall_line_diffs=$d"; done
   → receipt-v19: 0; v20: 0; v20b–v20f: 0; v21: 0; v22a/v22b: 0; v23/v23a: 0;
-    v24: (hand table — see 1.2/1.5); v25: 0; v25b: 0; v26: 0; v27: 0
+    v24: (hand table — see 1.2/1.3b); v25: 0; v25b: 0; v26: 0; v27: 0
 member-row pass: same loop over member rows → 0 diffs on every v19–v27 receipt.
 ```
 
@@ -140,8 +140,9 @@ Cross-checks that also reproduce: the F61 t-cell table (LANE_AGREEMENT
 "t1 1.21 / t2 1.53 / t3 1.10 / t4 1.47; chain t4 1.73–1.77") =
 T1 per-thread cells 1.2099 / 1.5338 / 1.0995 / 1.4684, chains 1.7340/1.7663;
 `STATUS.md` current-focus runner quotes v14 0.94 (=0.9375), v17/v18 t4
-1.68/1.66, v20 tscal (1.88/1.69/2.14/2.19 → 1.8792/1.69→max? v20 values
-1.8792 (arm) / 2.1422 & 2.1857 decode bundle), the v26 crossover 3-dp quotes
+1.68/1.66, and the v20 tscal cells (arm t4 1.88 = 1.8792 encode, bcj
+1.69 = 1.6882, full-width bundle decode 2.14 = 2.1422 and 2.19 =
+2.1857), the v26 crossover 3-dp quotes
 in `STATUS.md` line 35 (1.008 / 1.007 / 0.985 = best-7zz raws
 1.0080/1.0067/0.9851 — note: best-7zz convention, while T1 reads
 1.000/0.997/0.984), receipt-v25's 1.041/1.059, the v20b–f addendum quotes,
