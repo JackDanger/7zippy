@@ -12,6 +12,7 @@
 //! | 5 | `layer5_cross` | 8z reads what 7zz writes; 7zz reads what 8z writes |
 //! | 6 | `layer6_threads` | Concurrent decode/encode (placeholder) |
 //! | 7 | `layer7_perf` | Wall-time bounds (informational, always ignored) |
+//! | 8 | `layer8_adversarial` | Adversarial parity battery vs the 7zz oracle (see study/adversarial-api.md) |
 //!
 //! # Test infrastructure
 //!
@@ -32,3 +33,4 @@ mod layer4_pipeline;
 mod layer5_cross;
 mod layer6_threads;
 mod layer7_perf;
+mod layer8_adversarial;

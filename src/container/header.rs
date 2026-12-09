@@ -409,18 +409,22 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
     let mut empty_file_bits: Option<Vec<bool>> = None;
 
     loop {
-        let prop_byte = read_u8(input)?;
-        if prop_byte == 0x00 {
+        let prop_id = read_u8(input)?;
+        if prop_id == 0x00 {
             break;
         }
 
-        let prop = PropertyId::from_u8(prop_byte)?;
+        // Forward-compat: an unknown property is skipped via the size field
+        // (7zz does the same; the property arms below cover only known IDs).
+        let prop = PropertyId::from_u8(prop_id).ok();
         // Each property block has a size field (number of bytes that follow).
         let prop_size = read_uint64(input)? as usize;
         // We read the property data into a fixed-size sub-slice so that parsing
         // bugs in one property can't corrupt later ones.
         let prop_data = read_bytes(input, prop_size)?;
         let mut cur: &[u8] = prop_data;
+
+        let Some(prop) = prop else { continue };
 
         match prop {
             PropertyId::Name => {

@@ -29,10 +29,12 @@ pub mod lzma;
 pub mod lzma2;
 #[cfg(feature = "ppmd")]
 pub mod ppmd;
+mod swap;
 
 pub use coder_trait::Coder;
 pub use copy::CopyCoder;
 pub use dispatch::{coder_for, coder_for_method};
+pub use swap::SwapCoder;
 
 use crate::container::crc::crc32;
 use crate::container::{Coder as CoderMeta, Folder, MethodId};

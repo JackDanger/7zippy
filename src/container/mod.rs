@@ -35,7 +35,7 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 
 /// Decoder for an `0x17 EncodedHeader`'s embedded folder: takes the folder
 /// metadata and its packed slices, returns the decoded plain header bytes.
-pub type HeaderFolderDecoderFn = dyn Fn(&Folder, &[&[u8]]) -> SevenZippyResult<Vec<u8>>;
+pub type HeaderFolderDecoderFn<'d> = dyn Fn(&Folder, &[&[u8]]) -> SevenZippyResult<Vec<u8>> + 'd;
 
 // ── Archive ───────────────────────────────────────────────────────────────────
 
@@ -75,16 +75,16 @@ impl<'a> Archive<'a> {
     /// return the plain header bytes. Inverting the dependency this way keeps
     /// the container layer coder-free while enabling advertised header
     /// decoding at the read layer.
-    pub fn parse_with_decoder(
+    pub fn parse_with_decoder<'d>(
         input: &'a [u8],
-        header_decoder: Option<&HeaderFolderDecoderFn>,
+        header_decoder: Option<&'d HeaderFolderDecoderFn<'d>>,
     ) -> SevenZippyResult<Archive<'a>> {
         Self::parse_inner(input, header_decoder)
     }
 
-    fn parse_inner(
+    fn parse_inner<'d>(
         input: &'a [u8],
-        header_decoder: Option<&HeaderFolderDecoderFn>,
+        header_decoder: Option<&'d HeaderFolderDecoderFn<'d>>,
     ) -> SevenZippyResult<Archive<'a>> {
         // ── Step 1: signature header ──────────────────────────────────────────
         if input.len() < 32 {
@@ -125,35 +125,46 @@ impl<'a> Archive<'a> {
         }
 
         // ── Step 5: parse end-header (with optional encoded-header decode) ────
-        let header = match header::parse_or_encoded(end_header_bytes)? {
-            HeaderSource::Plain(h) => h,
-            HeaderSource::Encoded(streams) => match header_decoder {
-                Some(decoder) => {
-                    // The encoded header's packed streams are positioned in
-                    // the same packed region (offsets relative to byte 32).
-                    let packed_data_region = &input[32..end_header_start];
-                    let pack_pos = streams.packed_streams.pack_pos as usize;
-                    let mut packed_refs: Vec<&[u8]> =
-                        Vec::with_capacity(streams.packed_streams.pack_sizes.len());
-                    let mut running = pack_pos;
-                    for sz in &streams.packed_streams.pack_sizes {
-                        let end = running + *sz as usize;
-                        if end > packed_data_region.len() {
-                            return Err(SevenZippyError::truncated(format!(
+        let header = if end_header_bytes.is_empty() {
+            // NextHeaderSize=0: the signature-only archive 7zz writes for a
+            // `6zz a archive.7z` with no readable inputs — zero entries, no
+            // streams, no folder geometry.
+            Header {
+                main_streams: None,
+                packed_streams: None,
+                files: Vec::new(),
+            }
+        } else {
+            match header::parse_or_encoded(end_header_bytes)? {
+                HeaderSource::Plain(h) => h,
+                HeaderSource::Encoded(streams) => match header_decoder {
+                    Some(decoder) => {
+                        // The encoded header's packed streams are positioned in
+                        // the same packed region (offsets relative to byte 32).
+                        let packed_data_region = &input[32..end_header_start];
+                        let pack_pos = streams.packed_streams.pack_pos as usize;
+                        let mut packed_refs: Vec<&[u8]> =
+                            Vec::with_capacity(streams.packed_streams.pack_sizes.len());
+                        let mut running = pack_pos;
+                        for sz in &streams.packed_streams.pack_sizes {
+                            let end = running + *sz as usize;
+                            if end > packed_data_region.len() {
+                                return Err(SevenZippyError::truncated(format!(
                                 "encoded-header packed stream [{running}..{}] exceeds the packed region",
                                 end
                             )));
+                            }
+                            packed_refs.push(&packed_data_region[running..end]);
+                            running = end;
                         }
-                        packed_refs.push(&packed_data_region[running..end]);
-                        running = end;
+                        let decoded = decoder(&streams.folder, &packed_refs)?;
+                        header::parse(&decoded)?
                     }
-                    let decoded = decoder(&streams.folder, &packed_refs)?;
-                    header::parse(&decoded)?
-                }
-                None => {
-                    return Err(SevenZippyError::not_yet_implemented("encoded header"));
-                }
-            },
+                    None => {
+                        return Err(SevenZippyError::not_yet_implemented("encoded header"));
+                    }
+                },
+            }
         };
 
         // ── Step 6: packed data slice ─────────────────────────────────────────
