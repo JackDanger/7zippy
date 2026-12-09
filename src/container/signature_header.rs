@@ -57,6 +57,13 @@ impl SignatureHeader {
 
         let version_major = input[6];
         let version_minor = input[7];
+        // 7zz refuses a major version > 0 outright; mirror that gate (the
+        // format has only ever had major=0, minor=4).
+        if version_major != 0 {
+            return Err(SevenZippyError::invalid_signature(format!(
+                "unsupported major version {version_major} (format has major=0)"
+            )));
+        }
 
         let stored_crc = u32::from_le_bytes([input[8], input[9], input[10], input[11]]);
         // CRC covers the 20 bytes at offset 12..32
