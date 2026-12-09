@@ -37,9 +37,12 @@ for name in "${SIBLINGS[@]}"; do
   # workspace resolution even with the audit feature off.
   git clone --recurse-submodules --shallow-submodules --depth=1 \
     "https://github.com/${REPO_ORG}/${name}.git" "${tmp}"
-  mkdir -p "${dest}"
-  cp -r "${tmp}/." "${dest}/"
-  rm -rf "${dest}/.git" "${tmp}"
+  # Rename, don't copy: a recursive clone's .git/modules still holds
+  # transient pack files that git prunes asynchronously, and a cp -r walk
+  # races them mid-flight (seen with lockzippy's nested openssl/wycheproof).
+  rm -rf "${dest}"
+  mv "${tmp}" "${dest}"
+  rm -rf "${dest}/.git"
 done
 
 echo "Sibling crates ready."
