@@ -1,7 +1,7 @@
 ---
 project: 7zippy
 status: in-progress
-status_description: "Confidence round complete: all 8 per-crate audit PRs merged; overseer F60/F61 errata landed in the standing tables (bzip2 ours-under, encode thread band corrected); lane-agreement table live; lazippy raw-decode asm-gap port slice running."
+status_description: "Fix round complete: four slice PRs merged (lazippy raw-decode tie band, ppmd zeros/seq ours-under, container-chunk fan-out NO-GO receipted, CBC-encrypt tie band via HotCbc256); v28 codec battery is the standing receipt; LANE_AGREEMENT.md is the lane reconciliation table."
 last_updated: 2026-12-09
 last_updated_by:
   - human:termag
