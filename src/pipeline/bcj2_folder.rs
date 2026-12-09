@@ -84,6 +84,23 @@ pub fn decode_bcj2_folder(
             packed_streams.len()
         )));
     }
+    // The BCJ2 coder record's properties blob carries the four branch
+    // start offsets the 7z format allows (`1B` coder props, varints).
+    // jumpzippier has no offset surface, so an empty blob (what every 7zz
+    // CLI archive and our own writer emit, pinned by the bcj2_lzma.7z
+    // fixture test) is the only shape this reader can decode honestly: a
+    // non-empty tail is a clean, shape-named rejection — never silently
+    // decoded wrong bytes.
+    let bcj2_props = &folder.coders[1].properties;
+    if !bcj2_props.is_empty() {
+        return Err(SevenZippyError::Coder(
+            format!(
+                "BCJ2 coder with non-empty properties blob ({} bytes of branch start offsets, unsupported)",
+                bcj2_props.len()
+            )
+            .into(),
+        ));
+    }
 
     // Step 1: LZMA-decode the main stream (packed_streams[0]).
     // LZMA coder properties are in folder.coders[0].properties.
