@@ -1514,3 +1514,115 @@ fn chain_spec_half_pair_is_a_cli_error() {
         "error must name the missing -m0: {err}"
     );
 }
+
+// ── Block-granular decode (7ZIPPY_BLOCK_DECODE) — 7zz-written multi-block ──
+
+/// Ask `7zz` for its own `-mmt=4` two-member solid bundle (the encode that
+/// splits the stream into several LZMA2 dict-reset blocks), then extract it
+/// through BOTH our decode routes: the grouped folder route and the
+/// block-granular alternate schedule (`7ZIPPY_BLOCK_DECODE`'s route). The
+/// adversarial-bundle study (docs/board/sprint-2026-11-30) pins this pair:
+/// every member must come out byte-identical, and the archive must
+/// actually carry ≥2 dict-reset blocks so the schedule's cut is exercised.
+#[cfg(feature = "lzma2")]
+#[test]
+fn block_schedule_reads_7zz_multiblock_bundle_identically() {
+    use std::process::{Command, Stdio};
+
+    require_7zz!();
+
+    let sevenzip = super::oracle::seven_zz_path().expect("7zz guaranteed by require_7zz!()");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let in_dir = tmp.path().join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Two ~6 MiB members of mixed content: big enough that 7zz's -mmt=4
+    // encode cuts its solid stream at dict-reset block boundaries
+    // (~4 MiB blocks), compressible enough to encode quickly at -mx=5.
+    for (name, seed) in [("big_a.bin", 7u32), ("big_b.bin", 11u32)] {
+        let mut data = Vec::with_capacity(6 << 20);
+        let mut state = seed;
+        for i in 0..(6 << 20) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            data.push(if i % 33 == 0 {
+                (i % 251) as u8
+            } else {
+                (state & 0xFF) as u8
+            });
+        }
+        std::fs::write(in_dir.join(name), data).unwrap();
+    }
+
+    let archive_path = tmp.path().join("bundle.7z");
+    let output = Command::new(&sevenzip)
+        .args(["a", "-t7z", "-m0=lzma2", "-md=1m", "-mmt=4", "-mx=5"])
+        .arg(&archive_path)
+        .arg(&in_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("failed to spawn 7zz");
+    assert!(
+        output.status.success(),
+        "7zz compress failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&archive_path).unwrap();
+    let archive = Archive::from_vec(bytes).expect("we must parse 7zz's bundle");
+
+    // The archive must decompose: sum the dict-reset block runs over all
+    // single-coder LZMA2 folders; 7zz's -mmt=4 shape has ≥2 of them.
+    let header = archive.header();
+    let ms = header.main_streams.as_ref().expect("streams");
+    let ps = header.packed_streams.as_ref().expect("pack info");
+    let region = archive.packed_region().expect("packed region");
+    let mut stream_start = ps.pack_pos as usize;
+    let mut stream_idx = 0usize;
+    let mut total_runs = 0usize;
+    for folder in &ms.folders {
+        use crate::container::MethodId;
+        if folder.coders.len() != 1
+            || folder.coders[0].method_id != MethodId::lzma2()
+            || folder.packed_stream_indices.len() != 1
+        {
+            continue;
+        }
+        let size = ps.pack_sizes[stream_idx] as usize;
+        assert!(
+            stream_start + size <= region.len(),
+            "pack table offsets stay inside the region"
+        );
+        let unpack = folder.unpack_sizes.first().copied().unwrap_or(0) as usize;
+        let runs = crate::pipeline::lzma2::scan_lzma2_dict_reset_blocks(
+            &region[stream_start..stream_start + size],
+            unpack,
+        )
+        .expect("LZMA2 scan on a 7zz-written LZMA2 folder");
+        assert!(
+            !runs.is_empty(),
+            "a 7zz-written LZMA2 stream carries at least one dict-reset block"
+        );
+        total_runs += runs.len();
+        stream_start += size;
+        stream_idx += 1;
+    }
+    assert!(
+        total_runs >= 2,
+        "7zz's -mmt=4 bundle must carry ≥2 dict-reset blocks (got {total_runs})"
+    );
+
+    let grouped = archive
+        .reader()
+        .extract_all_parallel_with_threads(4)
+        .expect("grouped route");
+    let blocks = archive
+        .reader()
+        .extract_all_grouped_block_schedule(None, 4)
+        .expect("block route");
+    assert_eq!(
+        grouped, blocks,
+        "block-granular schedule must be byte-identical to the folder route"
+    );
+}
