@@ -1,8 +1,8 @@
 ---
 project: 7zippy
 status: in-progress
-status_description: "Phase 1 complete (all codec rows Decode/Encode/Oracle green via wrapper crates); Phase 2 native rewrites start at lazippy; 7zippy-vs-7zz census over silesia + squishy is live."
-last_updated: 2026-11-30
+status_description: "Confidence round complete: all 8 per-crate audit PRs merged; overseer F60/F61 errata landed in the standing tables (bzip2 ours-under, encode thread band corrected); lane-agreement table live; lazippy raw-decode asm-gap port slice running."
+last_updated: 2026-12-09
 last_updated_by:
   - human:termag
 wiki_schema_version: 1

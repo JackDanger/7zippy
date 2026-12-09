@@ -31,7 +31,12 @@ for name in "${SIBLINGS[@]}"; do
   # actions/checkout cannot write outside the workspace, so we clone into a
   # temporary subdirectory and then move it to the sibling location.
   tmp="_sibling_${name}"
-  git clone --depth=1 "https://github.com/${REPO_ORG}/${name}.git" "${tmp}"
+  # Submodules must come with the tree: several siblings carry optional
+  # path deps under external/ (lazippy's lzma-rs leg, pippyzippy's
+  # ppmd-rust A/B leg) and cargo requires those directories to exist for
+  # workspace resolution even with the audit feature off.
+  git clone --recurse-submodules --shallow-submodules --depth=1 \
+    "https://github.com/${REPO_ORG}/${name}.git" "${tmp}"
   mkdir -p "${dest}"
   cp -r "${tmp}/." "${dest}/"
   rm -rf "${dest}/.git" "${tmp}"
