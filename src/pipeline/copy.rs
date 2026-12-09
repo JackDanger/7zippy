@@ -22,6 +22,22 @@ impl Coder for CopyCoder {
         Ok(packed.to_vec())
     }
 
+    /// The owned route of the identity codec: the bond-graph walk already
+    /// owns the packed buffer when Copy is the sole consumer of its input
+    /// stream, so the decode IS the buffer — no re-copy on the one path
+    /// where the copy bought nothing (a 256 MB copy member paid a second
+    /// full stream in RSS and ~4x the oracle's wall for it).
+    fn decode_owned(&self, packed: Vec<u8>, unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        if packed.len() as u64 != unpacked_size {
+            return Err(SevenZippyError::truncated(format!(
+                "Copy coder: packed size {} != unpacked size {}",
+                packed.len(),
+                unpacked_size
+            )));
+        }
+        Ok(packed)
+    }
+
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
         Ok(unpacked.to_vec())
     }

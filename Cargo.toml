@@ -44,6 +44,9 @@ gzippy      = { version = "1.0",                            optional = true }
 jumpzippier = { version = "0.0.2", path = "../jumpzippier", optional = true }
 deltazippy  = { version = "0.0.1", path = "../deltazippy",  optional = true }
 lockzippy   = { version = "0.0.2", path = "../lockzippy",   optional = true }
+# Folder-IV entropy on the AES encode route (the same `getrandom` call
+# lockzippy's own `random_iv` makes).
+getrandom   = { version = "0.2",                            optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -60,7 +63,7 @@ ppmd      = ["dep:pippyzippy"]
 bcj       = ["dep:jumpzippy"]   # BCJ filters via jumpzippy sub-crate
 lzma2     = ["dep:lazippier"]
 bcj2      = ["dep:jumpzippier", "lzma"]  # BCJ2 4-stream filter; requires LZMA for inner stream
-aes       = ["dep:lockzippy"]           # AES-256-CBC decrypt + encrypt (Phase 1)
+aes       = ["dep:lockzippy", "dep:getrandom"]           # AES-256-CBC decrypt + encrypt (Phase 1)
 
 [profile.release]
 lto           = "fat"
