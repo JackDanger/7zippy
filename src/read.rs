@@ -65,6 +65,19 @@ impl Archive {
         })
     }
 
+    /// [`parse`](Self::parse) with the password routed into the encoded-header
+    /// decode (`-mhe=on` archives). File-folder decryption rides
+    /// [`extract_with_password`](ArchiveReader::extract_with_password) as
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the header-decode errors (wrong password → coder error).
+    #[cfg(feature = "aes")]
+    pub fn parse_with_password(bytes: &[u8], password: &str) -> SevenZippyResult<Archive> {
+        Archive::parse_with_password_inner(bytes, Some(password))
+    }
+
     /// Parse a `.7z` archive from an owned byte vector, reusing its
     /// allocation for the packed-data region (the zero-copy path the CLI
     /// and census use).
@@ -73,8 +86,47 @@ impl Archive {
     ///
     /// Propagates all errors from [`container::Archive::parse`].
     pub fn from_vec(bytes: Vec<u8>) -> SevenZippyResult<Archive> {
-        let c =
-            container::Archive::parse_with_decoder(&bytes, Some(&decode_encoded_header_folder))?;
+        Archive::parse_with_password_inner_owned(bytes, None)
+    }
+
+    /// [`from_vec`](Self::from_vec) with the password routed into the
+    /// encoded-header decode: archives written with `-mhe=on` (7zz) encrypt
+    /// the header folder, so only this route can even list their entries.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the header-decode errors (wrong password → coder error).
+    #[cfg(feature = "aes")]
+    pub fn from_vec_with_password(bytes: Vec<u8>, password: &str) -> SevenZippyResult<Archive> {
+        Archive::parse_with_password_inner_owned(bytes, Some(password))
+    }
+
+    fn parse_with_password_inner(
+        bytes: &[u8],
+        password: Option<&str>,
+    ) -> SevenZippyResult<Archive> {
+        let password = password.to_owned();
+        let c = container::Archive::parse_with_decoder(
+            bytes,
+            Some(&|folder, refs| decode_header_folder_pwd(folder, refs, password)),
+        )?;
+        Ok(Archive {
+            header: c.header,
+            bytes: c.packed_data.to_vec(),
+            packed_offset: 0,
+            packed_len: c.packed_data.len(),
+        })
+    }
+
+    fn parse_with_password_inner_owned(
+        bytes: Vec<u8>,
+        password: Option<&str>,
+    ) -> SevenZippyResult<Archive> {
+        let password = password.to_owned();
+        let c = container::Archive::parse_with_decoder(
+            bytes.as_slice(),
+            Some(&|folder, refs| decode_header_folder_pwd(folder, refs, password)),
+        )?;
         let base = bytes.as_ptr() as usize;
         let packed_ptr = c.packed_data.as_ptr() as usize;
         let packed_len = c.packed_data.len();
@@ -949,6 +1001,23 @@ pub(crate) fn decode_encoded_header_folder(
     packed_refs: &[&[u8]],
 ) -> SevenZippyResult<Vec<u8>> {
     pipeline::decode_folder(folder, packed_refs)
+}
+
+/// Encoded-header decode with an optional password: a password run routes
+/// through the AES password decoder (`-mhe=on` header folders); without it,
+/// the plain route (wrong password surfaces the folder's own decoder error).
+fn decode_header_folder_pwd(
+    folder: &container::Folder,
+    packed_refs: &[&[u8]],
+    password: Option<&str>,
+) -> SevenZippyResult<Vec<u8>> {
+    match password {
+        #[cfg(feature = "aes")]
+        Some(pw) => pipeline::decode_folder_with_password(folder, packed_refs, pw),
+        #[cfg(not(feature = "aes"))]
+        Some(_) => Err(SevenZippyError::missing_coder("AES+SHA-256")),
+        None => decode_encoded_header_folder(folder, packed_refs),
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
