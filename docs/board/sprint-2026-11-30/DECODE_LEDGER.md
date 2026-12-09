@@ -93,7 +93,11 @@ The F50 sibling-ask campaign has since attributed or closed the named
 rows (2026-12-05, the v20b–v20f umbrella receipts): AES attributed by
 aeszippy#3 (69% software SHA-256 KDF + 25% software AES-CBC; the lane
 re-verified at 1.35× geomean on the frozen box) and bzippy2#2's native
-decoder cut bzip2 to 1.17×, gzippy 1.0.2's table-driven decoder put
+decoder cut bzip2 to 1.17× (F60 correction 2026-12-09: the receipt's own
+JSONL already read 0.876 ours-under — the printed 1.17× never reproduced
+from the file; pure decode_bzip2 rows read 0.86–0.88 in v20c–v25b, and
+the extract-style x_bzip2 rows are a different lane), gzippy 1.0.2's
+table-driven decoder put
 deflate64 at 0.715× — faster than 7zz everywhere — and jumpzippy#1's
 native x86 transform plus the umbrella's sole-consumer hop (decode_chain
 takes its buffer instead of cloning it when one input consumes the
