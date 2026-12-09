@@ -27,30 +27,42 @@ Build provenance (per the F56 sibling-src-tree rule):
 
 ## The standing table after the fix round (strict t=1 recompute, all 792 rows ok / 0 FAIL)
 
+F62 erratum (2026-12-09, adversarial sweep `study/adversarial-ledger.md` on
+`adversarial/ledger-receipt-2026-12-09`): the table as merged carried
+single-member (`squishy/winexe.exe`) readings, not the strict t=1 medians -
+recomputed here from both census files; the v24 column, read under the same
+convention, also disagrees with the best-7zz values receipt-v24's own
+committed table prints (1.080 / 1.129 / 1.107 / 1.097 / 1.113 / 0.966 /
+0.583).
+
 | lane | v24 row | v28 row | note |
 |---|---:|---:|---|
-| decode (lzma2 lane base) | 1.075 | **0.989** | ours-under the oracle at the archive-level geomean |
-| decode_chain_arm | 1.146 | **1.011** | tie band (the v26 rain continues) |
-| decode_chain_bcj | 1.123 | **1.001** | parity |
-| decode_lzma (raw) | 1.080 | **1.043** | the lazippy#25 adoption shows through the umbrella (was +6–14% codec-level vs the asm leg; tie band on the box) |
-| decode_aes_lzma2 | 1.103 | **1.046** | hardware-AES band holds |
-| decode_ppmd | 0.951 | **0.919** | the slice-guarded cursor keeps the lane ours-under |
+| decode (lzma2 lane base) | 1.075 | **1.011** | inside the tie band (the file's winexe member alone read 0.989) |
+| decode_chain_arm | 1.128 | **1.016** | tie band (the v26 rain continues) |
+| decode_chain_bcj | 1.102 | **0.925** | ours-under (band median; the winexe member alone read 1.001) |
+| decode_lzma (raw) | 1.077 | **1.106** | raw-lzma at the band top post-adoption (the audit's +6–14% codec-level vs the asm leg shows through the umbrella; the winexe member alone read 1.043) |
+| decode_aes_lzma2 | 1.111 | **1.069** | hardware-AES band |
+| decode_ppmd | 0.955 | **0.935** | the slice-guarded cursor keeps the lane ours-under |
 | decode bundle w/o fan-out | — | — | closed separately: xzippy#22 (format-imposed width 1; ours 0.801–0.807× of `7zz -mmt=1`) |
-| encode_lzma (raw wall) | 0.552 | **0.569** | wrapper band unchanged |
-| encode_ppmd | 1.023 | **1.029** | parity band |
-| encode bundles (chain/aez) | 1.34–1.37 | 1.332–1.381 | the F61 corrected band (7zz threaded head start) unchanged |
-| x walls (extract) | — | 0.994–1.062 | |
+| encode_lzma (raw wall) | 0.583 | **0.608** | wrapper band |
+| encode_ppmd | 0.988 | **1.001** | parity band |
+| encode bundles (chain/aez) | 1.27–1.29 | 1.258–1.284 | thread-matched cells stay F61's honest band (the winexe member alone read 1.33–1.38) |
+| x walls (extract) | — | 0.963–1.113 | lane geomeans (member range 0.90–1.37; the winexe member alone read 0.994–1.062) |
+
 
 ## How this reads against the standing goal
 
-After v28, **every decode lane in the standing census sits at or under
-oracle parity (0.92–1.05×), the wide-band rows (chains, aes, lzma raw)
-inside the interpretable tie band, and ppmd under** — no faster engine
-exists for any audited decoder leg per the eight confidence audits; the
-two natively-slower rows the audits surfaced (raw-lzma 7z-asm leg
-+6–14%, CBC-encrypt ×1.40) were closed by the fix round's landings
-(lazippy#25, lockzippy#5) with byte identity gate-verified. The encode
-wall rows (single-thread bundles 1.33–1.38×; raw-lzma priced tier
+After v28, the standing census's strict t=1 decode band reads **0.93–1.11
+ours/7zz: ppmd (0.935) and chain_bcj (0.925) ours-under, lzma2 base
+(1.011) and chain_arm (1.016) inside the tie band, raw-lzma (1.106) and
+aes (1.069) at the band's top** — no faster engine exists for any audited
+decoder leg per the eight confidence audits except their receipted
+arch-anchored rows (the gz audit's aarch64 libdeflate rows ride gzippy's
+decoder carve-out, x86 anchors stay the standing authority); the two
+natively-slower rows the audits surfaced (raw-lzma 7z-asm leg +6–14%,
+CBC-encrypt ×1.40) were closed by the fix round's landings (lazippy#25,
+lockzippy#5) with byte identity gate-verified. The encode wall rows
+(thread-matched bundles per F61's honest band; raw-lzma priced tier
 codec-level) stay receipted as the family's known walls with their
 lever ledgers (`encode-priced-wall.md`, F61 band).
 
