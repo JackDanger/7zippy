@@ -22,7 +22,15 @@ use crate::pipeline::{Coder, CopyCoder};
 pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
     let m = coder_meta.method_id.0.as_slice();
     match m {
+        // Zero-length method id (coder flag byte 0x00): 7zz reads and decodes
+        // this as Copy, so honor it (adversarial parity: 7zz accepts, the
+        // dispatch used to say "unsupported method []").
+        [] => Ok(Box::new(CopyCoder)),
         [0x00] => Ok(Box::new(CopyCoder)),
+
+        // ── Swap2 / Swap4 byte-order filters ────────────────────────────────
+        [0x02, 0x03, 0x02] => Ok(Box::new(crate::pipeline::SwapCoder::new(2))),
+        [0x02, 0x03, 0x04] => Ok(Box::new(crate::pipeline::SwapCoder::new(4))),
 
         // ── LZMA — feature-gated ────────────────────────────────────────────
         [0x03, 0x01, 0x01] => {

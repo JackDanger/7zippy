@@ -6,7 +6,7 @@
 
 use crate::container::coders::{parse_coder, Coder};
 use crate::container::properties::read_uint64;
-use crate::error::SevenZippyResult;
+use crate::error::{SevenZippyError, SevenZippyResult};
 
 // ── Bond ─────────────────────────────────────────────────────────────────────
 
@@ -129,6 +129,7 @@ pub(crate) fn parse_folder(input: &mut &[u8]) -> SevenZippyResult<Folder> {
         for _ in 0..num_pack_streams {
             indices.push(read_uint64(input)?);
         }
+        validate_pack_index_set(&indices, num_in_total, &bonds)?;
         indices
     } else {
         // Implicit: exactly one packed stream at sequential index 0
@@ -142,6 +143,32 @@ pub(crate) fn parse_folder(input: &mut &[u8]) -> SevenZippyResult<Folder> {
         unpack_sizes: Vec::new(),
         unpack_crc: None,
     })
+}
+
+// ── Pack-index validation ─────────────────────────────────────────────────────
+
+/// The explicitly recorded `kIndex` list of a multi-pack folder must name the
+/// folder's unbound input streams exactly: ascending, no duplicates, and
+/// covering every input no bond feeds (7zz errors on anything else —
+/// `Data Error` at decode time; we can reject at parse time).
+fn validate_pack_index_set(
+    indices: &[u64],
+    num_in_total: u64,
+    bonds: &[Bond],
+) -> SevenZippyResult<()> {
+    let mut expected = Vec::with_capacity(indices.len());
+    for i in 0..num_in_total {
+        if !bonds.iter().any(|b| b.in_index == i) {
+            expected.push(i);
+        }
+    }
+    if indices != expected {
+        return Err(SevenZippyError::invalid_header(format!(
+            "folder packed-stream indices {:?} do not name the unbound input streams {:?}",
+            indices, expected
+        )));
+    }
+    Ok(())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

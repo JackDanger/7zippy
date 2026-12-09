@@ -114,6 +114,7 @@ enum Command {
     },
     List {
         archive: PathBuf,
+        password: Option<String>,
     },
     Test {
         archive: PathBuf,
@@ -234,11 +235,11 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
             })
         }
         "l" => {
-            if out_dir.is_some() || password.is_some() {
-                return Err(not_owner("-o/-p", "l"));
+            if out_dir.is_some() {
+                return Err(not_owner("-o", "l"));
             }
             let archive = archive.ok_or("`l` requires an archive filename")?;
-            Ok(Command::List { archive })
+            Ok(Command::List { archive, password })
         }
         "t" => {
             if out_dir.is_some() {
@@ -306,7 +307,7 @@ pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
             flat,
             password,
         } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
-        Command::List { archive } => cmd_list(&archive),
+        Command::List { archive, password } => cmd_list(&archive, password.as_deref()),
         Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
     }
 }
@@ -861,10 +862,19 @@ fn parse_dict_size(spec: &str) -> SevenZippyResult<u32> {
 
 // ── shared read helpers ──────────────────────────────────────────────────────
 
-fn read_archive(archive: &Path) -> Result<Archive, String> {
+fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, String> {
     let bytes =
         std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
-    Archive::from_vec(bytes).map_err(|e| format!("{}: {e}", archive.display()))
+    match password {
+        #[cfg(feature = "aes")]
+        Some(pw) => Archive::from_vec_with_password(bytes, pw),
+        #[cfg(not(feature = "aes"))]
+        Some(_) => {
+            return Err(crate::error::SevenZippyError::missing_coder("AES+SHA-256").to_string())
+        }
+        None => Archive::from_vec(bytes),
+    }
+    .map_err(|e| format!("{}: {e}", archive.display()))
 }
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing
@@ -907,7 +917,7 @@ fn cmd_extract(
 ) -> Result<ExitCode, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-    let a = read_archive(archive)?;
+    let a = read_archive(archive, password)?;
 
     // No streams at all: emit the entries recorded in the header (directories
     // as directories, empty files as zero-byte files). Flat mode collapses
@@ -958,10 +968,23 @@ fn cmd_extract(
         let dest = safe_output_path(out_dir, stored, flat)
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
         if files[i].is_dir {
+            // 7zz overwrite parity: a stored path clash where a file already
+            // sits at `dest` (from an archive's own dir entry or a previous
+            // member) is resolved by replacing it with the directory.
+            if dest.is_file() {
+                std::fs::remove_file(&dest)
+                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+            }
             std::fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
             println!("  + {stored} -> {}/ (dir)", dest.display());
             continue;
+        }
+        // File over directory: replace the real dir with the file's tree slot
+        // (7zz overwrites the earlier entry in the same way).
+        if dest.is_dir() {
+            std::fs::remove_dir_all(&dest)
+                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
         }
         write_extracted_file(&dest, content)?;
         println!("  + {stored} -> {}", dest.display());
@@ -999,8 +1022,8 @@ fn extract_batch(
 
 // ── l ────────────────────────────────────────────────────────────────────────
 
-fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
-    let a = read_archive(archive)?;
+fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
+    let a = read_archive(archive, password)?;
     let files = &a.header().files;
     let ms = a.header().main_streams.as_ref();
 
@@ -1038,7 +1061,7 @@ fn cmd_list(archive: &Path) -> Result<ExitCode, String> {
 fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
     let debug = debug_extract();
     let t_start = debug.then(Instant::now);
-    let a = read_archive(archive)?;
+    let a = read_archive(archive, password)?;
     let t_parse = t_start.map(|t| t.elapsed());
     let ms = a.header().main_streams.as_ref();
     // Zero-stream archives (only empty-file/directory entries — 7zz builds
@@ -1138,7 +1161,7 @@ mod tests {
                 flat,
                 password,
             } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
-            Command::List { archive } => cmd_list(&archive),
+            Command::List { archive, password } => cmd_list(&archive, password.as_deref()),
             Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
         }
     }
@@ -1278,6 +1301,7 @@ mod tests {
 
         let code = exec_cmd(Command::List {
             archive: archive.clone(),
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1382,6 +1406,7 @@ mod tests {
 
         let code = exec_cmd(Command::List {
             archive: src.clone(),
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1421,6 +1446,7 @@ mod tests {
 
         let code = exec_cmd(Command::List {
             archive: archive.clone(),
+            password: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
