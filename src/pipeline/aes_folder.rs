@@ -44,6 +44,41 @@ use crate::error::{SevenZippyError, SevenZippyResult};
 #[cfg(all(feature = "aes", feature = "lzma2"))]
 use crate::pipeline::lzma2::Lzma2Coder;
 
+/// Memoized KDF for the AES folder stages (both decode routes and the
+/// encoder). `lockzippy::decrypt::derive_key` costs `2^num_cycles_power`
+/// SHA-256 record rounds (~16 ms at the format's default power 19), and
+/// 7-Cipher archives write one AES folder per file — a 2000-folder archive
+/// paid the full KDF 2000 times (6.36 s vs 7zz's 0.70 s, which amortizes the
+/// key across folders). The derivation is deterministic per
+/// (password, salt, cycles), so the key bytes are bit-identical however they
+/// are memoized; the cache bounds itself to distinct props sets actually seen
+/// (real archives: one), matching 7zz's own per-process key cache.
+#[cfg(feature = "aes")]
+type KdfCache = std::sync::Mutex<std::collections::HashMap<(u8, Vec<u8>, String), [u8; 32]>>;
+
+#[cfg(feature = "aes")]
+fn cached_derive_key(password: &str, salt: &[u8], num_cycles_power: u8) -> [u8; 32] {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<KdfCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().expect("kdf cache poisoned");
+    *map.entry((num_cycles_power, salt.to_vec(), password.to_string()))
+        .or_insert_with(|| lockzippy::decrypt::derive_key(password, salt, num_cycles_power))
+}
+
+/// 16 bytes of OS entropy for the folder IV (`lockzippy::encrypt::random_iv`
+/// is private; this is the same `getrandom` call it makes).
+#[cfg(feature = "aes")]
+fn random_iv_16() -> SevenZippyResult<[u8; 16]> {
+    let mut iv = [0u8; 16];
+    getrandom::getrandom(&mut iv).map_err(|e| {
+        SevenZippyError::Io(std::io::Error::other(format!(
+            "failed to generate random IV: {e}"
+        )))
+    })?;
+    Ok(iv)
+}
+
 /// Is this folder coder the AES-256 + SHA-256 coder (`[0x06,0xF1,0x07,0x01]`)?
 #[cfg(feature = "aes")]
 pub(crate) fn is_aes_coder(coder: &CoderMeta) -> bool {
@@ -117,7 +152,8 @@ impl crate::pipeline::Coder for AesDecryptCoder {
                 aes_props.num_cycles_power
             )));
         }
-        let mut decrypted = lockzippy::decrypt::decrypt_7z(packed, &self.props, &self.password)
+        let key = cached_derive_key(&self.password, &aes_props.salt, aes_props.num_cycles_power);
+        let mut decrypted = lockzippy::decrypt::decrypt_aes256_cbc(packed, &key, &aes_props.iv)
             .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
         let declared = unpacked_size as usize;
         if decrypted.len() < declared {
@@ -129,6 +165,44 @@ impl crate::pipeline::Coder for AesDecryptCoder {
         // Everything past the declared length is the CBC block padding.
         decrypted.truncate(declared);
         Ok(decrypted)
+    }
+
+    fn decode_owned(&self, packed: Vec<u8>, unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        // The cached-KDF + in-place decrypt route: the caller owns the
+        // ciphertext buffer (the bond-graph walk hands the sole-consumer
+        // stream over), so the decrypt lands in it directly — no fresh
+        // output allocation, no per-folder KDF. Byte-identical to
+        // [`Coder::decode`]: the same key bytes, the same CBC treatment, the
+        // same declared-size truncation. Ordering matters: the KDF-band
+        // rejection (the DoS gate) fires before any shape checks, exactly as
+        // in [`Coder::decode`].
+        let aes_props = lockzippy::decrypt::AesProperties::parse(&self.props)
+            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+        if aes_props.num_cycles_power > 24 {
+            return Err(SevenZippyError::invalid_argument(format!(
+                "AES props num_cycles_power {} beyond the supported band (<= 24; 7zz rejects E_NOTIMPL)",
+                aes_props.num_cycles_power
+            )));
+        }
+        let mut buf = packed;
+        if !buf.len().is_multiple_of(16) {
+            return Err(SevenZippyError::truncated(format!(
+                "AES ciphertext length {} is not a CBC block multiple",
+                buf.len()
+            )));
+        }
+        let key = cached_derive_key(&self.password, &aes_props.salt, aes_props.num_cycles_power);
+        lockzippy::decrypt::decrypt_aes256_cbc_in_place(&mut buf, &key, &aes_props.iv)
+            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+        let declared = unpacked_size as usize;
+        if buf.len() < declared {
+            return Err(SevenZippyError::invalid_header(format!(
+                "AES stream decrypts to {} bytes, header declares {unpacked_size}",
+                buf.len()
+            )));
+        }
+        buf.truncate(declared);
+        Ok(buf)
     }
 
     fn encode(&self, _unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
@@ -227,17 +301,45 @@ pub fn encode_aes_folder_with_coder(
         use crate::pipeline::Coder;
 
         // Step 1: LZMA2 compress.
-        let compressed = lzma2.encode(plaintext)?;
+        let mut compressed = lzma2.encode(plaintext)?;
         let lzma2_props = lzma2.properties();
         let lzma2_compressed_size = compressed.len() as u64;
 
-        // Step 2: AES-256-CBC encrypt (with random IV, NumCyclesPower=19).
-        let enc_result = lockzippy::encrypt::encrypt_7z(&compressed, password)
-            .map_err(|e| crate::error::SevenZippyError::Coder(Box::new(e)))?;
+        // Step 2: AES-256-CBC encrypt (random IV; NumCyclesPower = 19, the
+        // 7z format default lockzippy's encode ships) — on the folded hot
+        // path: the LZMA2 output buffer is owned here, `encrypt_padded_in_place`
+        // zero-pads the tail and encrypts in place, so the route allocates no
+        // second stream and runs the near-cycle-bound OpenSSL-shape loop
+        // (study/confidence-audit-lockzippy.md grid3: 1.406–1.415 GB/s vs the
+        // shipped Vec path's 0.956–0.975). Ciphertext bytes are bit-identical
+        // to the shipped API for the same (key, iv) — the lockzippy hot tests
+        // pin it (NIST F.2.5 + odd lengths); the props blob here replicates
+        // `lockzippy::encrypt`'s `build_props` byte-for-byte.
+        const AES_NUM_CYCLES_POWER_DEFAULT: u8 = 19; // lockzippy::encrypt's shipper default
+        let iv = random_iv_16()?;
+        let key = cached_derive_key(password, &[], AES_NUM_CYCLES_POWER_DEFAULT);
+        // Zero-pad the tail to the CBC block edge first (`encrypt_7z`'s
+        // shipped encrypt_aes256_cbc pads with zeros — the 7z convention);
+        // then encrypt the whole padded buffer in place.
+        let compressed_len = compressed.len();
+        let padded_len = compressed_len.div_ceil(16) * 16;
+        compressed.resize(padded_len, 0);
+        let mut ciphertext = compressed;
+        lockzippy::encrypt::encrypt_aes256_cbc_in_place_hot(
+            &mut ciphertext,
+            compressed_len,
+            &key,
+            &iv,
+        )
+        .map_err(|e| crate::error::SevenZippyError::Coder(Box::new(e)))?;
+        let mut aes_props = Vec::with_capacity(2 + iv.len());
+        aes_props.push(AES_NUM_CYCLES_POWER_DEFAULT | 0x40); // has_iv=1, has_salt=0
+        aes_props.push(0x0F); // ivSize = 0x0F + 1 = 16
+        aes_props.extend_from_slice(&iv);
 
         Ok(AesFolderEncodeResult {
-            ciphertext: enc_result.ciphertext,
-            aes_props: enc_result.props,
+            ciphertext,
+            aes_props,
             lzma2_props,
             unpacked_size: plaintext.len() as u64,
             lzma2_compressed_size,
@@ -278,10 +380,19 @@ pub fn decode_aes_folder(
         ));
     }
 
-    // Step 1: AES-256-CBC decrypt.
+    // Step 1: AES-256-CBC decrypt (cached KDF — see `cached_derive_key`).
     // folder.coders[0] = AES; its properties contain NumCyclesPower + IV.
     let aes_coder = &folder.coders[0];
-    let decrypted = lockzippy::decrypt::decrypt_7z(packed, &aes_coder.properties, password)
+    let aes_props = lockzippy::decrypt::AesProperties::parse(&aes_coder.properties)
+        .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+    if aes_props.num_cycles_power > 24 {
+        return Err(SevenZippyError::invalid_argument(format!(
+            "AES props num_cycles_power {} beyond the supported band (<= 24; 7zz rejects E_NOTIMPL)",
+            aes_props.num_cycles_power
+        )));
+    }
+    let key = cached_derive_key(password, &aes_props.salt, aes_props.num_cycles_power);
+    let decrypted = lockzippy::decrypt::decrypt_aes256_cbc(packed, &key, &aes_props.iv)
         .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
 
     // Step 2: LZMA2 decompress.
