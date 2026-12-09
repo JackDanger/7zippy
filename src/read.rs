@@ -263,11 +263,17 @@ impl<'a> ArchiveReader<'a> {
 
     /// [`extract_all`](Self::extract_all) fanned out over `threads` workers
     /// (one decode job per folder, results reassembled in file order).
+    /// The knob `7ZIPPY_BLOCK_DECODE` routes multi-block LZMA2 folders
+    /// through the dict-reset block fan-out instead (see
+    /// `extract_all_grouped_block_schedule`).
     pub fn extract_all_parallel_with_threads(
         &self,
         threads: usize,
     ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
-        self.extract_all_grouped(None, threads)
+        match pipeline::lzma2::block_decode_enabled() {
+            true => self.extract_all_grouped_block_schedule(None, threads),
+            false => self.extract_all_grouped(None, threads),
+        }
     }
 
     /// [`extract_all`](Self::extract_all) with the password routed through
@@ -281,14 +287,19 @@ impl<'a> ArchiveReader<'a> {
     }
 
     /// [`extract_all_with_password`](Self::extract_all_with_password) fanned
-    /// out over `threads` workers.
+    /// out over `threads` workers; the `7ZIPPY_BLOCK_DECODE` knob applies
+    /// only to plain-folder archives (password runs keep the folder route,
+    /// the AES decrypt rides the chain walk inside each folder decode).
     #[cfg(feature = "aes")]
     pub fn extract_all_parallel_with_password_and_threads(
         &self,
         password: &str,
         threads: usize,
     ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
-        self.extract_all_grouped(Some(password), threads)
+        match pipeline::lzma2::block_decode_enabled() {
+            true => self.extract_all_grouped_block_schedule(Some(password), threads),
+            false => self.extract_all_grouped(Some(password), threads),
+        }
     }
 
     /// Grouped whole-archive extraction core: files are folded into one
@@ -477,6 +488,337 @@ impl<'a> ArchiveReader<'a> {
                 }
             }
         }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        if let Some(window) = t_join {
+            eprintln!(
+                "[extract] {} job(s) over {} worker(s): spawn+decode+join {:.2} ms",
+                jobs.len(),
+                workers,
+                window.as_secs_f64() * 1e3,
+            );
+        }
+
+        let mut out = Vec::with_capacity(file_count);
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Some(pair) => out.push(pair),
+                None => out.push((
+                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    Vec::new(),
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The block-granular alternate schedule (knob `7ZIPPY_BLOCK_DECODE`).
+    /// Byte-for-byte the folder route's output: one decode job per folder,
+    /// but a single-coder LZMA2 folder whose stream decomposes into ≥2
+    /// dict-reset blocks is cut at the block boundaries (`0xE0`/`0x01`
+    /// controls — each block restarts the dict, the window position and
+    /// the probabilities from its own first chunk, so block decode is
+    /// independent by format) and its block jobs join the same flat worker
+    /// pool as every other job, largest-output-first.
+    ///
+    /// Folder-level codec routes (chains, AES, BCJ2, unsupported props)
+    /// keep the exact [`extract_all_grouped`] semantics; only the LZMA2
+    /// chunk stage's scheduling changes. Errors are the same classes the
+    /// folder route produces (LZMA2 truncation/props etc.), surfaced from
+    /// whichever block decoded them.
+    pub(crate) fn extract_all_grouped_block_schedule(
+        &self,
+        password: Option<&str>,
+        threads: usize,
+    ) -> SevenZippyResult<Vec<(String, Vec<u8>)>> {
+        let file_count = self.archive.file_count();
+        if file_count == 0 {
+            return Ok(Vec::new());
+        }
+        let ms =
+            self.archive.header.main_streams.as_ref().ok_or_else(|| {
+                SevenZippyError::invalid_header("archive has no main-streams info")
+            })?;
+        let slots = self.archive.header.file_substream_slots()?;
+        let debug = debug_extract();
+
+        // ── plan: one entry per folder; the plan cuts a folder into its
+        // dict-reset block jobs when the LZMA2 stream decomposes wide.
+        struct FolderPlan<'b> {
+            folder_idx: usize,
+            /// `(file idx, offset, size)` per member file (grouped order).
+            members: Vec<(usize, u64, u64)>,
+            /// Per unbound input stream: packed bytes (1 slice for a
+            /// single-coder LZMA2 folder).
+            packed: Vec<&'b [u8]>,
+            /// LZMA2 props byte for the block route (`Some` iff cut).
+            props_byte: Option<u8>,
+            /// Dict-reset block spans inside `packed[0]`, `None` = whole.
+            blocks: Option<Vec<pipeline::lzma2::Lzma2BlockSpan>>,
+        }
+
+        let mut plans: Vec<FolderPlan> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let (folder_idx, offset) = ms.folder_offset_for_substream(*slot)?;
+            let size = ms.substream_size(*slot)?;
+            match plans.last_mut() {
+                Some(plan) if plan.folder_idx == folder_idx => {
+                    plan.members.push((idx, offset, size));
+                }
+                _ => plans.push(FolderPlan {
+                    folder_idx,
+                    members: vec![(idx, offset, size)],
+                    packed: Vec::new(),
+                    props_byte: None,
+                    blocks: None,
+                }),
+            }
+        }
+        for plan in &mut plans {
+            let folder = &ms.folders[plan.folder_idx];
+            let refs = self.packed_slices_for_folder(folder, ms)?;
+            plan.packed = refs;
+            let eligible = password.is_none()
+                && folder.coders.len() == 1
+                && folder.bonds.is_empty()
+                && folder.coders[0].method_id == container::MethodId::lzma2()
+                && plan.packed.len() == 1
+                && folder.coders[0].properties.len() == 1;
+            if eligible {
+                let packed = plan.packed[0];
+                let unpack_size = folder.unpack_sizes.first().copied().unwrap_or(0) as usize;
+                plan.props_byte = Some(folder.coders[0].properties[0]);
+                if let Some(runs) =
+                    pipeline::lzma2::scan_lzma2_dict_reset_blocks(packed, unpack_size)
+                {
+                    if runs.len() >= 2 {
+                        plan.blocks = Some(runs);
+                    }
+                }
+            }
+        }
+
+        // ── flat job list: one job per block span of a cut folder, one per
+        // whole folder otherwise; claims go out largest-output-first.
+        enum Job {
+            Blocks { plan: usize, run: usize },
+            Whole { plan: usize },
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        for (pi, plan) in plans.iter().enumerate() {
+            match &plan.blocks {
+                Some(runs) => {
+                    for ri in 0..runs.len() {
+                        jobs.push(Job::Blocks { plan: pi, run: ri });
+                    }
+                }
+                None => jobs.push(Job::Whole { plan: pi }),
+            }
+        }
+
+        type JobOutcome = Result<(usize, Option<usize>, Vec<u8>), (usize, SevenZippyError)>;
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let claim_order: Vec<usize> = {
+            let est = |j: &Job| -> usize {
+                match j {
+                    Job::Blocks { plan, run } => {
+                        let runs = plans[*plan].blocks.as_ref().expect("cut plan");
+                        runs[*run].out_len
+                    }
+                    Job::Whole { plan } => {
+                        plans[*plan].members.iter().map(|&(_, _, s)| s).sum::<u64>() as usize
+                    }
+                }
+            };
+            let mut order: Vec<usize> = (0..jobs.len()).collect();
+            order.sort_by_key(|&j| std::cmp::Reverse(est(&jobs[j])));
+            order
+        };
+
+        #[cfg(test)]
+        let parent_in_window = crate::pipeline::decode_tap::in_window();
+
+        let t_spawn = debug.then(Instant::now);
+        let workers = threads.max(1).min(jobs.len().max(1));
+        let chunks: Vec<Vec<JobOutcome>> = std::thread::scope(|scope| {
+            let next_job = &next_job;
+            let jobs = &jobs;
+            let claim_order = &claim_order;
+            let plans = &plans;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(move || {
+                    #[cfg(test)]
+                    crate::pipeline::decode_tap::worker_adopts_parent_in_window(parent_in_window);
+                    let mut done: Vec<JobOutcome> = Vec::new();
+                    loop {
+                        let claim = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = claim_order.get(claim) else {
+                            break;
+                        };
+                        match &jobs[*job] {
+                            Job::Blocks { plan, run } => {
+                                let pidx = *plan;
+                                let plan = &plans[pidx];
+                                let r = &plan.blocks.as_ref().expect("cut plan")[*run];
+                                let packed = plan.packed[0];
+                                let span = &packed[r.packed_start..r.packed_end];
+                                let t_block = debug.then(Instant::now);
+                                match pipeline::lzma2::decode_lzma2_block(
+                                    span,
+                                    plan.props_byte.expect("cut plan carries props"),
+                                    r.out_len,
+                                ) {
+                                    Ok(bytes) => {
+                                        if let Some(t) = t_block {
+                                            eprintln!(
+                                                "[extract] folder {} block {} \
+                                                 ({} MB unpack): decode {:.2} ms",
+                                                plan.folder_idx,
+                                                run,
+                                                r.out_len / (1 << 20),
+                                                t.elapsed().as_secs_f64() * 1e3,
+                                            );
+                                        }
+                                        done.push(Ok((pidx, Some(*run), bytes)));
+                                    }
+                                    Err(err) => {
+                                        let first = plan.members.first().map_or(0, |m| m.0);
+                                        done.push(Err((first, err)));
+                                    }
+                                }
+                            }
+                            Job::Whole { plan } => {
+                                let pidx = *plan;
+                                let plan = &plans[pidx];
+                                let folder = &ms.folders[plan.folder_idx];
+                                let first_err = plan.members.first().map_or(0, |m| m.0);
+                                let t_whole = debug.then(Instant::now);
+                                match decode_folder_route(folder, &plan.packed, password) {
+                                    Ok(bytes) => {
+                                        if let Some(t) = t_whole {
+                                            eprintln!(
+                                                "[extract] folder {} ({} MB packed): \
+                                                 decode {:.2} ms",
+                                                plan.folder_idx,
+                                                plan.packed.iter().map(|p| p.len()).sum::<usize>()
+                                                    / (1 << 20),
+                                                t.elapsed().as_secs_f64() * 1e3,
+                                            );
+                                        }
+                                        done.push(Ok((pidx, None, bytes)));
+                                    }
+                                    Err(err) => {
+                                        done.push(Err((first_err, err)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    done
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|panicked| {
+                        panic!("decode thread crashed: {panicked:?}");
+                    })
+                })
+                .collect()
+        });
+        let t_join = t_spawn.map(|t| t.elapsed());
+
+        // ── assemble: block runs concat in run order (output byte order);
+        // whole jobs hand their buffer over. Member slicing is the grouped
+        // route's logic verbatim.
+        let mut run_parts: Vec<Vec<Option<Vec<u8>>>> = plans
+            .iter()
+            .map(|plan| {
+                plan.blocks
+                    .as_ref()
+                    .map_or(Vec::new(), |runs| vec![None; runs.len()])
+            })
+            .collect();
+        let mut whole_parts: Vec<Option<Vec<u8>>> = (0..plans.len()).map(|_| None).collect();
+        let mut first_err: Option<(usize, SevenZippyError)> = None;
+        for worker_out in chunks {
+            for outcome in worker_out {
+                match outcome {
+                    Ok((plan, Some(run), bytes)) => run_parts[plan][run] = Some(bytes),
+                    Ok((plan, None, bytes)) => {
+                        whole_parts[plan] = Some(bytes);
+                    }
+                    Err((order, err)) => {
+                        if first_err.as_ref().is_none_or(|(first, _)| order < *first) {
+                            first_err = Some((order, err));
+                        }
+                    }
+                }
+            }
+        }
+        let mut folder_out: Vec<Vec<u8>> = Vec::with_capacity(plans.len());
+        for (pi, plan) in plans.iter().enumerate() {
+            match &plan.blocks {
+                Some(runs) => {
+                    let mut out = Vec::with_capacity(
+                        plan.members.iter().map(|&(_, _, s)| s).sum::<u64>() as usize,
+                    );
+                    for (ri, r) in runs.iter().enumerate() {
+                        assert_eq!(r.out_start, out.len(), "block runs out of order");
+                        let buf = run_parts[pi][ri]
+                            .as_ref()
+                            .expect("cut plan missing block decode");
+                        assert_eq!(buf.len(), r.out_len, "block decode length");
+                        out.extend_from_slice(buf);
+                    }
+                    #[cfg(test)]
+                    crate::pipeline::decode_tap::bump();
+                    folder_out.push(out);
+                }
+                None => {
+                    folder_out.push(whole_parts[pi].clone().expect("whole job missing decode"));
+                }
+            }
+        }
+
+        let mut slots: Vec<Option<(String, Vec<u8>)>> = (0..file_count).map(|_| None).collect();
+        for (pi, plan) in plans.iter().enumerate() {
+            let decoded = &folder_out[pi];
+            if plan.members.len() == 1 {
+                let &(idx, offset, size) = &plan.members[0];
+                let end = offset.checked_add(size).map_or(usize::MAX, |v| v as usize);
+                if offset == 0 && decoded.len() == end {
+                    slots[idx] = Some((
+                        self.archive.file_name(idx).unwrap_or("").to_string(),
+                        std::mem::take(folder_out.get_mut(pi).unwrap()),
+                    ));
+                    continue;
+                }
+            }
+            for &(idx, offset, size) in &plan.members {
+                let end = offset
+                    .checked_add(size)
+                    .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?
+                    as usize;
+                if decoded.len() < end {
+                    return Err(SevenZippyError::truncated(format!(
+                        "folder {} decoded to {} bytes but sub-stream {} needs \
+                         bytes {offset}..{end}",
+                        plan.folder_idx,
+                        decoded.len(),
+                        idx,
+                    )));
+                }
+                slots[idx] = Some((
+                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    decoded[offset as usize..end].to_vec(),
+                ));
+            }
+        }
+
         if let Some((_, err)) = first_err {
             return Err(err);
         }
@@ -722,6 +1064,71 @@ mod tests {
                 pipeline::decode_tap::count_scoped(),
                 1,
                 "parallel fan-out: one folder decode for all member files"
+            );
+        });
+    }
+
+    // ── Block-granular alternate schedule (7ZIPPY_BLOCK_DECODE) ───────────
+
+    /// The block route is byte-identical to the grouped folder route on
+    /// every shape in the committed fixture set: solid bundles, single-file
+    /// LZMA2 archives, Copy-only folders (never cut — the schedule's
+    /// eligibility requires a single-coder LZMA2 folder), and the AES
+    /// chain fixture through the password route.
+    #[test]
+    fn block_schedule_matches_folder_route_on_fixtures() {
+        for name in ["solid_multi_lzma2.7z", "lzma2_default.7z", "copy_only.7z"] {
+            let path = fixture_path(name);
+            let bytes =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("could not read {name}: {e}"));
+            let archive = Archive::from_vec(bytes).unwrap();
+            let grouped = archive
+                .reader()
+                .extract_all_grouped(None, 4)
+                .unwrap_or_else(|e| panic!("{name}: grouped route failed: {e}"));
+            let blocks = archive
+                .reader()
+                .extract_all_grouped_block_schedule(None, 4)
+                .unwrap_or_else(|e| panic!("{name}: block route failed: {e}"));
+            assert_eq!(grouped, blocks, "{name}: routes diverge");
+        }
+    }
+
+    /// Same identity gate over the AES encrypted folder route (the password
+    /// run keeps whole-folder decrypt semantics in both routes).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn block_schedule_matches_folder_route_on_aes_fixture() {
+        let path = fixture_path("bcj_lzma2_aes.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+        let grouped = archive
+            .reader()
+            .extract_all_grouped(Some("bcj-chain-2026"), 4)
+            .unwrap();
+        let blocks = archive
+            .reader()
+            .extract_all_grouped_block_schedule(Some("bcj-chain-2026"), 4)
+            .unwrap();
+        assert_eq!(grouped, blocks, "AES fixture: routes diverge");
+    }
+
+    /// The block route counts one decode per cut folder, matching the
+    /// grouped route's folder decode bookkeeping.
+    #[test]
+    fn block_schedule_counts_folder_decodes_exactly() {
+        let path = fixture_path("solid_multi_lzma2.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+        pipeline::decode_tap::scoped(|| {
+            archive
+                .reader()
+                .extract_all_grouped_block_schedule(None, 4)
+                .unwrap();
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                1,
+                "block schedule: one folder decode for all member files"
             );
         });
     }
