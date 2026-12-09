@@ -1,0 +1,359 @@
+//! Layer 8 — adversarial shape guarantees. The implementation-specific
+//! folder shapes that the 7z format keeps consistent and that must never
+//! decode into silently-wrong bytes:
+//!
+//! - BCJ coder props law: 0 or 4 bytes, and a NONZERO start offset the
+//!   reader must actually apply,
+//! - BCJ2 four-stream folders with option tails (the coder record's branch
+//!   start-offset blob): a non-empty tail is rejected shaped, never
+//!   decoded around; the committed fixture pins 7zz's empty-tail shape,
+//! - empty-folder/empty-file entries commuting through list + extract,
+//! - AES over a solid chain folder written by `7zz` (`-ms=on -mx≥5 -p…`:
+//!   the auto-inserted BCJ→LZMA2 chain under the AES coder).
+//!
+//! 7zz-backed rows gate on [`require_7zz!`]; the container-level rows run
+//! everywhere. Fixture provenance lives in `corpora/fixtures/archives/README.md`.
+
+use crate::container::{Bond, Coder as CoderMeta, Folder, MethodId};
+use crate::pipeline::bcj::BcjArch;
+use crate::pipeline::lzma2::Lzma2Coder;
+use crate::pipeline::Coder;
+use crate::{Archive, ArchiveBuilder};
+
+use super::fixtures;
+use super::oracle::{require_7zz, seven_zz_path};
+
+#[cfg(feature = "bcj")]
+/// Fold a two-coder one-bond chain folder (arm filter under LZMA2) with
+/// EXPLICIT filter-properties bytes, encoding the filter leg at an explicit
+/// start offset. This owns the filter record's blob by hand so the reader
+/// side of the props law is exactly what moves.
+fn chain_archive(
+    filter_props: Vec<u8>,
+    start: u32,
+    payload: &[u8],
+) -> crate::error::SevenZippyResult<Vec<u8>> {
+    let filtered = jumpzippy::arm::encode(payload, u64::from(start));
+    let compressor = Lzma2Coder::with_dict_size(1 << 16);
+    let packed = compressor.encode(&filtered)?;
+
+    let folder = Folder {
+        coders: vec![
+            CoderMeta {
+                method_id: compressor.method_id(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: compressor.properties(),
+            },
+            CoderMeta {
+                method_id: BcjArch::Arm.method_id(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: filter_props,
+            },
+        ],
+        bonds: vec![Bond {
+            in_index: 1,
+            out_index: 0,
+        }],
+        packed_stream_indices: vec![0],
+        unpack_sizes: vec![filtered.len() as u64, payload.len() as u64],
+        unpack_crc: None,
+    };
+    let mut b = ArchiveBuilder::new();
+    b.add_encoded_file("f.bin", vec![packed], folder, 0);
+    b.build()
+}
+
+/// The props law: the BCJ coder record's blob is 0 or 4 bytes. A 2-byte
+/// (or 16-byte) lie must be rejected with a clean, shape-named error at
+/// decode — never decoded around.
+#[cfg(feature = "bcj")]
+#[test]
+fn bcj_props_length_law_rejects_lies() {
+    let payload = fixtures::ascii_paragraph(2048);
+
+    // 2-byte lie: container builds and parses fine; the decode row is where
+    // the shape must be rejected. Shape-named rejection, never wrong bytes.
+    let bytes = chain_archive(vec![0xAA, 0x55], 0, &payload).expect("container builds");
+    let err = Archive::parse(&bytes)
+        .expect("container parses")
+        .reader()
+        .extract_all()
+        .expect_err("2-byte BCJ props must not decode");
+    assert!(
+        format!("{err}").contains("BCJ properties"),
+        "expected a shape-named props rejection, got: {err}"
+    );
+
+    // 16-byte lie (all zeros): same law, different magnitude.
+    let bytes = chain_archive(vec![0u8; 16], 0, &payload).expect("container builds");
+    let err = Archive::parse(&bytes)
+        .expect("container parses")
+        .reader()
+        .extract_all()
+        .expect_err("16-byte BCJ props must not decode");
+    assert!(
+        format!("{err}").contains("BCJ properties"),
+        "expected a shape-named props rejection, got: {err}"
+    );
+}
+
+/// A NONZERO BCJ start offset (the exact case the props law exists for) is
+/// applied by the reader: the archive filtered at pc=4 decodes back to the
+/// payload byte-exact.
+#[cfg(feature = "bcj")]
+#[test]
+fn bcj_start_offset_props_are_applied() {
+    let payload = fixtures::ascii_paragraph(2048);
+    let bytes = chain_archive(vec![4, 0, 0, 0], 4, &payload).expect("container builds");
+    let out = Archive::parse(&bytes)
+        .expect("container parses")
+        .reader()
+        .extract_all()
+        .expect("decode with start_pos=4");
+    assert_eq!(
+        out[0].1, payload,
+        "nonzero BCJ start offset must ride the decode"
+    );
+}
+
+/// The committed BCJ2 fixture (written by the census's 7zz 23.01) carries an
+/// EMPTY properties blob on the BCJ2 coder record — the shape whose branch
+/// start offsets all default to 0. Pin it: if a 7z side consumer grafts a
+/// nonempty tail, this row changes, not the reader's honesty.
+#[cfg(feature = "bcj2")]
+#[test]
+fn bcj2_committed_fixture_has_empty_props() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpora/fixtures/archives/bcj2_lzma.7z");
+    let bytes = std::fs::read(&path).expect("committed bcj2_lzma.7z fixture must be present");
+    let archive = Archive::parse(&bytes).expect("fixture parses");
+    let folders = archive
+        .header()
+        .main_streams
+        .as_ref()
+        .expect("main streams")
+        .folders
+        .clone();
+    assert_eq!(folders.len(), 1);
+    let bcj2_coder = &folders[0].coders[1];
+    assert_eq!(bcj2_coder.method_id, MethodId::bcj2());
+    assert!(
+        bcj2_coder.properties.is_empty(),
+        "7zz writes an empty BCJ2 props blob; if this changes, revisit the option-tail gate"
+    );
+}
+
+/// A BCJ2 folder whose BCJ2 coder record carries a NON-EMPTY properties
+/// blob (the option-tail shape: four branch start offsets) must be rejected
+/// with a clean, shape-named error — never silently decoded with the
+/// offsets ignored, which would fabricate wrong branch conversions.
+#[cfg(feature = "bcj2")]
+#[test]
+fn bcj2_option_tail_is_rejected_cleanly() {
+    let payload = jumpzippy::x86::encode(&fixtures::random(0xABCD8, 4096), 0);
+    // Start from a legit BCJ2 folder, then graft the option tail into the
+    // BCJ2 coder record before the container is written.
+    let (packed_streams, mut folder) =
+        crate::pipeline::encode_bcj2_folder(&payload).expect("bcj2 encode");
+    folder.coders[1].properties = vec![0u8; 20];
+    let mut b = ArchiveBuilder::new();
+    b.add_encoded_file("f.bin", packed_streams, folder, 0);
+    let archive_bytes = b.build().expect("container builds with the tail present");
+
+    let archive = Archive::parse(&archive_bytes).expect("container parses");
+    let err = archive
+        .reader()
+        .extract(0)
+        .expect_err("option tail must not decode silently");
+    assert!(
+        format!("{err}").contains("branch start offsets"),
+        "expected the shape-named BCJ2 option-tail rejection, got: {err}"
+    );
+}
+
+/// An AES coder record whose props blob carries an OUT-OF-BAND
+/// `num_cycles_power` (> 24; the 7z format's supported KDF band, where 7zz
+/// itself rejects `E_NOTIMPL`) must be rejected with a clean, shape-named
+/// error before the KDF runs — never decoded into a 2^cycles-rounds CPU
+/// burn (finding L3, `study/adversarial-gates.md`).
+#[cfg(feature = "aes")]
+#[test]
+fn aes_kdf_cycles_out_of_band_is_rejected_cleanly() {
+    use crate::container::Bond;
+
+    let payload = vec![0x41u8; 256];
+    // A real LZMA2 inner encode, then an AES coder record with a crafted
+    // cycles-51 props blob riding the standard has-iv shape.
+    let (packed_inner, inner_folder) = crate::pipeline::encode_single_coder_folder(
+        &crate::pipeline::lzma2::Lzma2Coder::with_dict_size(1 << 16),
+        &payload,
+    )
+    .expect("lzma2 encode");
+    let iv = [0x33u8; 16];
+    let mut props = vec![51u8 | 0x40, 0x0F];
+    props.extend_from_slice(&iv);
+
+    let folder = Folder {
+        coders: vec![
+            CoderMeta {
+                method_id: MethodId::aes_sha256(),
+                num_in_streams: 1,
+                num_out_streams: 1,
+                properties: props,
+            },
+            inner_folder.coders[0].clone(),
+        ],
+        bonds: vec![Bond {
+            in_index: 1,
+            out_index: 0,
+        }],
+        packed_stream_indices: vec![0],
+        unpack_sizes: vec![256, 256],
+        unpack_crc: None,
+    };
+    let mut b = ArchiveBuilder::new();
+    b.add_encoded_file("f.bin", vec![packed_inner], folder, 0);
+    let bytes = b.build().expect("container builds");
+
+    let archive = Archive::parse(&bytes).expect("container parses");
+    let err = archive
+        .reader()
+        .extract_with_password(0, "pw")
+        .expect_err("out-of-band KDF cycles must not decode");
+    assert!(
+        format!("{err}").contains("num_cycles_power"),
+        "expected the shape-named KDF band rejection (and NOT a 2^51-round CPU burn), got: {err}"
+    );
+}
+
+/// `7zz a -t7z parent/` archives the tree INCLUDING empty directories. The
+/// reader must list both directories and extract them as directories, with
+/// the byte payload intact.
+#[test]
+fn we_read_seven_zips_empty_directory_archive() {
+    require_7zz!();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("parent");
+    let child = root.join("empty_child");
+    std::fs::create_dir_all(&child).expect("mkdir");
+    std::fs::write(root.join("alpha.txt"), b"alpha\n").expect("write");
+
+    let archive_path = tmp.path().join("empty-dir.7z");
+    let out = std::process::Command::new(seven_zz_path().unwrap())
+        .arg("a")
+        .arg("-t7z")
+        .arg(&archive_path)
+        .arg(&root)
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .expect("spawn 7zz");
+    assert!(
+        out.status.success(),
+        "7zz a failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bytes = std::fs::read(&archive_path).expect("read archive");
+    let archive = Archive::parse(&bytes).expect("parse");
+    let names: Vec<String> = (0..archive.file_count())
+        .map(|i| archive.file_name(i).unwrap().to_string())
+        .collect();
+    assert!(
+        names.contains(&"parent/empty_child".to_string()),
+        "the empty directory must be listed, got {names:?}"
+    );
+    let extracted = archive.reader().extract_all().expect("extract");
+    assert!(
+        extracted
+            .iter()
+            .any(|(n, b)| n == "parent/empty_child" && b.is_empty()),
+        "an empty directory must ride the extraction as an empty stream"
+    );
+    assert!(
+        extracted
+            .iter()
+            .any(|(n, b)| n == "parent/alpha.txt" && b == b"alpha\n"),
+        "the file must extract byte-exact"
+    );
+}
+
+/// `7zz a -t7z -m0=lzma2 -mx=5 -ms=on -p<PW>` over several members produces
+/// ONE solid folder — the auto-inserted compression chain under the AES
+/// coder (fixture `bcj_lzma2_aes.7z`'s shape, solid variant). The reader
+/// must decode every member with the password byte-exact, and reject a
+/// wrong password as a clean error.
+#[cfg(feature = "aes")]
+#[test]
+fn we_read_seven_zips_solid_aes_chain_archive() {
+    require_7zz!();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("multi");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let members: Vec<(&str, Vec<u8>)> = vec![
+        ("f1.txt", b"the solid AES chain shape guarantee\n".to_vec()),
+        ("f2.txt", fixtures::ascii_paragraph(1024)),
+        ("f3.bin", fixtures::mixed(0x5EED_F00D, 4096)),
+    ];
+    for (name, bytes) in &members {
+        std::fs::write(dir.join(name), bytes).expect("write member");
+    }
+
+    let archive_path = tmp.path().join("solid-aes.7z");
+    let out = std::process::Command::new(seven_zz_path().unwrap())
+        .arg("a")
+        .arg("-t7z")
+        .arg("-m0=lzma2:16")
+        .arg("-mx=5")
+        .arg("-ms=on")
+        .arg("-pboundary-shape-2026")
+        .arg(&archive_path)
+        .arg(&dir)
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .expect("spawn 7zz");
+    assert!(
+        out.status.success(),
+        "7zz a failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bytes = std::fs::read(&archive_path).expect("read archive");
+    let archive = Archive::parse(&bytes).expect("parse");
+    let ms = archive.header().main_streams.as_ref().expect("streams");
+    assert_eq!(ms.folders.len(), 1, "solid: one folder");
+    assert_eq!(
+        ms.num_unpack_streams,
+        vec![3],
+        "three members in the folder"
+    );
+    assert!(
+        ms.folders[0]
+            .coders
+            .iter()
+            .any(|c| c.method_id == MethodId::aes_sha256()),
+        "the folder must carry the AES coder"
+    );
+
+    let extracted = archive
+        .reader()
+        .extract_all_with_password("boundary-shape-2026")
+        .expect("right password decodes the solid AES chain");
+    for (name, data) in &members {
+        let got = extracted.iter().find(|(n, _)| n.ends_with(name));
+        assert_eq!(
+            got.map(|(_, b)| b),
+            Some(data),
+            "{name} byte-exact through the solid AES chain"
+        );
+    }
+
+    assert!(
+        archive
+            .reader()
+            .extract_all_with_password("wrong-password")
+            .is_err(),
+        "wrong password must fail cleanly"
+    );
+}

@@ -1,0 +1,33 @@
+[package]
+name = "sevenzippy-boundary"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Standalone workspace: deterministic adversarial boundary sweeps over the
+# sibling crates' public decode/encode APIs. Rides the same ../../ path deps
+# the fuzz harness uses (anchored at the repo's parent), but this crate is
+# driven by `cargo run`, not cargo-fuzz — it runs the exhaustive sweeps
+# (truncation at every offset, bit-flip batteries, length disagreements) the
+# libFuzzer targets sample randomly.
+[workspace]
+
+# Pinned sibling snapshots (committed HEAD of the live checkouts; see
+# study/adversarial-gates.md for the exact shas/hashes per crate). The live
+# sibling working trees are shared with concurrent agents and move under a
+# run; the sweeps must see one frozen family per receipt.
+[dependencies]
+lazippy = { path = "/tmp/adv-sibs/lazippy" }
+lazippier = { package = "xzippy", path = "/tmp/adv-sibs/lazippier" }
+pippyzippy = { path = "/tmp/adv-sibs/pippyzippy" }
+bzippy2 = { path = "/tmp/adv-sibs/bzippy2" }
+deltazippy = { path = "/tmp/adv-sibs/deltazippy" }
+lockzippy = { path = "/tmp/adv-sibs/lockzippy" }
+jumpzippy = { path = "/tmp/adv-sibs/jumpzippy" }
+gzippy = "1.0"
+# The libbzip2 reference twin for the bzippy2 byte-identity sweep.
+bzip2 = "0.6"
+
+[profile.release]
+# Keep release runs honest about arithmetic overflow too.
+overflow-checks = true

@@ -102,6 +102,21 @@ impl AesDecryptCoder {
 #[cfg(feature = "aes")]
 impl crate::pipeline::Coder for AesDecryptCoder {
     fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        // The KDF cycle band: the 7z format's supported shape is
+        // `num_cycles_power <= 24` (7-Zip's `k_NumCyclesPower_Supported_MAX`,
+        // `7zAes.cpp:278` — `E_NOTIMPL` beyond it). Without this guard a
+        // crafted props blob with out-of-band cycles runs lockzippy's KDF
+        // for 2^cycles rounds —(hours of pure CPU per decode; finding L3 in
+        // study/adversarial-gates.md, quarantined artifact + the layer8 row
+        // pin the rejection).
+        let aes_props = lockzippy::decrypt::AesProperties::parse(&self.props)
+            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+        if aes_props.num_cycles_power > 24 {
+            return Err(SevenZippyError::invalid_argument(format!(
+                "AES props num_cycles_power {} beyond the supported band (<= 24; 7zz rejects E_NOTIMPL)",
+                aes_props.num_cycles_power
+            )));
+        }
         let mut decrypted = lockzippy::decrypt::decrypt_7z(packed, &self.props, &self.password)
             .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
         let declared = unpacked_size as usize;

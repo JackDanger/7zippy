@@ -256,3 +256,49 @@ the output gate, not an error class.
   is covered by `fuzz_decode_chain`'s AES+LZMA2 lane with the
   password-routed `extract_all_with_password` pass (`chain_aes_lzma2_text.bin`,
   PR #66). With that, no ⬜ remains in the `STATUS.md` Fuzz column.
+
+## Fifth probe — the deterministic boundary sweeps (2026-12-09, `study/adversarial-gates`)
+
+`fuzz/boundary/` — a sibling workspace (never built by root) running
+DETERMINISTIC adversarial sweeps over the siblings' public APIs: truncation
+at every offset for tiny fixtures, header/chunk-head/props bit-flips,
+declared-size disagreements, the empty/all-ones corpora, the huge
+no-marker raw LZMA walk, xzippy's four-decoder differential, the
+bzippy2/libbzip2 twin, gzippy serial-vs-parallel, deltazippy in-place,
+lockzippy CBC + every-offset ciphertext truncation, jumpzippy in-place per
+ISA. Run: `cd fuzz/boundary && cargo run -q --` (dev: small shapes,
+panics incl. arithmetic overflow caught per case) and `cargo run
+-q --release --` (all shapes, `overflow-checks = true`). Its
+`--dump-corpus <dir>` writes the candidates in each fuzz target's input
+layout for a bounded replay (`cargo fuzz run <target> <dir> -- -runs=1`).
+
+Two findings, both receipted in `study/adversarial-gates.md`:
+
+- **F/L1 — lazippy sized-decode unbounded walk / allocation abort
+  (blocked-fix, owner lazippy).** The unsized path carries
+  `UNSIZED_OUTPUT_CAP` (lazippy#13); the SIZED path has none: `decode_sized`
+  (`lazippy/src/decode/mod.rs`, `Vec::with_capacity(uncompressed_size +
+  SYMBOL_ROOM)`) sizes straight off the header's declared length, and a
+  20-byte crafted `.lzma` header declaring 2^32+ aborts the process with
+  an uncatchable allocation failure; claims inside overcommit walk the
+  padded range-coder toward the lie for minutes. Quarantined:
+  `fuzz/crashes/lazippy_sized_huge_declared_length_01.bin`
+  (sha256 `15a784ff…fb97`, 20 bytes). The neighborhood fuzz arena masks
+  its declared sizes (`fuzz_lzma_stream` keeps claims ≤ 8 MiB), so the
+  committed targets cannot reach it — reachable through the public
+  `lazippy::decode`.
+- **F/L2 — the same class through the umbrella's raw-LZMA folder
+  (blocked-fix, owner lazippy via the umbrella decode call).** A crafted
+  97-byte `.7z` (one raw-LZMA folder whose folder-metadata unpack size
+  lies 2^34) aborts/alloc-crawls in `Archive::parse` →
+  `reader().extract_all()`. The LZMA2 lane rejects the same lie cleanly
+  ("end marker before the declared size"); the raw-LZMA lane walks.
+  Quarantined:
+  `fuzz/crashes/7z_lzma_folder_claimed_size_01.7z`
+  (sha256 `037d769b…ea249`). Counterexample source: the sweep's
+  header bit-flip battery; reproduction: decode the quarantined inputs
+  through `lazippy::decode::decode` / `Archive::parse`+`extract`.
+
+Both follow the same protocol as the 2026-12-02 row: committed artifacts
+must not vanish with /tmp, receipts in the PR body + here; fixes are a
+lazippy follow-up slice (same shape as lazippy#13's unsized cap).
