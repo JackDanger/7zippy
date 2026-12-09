@@ -154,3 +154,6 @@ Ran through the public API (`tests/layer8_*` + live probes):
   `corpora/fixtures/archives/adversarial/*` (12 fixtures).
 - Gates: layer8 tests run unconditionally (no `7zz` needed); oracle parity is
   re-checked live by `make oracle-check` on oracle-equipped machines/CI.
+- CI on the PR branch (2026-12-09): Test on ubuntu-latest / ubuntu-24.04-arm /
+  macos-latest all pass (the full workspace suite incl. layer3 sibling smoke),
+  plus Build Documentation and Criterion Benchmark — green.
