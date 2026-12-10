@@ -1051,6 +1051,8 @@ fn extract_file_targets(
     let mut targets: Vec<Option<crate::read::ExtractTarget>> =
         (0..files.len()).map(|_| None).collect();
     let mut seen = HashSet::new();
+    // One fd pool per extract run: the shared bound on open member files.
+    let pool = std::sync::Arc::new(crate::read::FdPool::new());
     for (i, slots_at) in slots.iter().enumerate() {
         let Some(_slot) = slots_at else { continue };
         let files_meta = &a.header().files;
@@ -1072,12 +1074,13 @@ fn extract_file_targets(
         if dest.is_dir() {
             std::fs::remove_dir_all(&dest).map_err(SevenZippyError::Io)?;
         }
-        let file = std::fs::File::create(&dest).map_err(SevenZippyError::Io)?;
-        // pwrite extends the file itself — the per-fragment writes land at
-        // their own offsets, so no pre-sizing pass sits in front of decode
-        // (a 256 MB truncate_allocate showed on the x route's wall).
+        // No File::create here: destinations open lazily at their first
+        // write through the shared fd pool (cap 64) — a 2000-member
+        // extract used to hold 2004 open descriptors and die at
+        // `ulimit -n` 1024 while 7zz succeeded.
         targets[i] = Some(crate::read::ExtractTarget::File {
-            file: std::sync::Arc::new(file),
+            dest: dest.clone(),
+            pool: std::sync::Arc::clone(&pool),
             lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         });
     }

@@ -18,11 +18,15 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 /// Pre-create (truncate + size) one member file per stream-carrying entry —
-/// the CLI target pass's shape on a temp dir.
+/// with the fd-pool targets the CLI does not pre-create: these tests pin the
+/// write-at destination semantics of a caller-sized file (the sink API keeps
+/// the caller-owned form; the fd pool is the CLI's lazy-open front end over
+/// the same shape).
 fn file_targets_for(archive: &Archive, dir: &std::path::Path) -> Vec<Option<ExtractTarget>> {
     let ms = archive.header().main_streams.as_ref().expect("streams");
     let slots = archive.header().file_substream_slots().unwrap();
     let mut targets: Vec<Option<ExtractTarget>> = (0..archive.file_count()).map(|_| None).collect();
+    let pool = std::sync::Arc::new(crate::read::FdPool::new());
     for (i, slot) in slots.iter().enumerate() {
         let Some(slot) = slot else { continue };
         if archive.header().files[i].is_dir {
@@ -30,10 +34,15 @@ fn file_targets_for(archive: &Archive, dir: &std::path::Path) -> Vec<Option<Extr
         }
         let size = ms.substream_size(*slot).unwrap();
         let dest = dir.join(format!("m{i:02}"));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         let f = std::fs::File::create(&dest).unwrap();
         f.set_len(size).unwrap();
+        drop(f);
         targets[i] = Some(ExtractTarget::File {
-            file: std::sync::Arc::new(f),
+            dest,
+            pool: std::sync::Arc::clone(&pool),
             lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         });
     }
