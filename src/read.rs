@@ -1163,15 +1163,20 @@ pub(crate) mod mem_probe {
 
 /// Where one file member's extracted bytes land.
 pub(crate) enum ExtractTarget {
-    /// Positional writes into a pre-created member file: each fragment
+    /// Positional writes into a lazily-opened member file: each fragment
     /// writes its own byte span at its member-relative offset (a kernel
-    /// pwrite on unix; no fragment is re-read or concatenated).
+    /// pwrite on unix; no fragment is re-read or concatenated). The fd is
+    /// borrowed per write from the shared [`FdPool`] — one per extract run,
+    /// capped at `FD_POOL_CAP` — so N-member archives hold O(pool) open
+    /// descriptors instead of O(N) (a 2000-member extract used to die with
+    /// EMFILE at `ulimit -n` 1024 while 7zz succeeded).
     File {
-        file: std::sync::Arc<std::fs::File>,
+        dest: std::path::PathBuf,
+        pool: std::sync::Arc<FdPool>,
         /// Guards [seek](std::io::Seek)+write on platforms without positional
         /// writes (concurrent blocks stop fighting over the cursor); unused
         /// on unix where pwrite positions every write itself.
-        #[allow(dead_code)]
+        #[cfg_attr(unix, allow(dead_code))]
         lock: std::sync::Arc<std::sync::Mutex<()>>,
     },
     /// Integrity-test destination: fragment CRCs fold per fragment
@@ -1214,15 +1219,17 @@ impl ExtractTarget {
     fn write_at(&self, pos: u64, data: &[u8]) -> std::io::Result<()> {
         match self {
             #[cfg(unix)]
-            ExtractTarget::File { file, .. } => {
+            ExtractTarget::File { dest, pool, .. } => {
+                let file = pool.get_or_open(dest)?;
                 std::os::unix::fs::FileExt::write_all_at(file.as_ref(), data, pos)
             }
             #[cfg(not(unix))]
-            ExtractTarget::File { file, lock } => {
+            ExtractTarget::File { dest, pool, lock } => {
                 use std::io::{Seek, SeekFrom, Write};
+                let file = pool.get_or_open(dest)?;
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                file.seek(SeekFrom::Start(pos))?;
-                file.write_all(data)
+                file.as_ref().seek(SeekFrom::Start(pos))?;
+                file.as_ref().write_all(data)
             }
             ExtractTarget::Digest(digest) => {
                 let mut acc = digest
@@ -1232,6 +1239,60 @@ impl ExtractTarget {
                 Ok(())
             }
         }
+    }
+}
+
+/// Shared per-extract file-descriptor pool for [`ExtractTarget::File`]:
+/// destination files open at their FIRST write and close on LRU eviction,
+/// so the extract's open-fd count stays `O(cap)` regardless of member count.
+/// Cap 64 covers any realistic parallelism (workers x concurrent blocks) on
+/// the smallest `ulimit -n` 1024 a shared box ships, with the CLI's own
+/// headroom untouched.
+pub(crate) struct FdPool {
+    entries: std::sync::Mutex<
+        std::collections::VecDeque<(std::path::PathBuf, std::sync::Arc<std::fs::File>)>,
+    >,
+}
+
+const FD_POOL_CAP: usize = 64;
+
+impl FdPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    /// Get the open file for `dest`, opening (File::create) on the first
+    /// use and evicting the least-recently-used entry past the cap. A
+    /// concurrently-borrowed `Arc<File>` survives eviction (the write
+    /// holds its clone); the next write to that dest re-opens it.
+    fn get_or_open(
+        &self,
+        dest: &std::path::Path,
+    ) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        // Refresh recency.
+        for (i, (path, file)) in entries.iter().enumerate() {
+            if path == dest {
+                let file = file.clone();
+                let entry = entries.remove(i).expect("i in range");
+                entries.push_back(entry);
+                return Ok(file);
+            }
+        }
+        let file = std::sync::Arc::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dest)?,
+        );
+        while entries.len() >= FD_POOL_CAP {
+            entries.pop_front();
+        }
+        entries.push_back((dest.to_path_buf(), file.clone()));
+        Ok(file)
     }
 }
 

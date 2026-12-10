@@ -1030,6 +1030,7 @@ dependencies = [
  "lockzippy",
  "memmap2",
  "pippyzippy",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "xzippy",

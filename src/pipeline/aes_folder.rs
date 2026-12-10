@@ -51,19 +51,49 @@ use crate::pipeline::lzma2::Lzma2Coder;
 /// paid the full KDF 2000 times (6.36 s vs 7zz's 0.70 s, which amortizes the
 /// key across folders). The derivation is deterministic per
 /// (password, salt, cycles), so the key bytes are bit-identical however they
-/// are memoized; the cache bounds itself to distinct props sets actually seen
-/// (real archives: one), matching 7zz's own per-process key cache.
+/// are memoized. Hygiene (the round-2 audit's notes): the cache is keyed by
+/// a SHA-256 digest of the password — the plaintext is never retained — and
+/// bounded to 16 entries (clear-plus-replace past that); the lock is held
+/// only for lookups and inserts, never across the ~16 ms KDF itself, so a
+/// cache miss on one thread never serializes another.
 #[cfg(feature = "aes")]
-type KdfCache = std::sync::Mutex<std::collections::HashMap<(u8, Vec<u8>, String), [u8; 32]>>;
+type KdfCache = std::sync::Mutex<std::collections::HashMap<(u8, Vec<u8>, [u8; 32]), [u8; 32]>>;
+
+#[cfg(feature = "aes")]
+const KDF_CACHE_CAP: usize = 16;
 
 #[cfg(feature = "aes")]
 fn cached_derive_key(password: &str, salt: &[u8], num_cycles_power: u8) -> [u8; 32] {
     use std::sync::{Mutex, OnceLock};
+    // The key slot: SHA-256 over the password (same digest family the KDF
+    // itself runs; the digest never decodes back to the password).
+    let password_key: [u8; 32] = {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(salt);
+        hasher.update(password.as_bytes());
+        hasher.finalize().into()
+    };
     static CACHE: OnceLock<KdfCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let cache_key = (num_cycles_power, salt.to_vec(), password_key);
+    // Lookup (short lock).
+    if let Some(key) = {
+        let map = cache.lock().expect("kdf cache poisoned");
+        map.get(&cache_key).copied()
+    } {
+        return key;
+    }
+    // Miss: the ~16 ms KDF runs OUTSIDE the cache lock (another thread's
+    // lookup proceeds; two racers for one slot re-run and both insert the
+    // identical bytes — the derivation is deterministic).
+    let key = lockzippy::decrypt::derive_key(password, salt, num_cycles_power);
     let mut map = cache.lock().expect("kdf cache poisoned");
-    *map.entry((num_cycles_power, salt.to_vec(), password.to_string()))
-        .or_insert_with(|| lockzippy::decrypt::derive_key(password, salt, num_cycles_power))
+    if map.len() >= KDF_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(cache_key, key);
+    key
 }
 
 /// 16 bytes of OS entropy for the folder IV (`lockzippy::encrypt::random_iv`
