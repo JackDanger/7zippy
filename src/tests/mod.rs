@@ -13,6 +13,7 @@
 //! | 6 | `layer6_threads` | Concurrent decode/encode (placeholder) |
 //! | 7 | `layer7_perf` | Wall-time bounds (informational, always ignored) |
 //! | 8 | `layer8_shapes` | Adversarial folder-shape guarantees (props laws, option tails, solid AES, empty dirs) |
+//! | 9 | `layer9_stream_targets` | Streamed target routes: member files written per-block, digest CRC folds, identity vs the collect routes |
 //! | 8 | `layer8_adversarial` | Adversarial parity battery vs the 7zz oracle (see study/adversarial-api.md) |
 //!
 //! # Test infrastructure
@@ -36,3 +37,4 @@ mod layer6_threads;
 mod layer7_perf;
 mod layer8_adversarial;
 mod layer8_shapes;
+mod layer9_stream_targets;

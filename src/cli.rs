@@ -27,7 +27,6 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::container::crc::crc32;
 use crate::error::{SevenZippyError, SevenZippyResult};
 use crate::pipeline;
 use crate::pipeline::{Coder, CopyCoder};
@@ -863,16 +862,14 @@ fn parse_dict_size(spec: &str) -> SevenZippyResult<u32> {
 // ── shared read helpers ──────────────────────────────────────────────────────
 
 fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, String> {
-    let bytes =
-        std::fs::read(archive).map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
     match password {
         #[cfg(feature = "aes")]
-        Some(pw) => Archive::from_vec_with_password(bytes, pw),
+        Some(pw) => Archive::from_file_with_password(archive, pw),
         #[cfg(not(feature = "aes"))]
         Some(_) => {
             return Err(crate::error::SevenZippyError::missing_coder("AES+SHA-256").to_string())
         }
-        None => Archive::from_vec(bytes),
+        None => Archive::from_file(archive),
     }
     .map_err(|e| format!("{}: {e}", archive.display()))
 }
@@ -950,21 +947,46 @@ fn cmd_extract(
         return Ok(ExitCode::SUCCESS);
     }
 
-    // One decode per folder, fanned out across cores: each folder is decoded
-    // at most once per call and every member file slices its sub-stream
-    // range out of that decoded output. `x`/`e`/`t` all route through this.
-    let pairs = extract_batch(
-        &a,
-        password,
-        std::thread::available_parallelism().map_or(1, |n| n.get()),
-    )
-    .map_err(|e| e.to_string())?;
+    // Streamed extraction: each stream-carrying member gets a pre-created
+    // destination file and its decoded bytes land there directly (block
+    // fragments write their own disjoint spans; Copy folders stream their
+    // packed slices). One decode per folder, fanned out across cores —
+    // `x`/`e`/`t` all route through this — and no member's bytes are held
+    // between decode and disk (the collect route's whole archive output was
+    // resident for the whole run).
+    //
+    // Fallback: archives with duplicate stored paths would aim two members
+    // at one file descriptor — those keep the collect route (decode all,
+    // then write all) with identical semantics, just its old memory shape.
+    let files = &a.header().files;
+    let targets = extract_file_targets(&a, out_dir, flat).map_err(|e| e.to_string())?;
+    let pairs = match targets {
+        Some(targets) => {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let outcome = a
+                .reader()
+                .extract_all_to_targets(password, threads, &targets);
+            match outcome {
+                Ok(()) => None,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        None => Some(
+            extract_batch(
+                &a,
+                password,
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            )
+            .map_err(|e| e.to_string())?,
+        ),
+    };
 
     // Directory entries become directories (both full-path and flat — 7zz
-    // creates them in flat mode too); everything else is file content
-    // (zero bytes for entries that carry no data).
-    let files = &a.header().files;
-    for (i, (stored, content)) in pairs.iter().enumerate() {
+    // creates them in flat mode too); everything else is file content (zero
+    // bytes for entries that carry no data). Stream-carrying files were
+    // already written through their targets.
+    let mut written = 0usize;
+    for (i, stored) in files.iter().map(|f| &f.name).enumerate() {
         let dest = safe_output_path(out_dir, stored, flat)
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
         if files[i].is_dir {
@@ -978,19 +1000,88 @@ fn cmd_extract(
             std::fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
             println!("  + {stored} -> {}/ (dir)", dest.display());
+            written += 1;
             continue;
         }
-        // File over directory: replace the real dir with the file's tree slot
-        // (7zz overwrites the earlier entry in the same way).
-        if dest.is_dir() {
-            std::fs::remove_dir_all(&dest)
-                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+        if files[i].is_empty || files[i].is_anti {
+            // No packed data: write the zero-byte file the collect route
+            // handed over (directory children and anti entries alike).
+            if dest.is_dir() {
+                std::fs::remove_dir_all(&dest)
+                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+            }
+            write_extracted_file(&dest, b"")?;
+            println!("  + {stored} -> {}", dest.display());
+            written += 1;
+            continue;
         }
-        write_extracted_file(&dest, content)?;
+        if let Some(pairs) = &pairs {
+            // Fallback route: pairs carries content for every entry.
+            if dest.is_dir() {
+                std::fs::remove_dir_all(&dest)
+                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+            }
+            write_extracted_file(&dest, &pairs[i].1)?;
+        }
         println!("  + {stored} -> {}", dest.display());
+        written += 1;
     }
-    println!("Extracted {} file(s).", pairs.len());
+    println!("Extracted {written} file(s).");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Build the per-member targets for a streamed extract: pre-create (or
+/// truncate) every stream-carrying member's file and size it to its
+/// sub-stream length, so block fragments can write their own disjoint
+/// spans. The `x`/`e` replacements this pass performs match the collect
+/// route's loop (file-over-dir replace; the dir-over-file case runs in the
+/// caller's entry loop after extraction). `None` = a duplicate stored path —
+/// the caller keeps the collect route.
+fn extract_file_targets(
+    a: &Archive,
+    out_dir: &Path,
+    flat: bool,
+) -> SevenZippyResult<Option<Vec<Option<crate::read::ExtractTarget>>>> {
+    use std::collections::HashSet;
+    let files = &a.header().files;
+    let Some(_) = a.header().main_streams.as_ref() else {
+        return Ok(None); // no stream region: the caller's header-loop owns it
+    };
+    let slots = a.header().file_substream_slots()?;
+    let mut targets: Vec<Option<crate::read::ExtractTarget>> =
+        (0..files.len()).map(|_| None).collect();
+    let mut seen = HashSet::new();
+    for (i, slots_at) in slots.iter().enumerate() {
+        let Some(_slot) = slots_at else { continue };
+        let files_meta = &a.header().files;
+        if files_meta[i].is_dir {
+            continue;
+        }
+        let stored = &files_meta[i].name;
+        let dest = safe_output_path(out_dir, stored, flat).ok_or_else(|| {
+            SevenZippyError::invalid_argument(format!("unsafe path in archive: {stored:?}"))
+        })?;
+        if !seen.insert(dest.to_string_lossy().into_owned()) {
+            return Ok(None); // duplicate name: the legacy route owns it
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(SevenZippyError::Io)?;
+        }
+        // File over directory: replace the real dir with the file's tree
+        // slot (7zz overwrites the earlier entry in the same way).
+        if dest.is_dir() {
+            std::fs::remove_dir_all(&dest).map_err(SevenZippyError::Io)?;
+        }
+        let file = std::fs::File::create(&dest).map_err(SevenZippyError::Io)?;
+        // pwrite extends the file itself — the per-fragment writes land at
+        // their own offsets, so no pre-sizing pass sits in front of decode
+        // (a 256 MB truncate_allocate showed on the x route's wall).
+        targets[i] = Some(crate::read::ExtractTarget::File {
+            file: std::sync::Arc::new(file),
+            lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        });
+    }
+    Ok(Some(targets))
 }
 
 /// Extract every file through the shared folder-decode path.
@@ -1084,40 +1175,71 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
 
     let count = a.file_count();
 
-    // Shared decode route (same path `x`/`e` use): one decode per folder,
-    // fanned out over the machine's cores the same way `7zz -mmt` does, each
-    // member CRC-verified against its sub-stream CRC.
-    let contents = extract_batch(
-        &a,
-        password,
-        std::thread::available_parallelism().map_or(1, |n| n.get()),
-    )
-    .map_err(|e| e.to_string())?;
+    // Streamed decode route (same folder fan-out `x`/`e` use) with per-
+    // member CRC destinations: block fragments fold their CRC per fragment
+    // and no member bytes are held (the collect route kept the whole
+    // archive's output resident through the CRC loop).
+    let mut targets: Vec<Option<crate::read::ExtractTarget>> = (0..count).map(|_| None).collect();
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(_slot) = slot else { continue };
+        let files_meta = &a.header().files;
+        if files_meta[i].is_dir {
+            continue;
+        }
+        targets[i] = Some(crate::read::ExtractTarget::Digest(std::sync::Arc::new(
+            std::sync::Mutex::new(crate::read::DigestAcc::default()),
+        )));
+    }
+
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let decode_result = a
+        .reader()
+        .extract_all_to_targets(password, threads, &targets);
     let t_extract = t_start.map(|t| t.elapsed());
+
     let crc_start = debug.then(Instant::now);
     let mut failed = 0;
-    for (i, (_, content)) in contents.iter().enumerate() {
-        let name = a.file_name(i).unwrap_or("unnamed");
+    for (i, file) in a.header().files.iter().enumerate() {
+        let name = file.name.as_str();
         let expected = slots
             .get(i)
             .copied()
             .flatten()
             .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()));
         match expected {
-            Some(c) if crc32(content) != c => {
-                println!("  CRC FAILED: {name}");
-                failed += 1;
+            Some(c) => {
+                // The digest exists for every stream-carrying member.
+                let observed = match &targets[i] {
+                    Some(crate::read::ExtractTarget::Digest(digest)) => digest
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .compute_crc(),
+                    _ => None,
+                };
+                match observed {
+                    Some(c_obs) if c_obs == c => println!("  Ok: {name}"),
+                    _ => {
+                        println!("  CRC FAILED: {name}");
+                        failed += 1;
+                    }
+                }
             }
-            _ => println!("  Ok: {name}"),
+            None => println!("  Ok: {name}"),
         }
     }
+    decode_result.map_err(|e| e.to_string())?;
     if let Some(crc_t) = crc_start.map(|t| t.elapsed()) {
         eprintln!(
             "[test] read+parse {:.2} ms, extract {:.2} ms, crc {:.2} ms ({} MB)",
             t_parse.unwrap().as_secs_f64() * 1e3,
             (t_extract.unwrap() - t_parse.unwrap()).as_secs_f64() * 1e3,
             crc_t.as_secs_f64() * 1e3,
-            contents.iter().map(|(_, c)| c.len()).sum::<usize>() / (1 << 20),
+            a.header()
+                .files
+                .iter()
+                .map(|f| f.size.unwrap_or(0))
+                .sum::<u64>()
+                / (1 << 20),
         );
     }
     if failed > 0 {

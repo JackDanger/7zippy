@@ -1028,6 +1028,7 @@ dependencies = [
  "jumpzippy",
  "lazippy",
  "lockzippy",
+ "memmap2",
  "pippyzippy",
  "tempfile",
  "thiserror",

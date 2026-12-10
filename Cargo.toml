@@ -47,6 +47,7 @@ lockzippy   = { version = "0.0.2", path = "../lockzippy",   optional = true }
 # Folder-IV entropy on the AES encode route (the same `getrandom` call
 # lockzippy's own `random_iv` makes).
 getrandom   = { version = "0.2",                            optional = true }
+memmap2 = "0.9.10"
 
 [dev-dependencies]
 tempfile = "3"
