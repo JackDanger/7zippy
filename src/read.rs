@@ -20,8 +20,30 @@
 use std::time::Instant;
 
 use crate::container;
+use crate::container::crc::{crc32, crc32_combine};
 use crate::error::{SevenZippyError, SevenZippyResult};
 use crate::pipeline;
+
+/// The memory footprint of [`Archive`]: either an owned byte vector or a
+/// read-only file mapping. Both expose byte addressing the same way; the
+/// mapped variant never materialises the whole packed archive as a private
+/// heap buffer (the rent a 256 MB member's 100 MB packed side used to take
+/// for the whole extract run).
+enum ArchiveBytes {
+    Owned(Vec<u8>),
+    /// Read-only file mapping (the borrowed-input route: pages fill on
+    /// demand from the file's cache, never copied).
+    Mapped(memmap2::Mmap),
+}
+
+impl ArchiveBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ArchiveBytes::Owned(v) => v.as_slice(),
+            ArchiveBytes::Mapped(m) => &m[..],
+        }
+    }
+}
 
 /// Whether the `7ZIPPY_DEBUG_EXTRACT` knob is set: per-phase extraction
 /// timings print to stderr for the overhead receipts. Unset, the only cost
@@ -34,16 +56,23 @@ pub(crate) fn debug_extract() -> bool {
 
 /// A parsed, owned 7z archive.
 ///
-/// Holds a copy of the original bytes so that [`ArchiveReader`] can extract
-/// files without the caller keeping the original `&[u8]` alive.
+/// Holds its packed bytes either as an owned copy (the `&[u8]` API entries
+/// keep their old contract) or as a read-only file mapping
+/// ([`from_file`](Self::from_file)) — [`ArchiveReader`] addresses both the
+/// same way.
 pub struct Archive {
     /// Parsed container metadata (includes packed_streams inside).
     header: container::Header,
-    /// The owned archive bytes; `packed_data` is a view into them.
-    bytes: Vec<u8>,
+    /// Where the packed data lives (owned bytes or a file mapping).
+    bytes: ArchiveBytes,
     /// Where the packed data region sits inside `bytes`.
     packed_offset: usize,
     packed_len: usize,
+    /// The archive file when parsed from one (`from_file`): the positional-
+    /// read route writes Copy members kernel-side in bounded reads instead
+    /// of touching every mapped page (windows of the file stay in the
+    /// kernel's page cache, not this process's RSS).
+    source_file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl Archive {
@@ -56,13 +85,7 @@ impl Archive {
     ///
     /// Propagates all errors from [`container::Archive::parse`].
     pub fn parse(bytes: &[u8]) -> SevenZippyResult<Archive> {
-        let c = container::Archive::parse_with_decoder(bytes, Some(&decode_encoded_header_folder))?;
-        Ok(Archive {
-            header: c.header,
-            bytes: c.packed_data.to_vec(),
-            packed_offset: 0,
-            packed_len: c.packed_data.len(),
-        })
+        Self::parse_bytes_with(ArchiveBytes::Owned(bytes.to_vec()), None, None)
     }
 
     /// [`parse`](Self::parse) with the password routed into the encoded-header
@@ -75,7 +98,89 @@ impl Archive {
     /// Propagates the header-decode errors (wrong password → coder error).
     #[cfg(feature = "aes")]
     pub fn parse_with_password(bytes: &[u8], password: &str) -> SevenZippyResult<Archive> {
-        Archive::parse_with_password_inner(bytes, Some(password))
+        Self::parse_bytes_with(ArchiveBytes::Owned(bytes.to_vec()), Some(password), None)
+    }
+
+    /// Parse a `.7z` archive directly from its file — the borrowed-input
+    /// route: the packed data rides a read-only memory map, so the whole
+    /// packed region never materialises as an owned copy (that copy was a
+    /// full private buffer for the whole extract run — 100 MB on the
+    /// 256 MB-member case). The `&[u8]` entries above keep their old
+    /// owned-copy contract.
+    ///
+    /// # Errors
+    ///
+    /// Propagates all errors from [`container::Archive::parse`]; file/mmap
+    /// errors surface as [`SevenZippyError::Io`]. (The archive file must not
+    /// be truncated or rewritten by another process while this `Archive`
+    /// reads it — the same contract any mapped reader carries.)
+    pub fn from_file(path: &std::path::Path) -> SevenZippyResult<Archive> {
+        Self::open_file_bytes(path, None)
+    }
+
+    /// [`from_file`](Self::from_file) with the password routed into the
+    /// encoded-header decode (`-mhe=on` archives).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the header-decode errors (wrong password → coder error);
+    /// file/mmap errors surface as [`SevenZippyError::Io`].
+    #[cfg(feature = "aes")]
+    pub fn from_file_with_password(
+        path: &std::path::Path,
+        password: &str,
+    ) -> SevenZippyResult<Archive> {
+        Self::open_file_bytes(path, Some(password))
+    }
+
+    /// Open the file and parse; a zero-length file (a stream-less archive is
+    /// at least the 32-byte signature, but be robust) reads to an owned
+    /// buffer instead of mapping.
+    fn open_file_bytes(
+        path: &std::path::Path,
+        password: Option<&str>,
+    ) -> SevenZippyResult<Archive> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        // A zero-length file (an empty buffer carries no stream region)
+        // cannot map: read it — it is at most the 32-byte signature by spec.
+        // Safety: the mapping is read-only over a file we hold open and
+        // nobody but our own writer process mutates an archive mid-read;
+        // the contract is stated on `from_file`'s docs.
+        let bytes = match len {
+            0 => ArchiveBytes::Owned(Vec::new()),
+            _ => ArchiveBytes::Mapped(unsafe { memmap2::Mmap::map(&file)? }),
+        };
+        Self::parse_bytes_with(bytes, password, Some(std::sync::Arc::new(file)))
+    }
+
+    /// Construction core: parse `bytes`' container (with the encoded-header
+    /// decode callback) and compute the packed region's offset inside it.
+    /// The `&[u8]`-entry constructors hand this an owned copy (their old
+    /// contract); `from_file` hands a mapping plus its own file handle.
+    fn parse_bytes_with(
+        bytes: ArchiveBytes,
+        password: Option<&str>,
+        source_file: Option<std::sync::Arc<std::fs::File>>,
+    ) -> SevenZippyResult<Archive> {
+        let password = password.map(str::to_owned);
+        let c = container::Archive::parse_with_decoder(
+            bytes.as_slice(),
+            Some(&|folder, refs| decode_header_folder_pwd(folder, refs, password.as_deref())),
+        )?;
+        let base = bytes.as_slice().as_ptr() as usize;
+        let packed_ptr = c.packed_data.as_ptr() as usize;
+        let packed_len = c.packed_data.len();
+        let packed_offset = packed_ptr.checked_sub(base).ok_or_else(|| {
+            SevenZippyError::invalid_header("packed data outside the owned buffer")
+        })?;
+        Ok(Archive {
+            header: c.header,
+            bytes,
+            packed_offset,
+            packed_len,
+            source_file,
+        })
     }
 
     /// Parse a `.7z` archive from an owned byte vector, reusing its
@@ -86,7 +191,7 @@ impl Archive {
     ///
     /// Propagates all errors from [`container::Archive::parse`].
     pub fn from_vec(bytes: Vec<u8>) -> SevenZippyResult<Archive> {
-        Archive::parse_with_password_inner_owned(bytes, None)
+        Self::parse_bytes_with(ArchiveBytes::Owned(bytes), None, None)
     }
 
     /// [`from_vec`](Self::from_vec) with the password routed into the
@@ -98,60 +203,22 @@ impl Archive {
     /// Propagates the header-decode errors (wrong password → coder error).
     #[cfg(feature = "aes")]
     pub fn from_vec_with_password(bytes: Vec<u8>, password: &str) -> SevenZippyResult<Archive> {
-        Archive::parse_with_password_inner_owned(bytes, Some(password))
-    }
-
-    fn parse_with_password_inner(
-        bytes: &[u8],
-        password: Option<&str>,
-    ) -> SevenZippyResult<Archive> {
-        let password = password.to_owned();
-        let c = container::Archive::parse_with_decoder(
-            bytes,
-            Some(&|folder, refs| decode_header_folder_pwd(folder, refs, password)),
-        )?;
-        Ok(Archive {
-            header: c.header,
-            bytes: c.packed_data.to_vec(),
-            packed_offset: 0,
-            packed_len: c.packed_data.len(),
-        })
-    }
-
-    fn parse_with_password_inner_owned(
-        bytes: Vec<u8>,
-        password: Option<&str>,
-    ) -> SevenZippyResult<Archive> {
-        let password = password.to_owned();
-        let c = container::Archive::parse_with_decoder(
-            bytes.as_slice(),
-            Some(&|folder, refs| decode_header_folder_pwd(folder, refs, password)),
-        )?;
-        let base = bytes.as_ptr() as usize;
-        let packed_ptr = c.packed_data.as_ptr() as usize;
-        let packed_len = c.packed_data.len();
-        let packed_offset = packed_ptr.checked_sub(base).ok_or_else(|| {
-            SevenZippyError::invalid_header("packed data outside the owned buffer")
-        })?;
-        Ok(Archive {
-            header: c.header,
-            bytes,
-            packed_offset,
-            packed_len,
-        })
+        Self::parse_bytes_with(ArchiveBytes::Owned(bytes), Some(password), None)
     }
 
     /// The owned packed-data region as a slice.
     fn packed_bytes(&self) -> &[u8] {
-        &self.bytes[self.packed_offset..self.packed_offset + self.packed_len]
+        let bytes = self.bytes.as_slice();
+        &bytes[self.packed_offset..self.packed_offset + self.packed_len]
     }
 
     /// The whole packed-data region (all folders' packed streams) for
     /// debuggers, fuzz targets, and samplers; empty when the archive has no
     /// stream region.
     pub fn packed_region(&self) -> Option<&[u8]> {
+        let bytes = self.bytes.as_slice();
         (self.packed_len > 0)
-            .then_some(&self.bytes[self.packed_offset..self.packed_offset + self.packed_len])
+            .then_some(&bytes[self.packed_offset..self.packed_offset + self.packed_len])
     }
 
     /// Borrow an [`ArchiveReader`] that can extract file contents.
@@ -159,6 +226,10 @@ impl Archive {
         ArchiveReader { archive: self }
     }
 
+    /// The archive file handle when parsed from one ([`from_file`](Self::from_file)).
+    pub(crate) fn source_file(&self) -> Option<&std::sync::Arc<std::fs::File>> {
+        self.source_file.as_ref()
+    }
     /// Number of logical files stored in the archive.
     pub fn file_count(&self) -> usize {
         self.header.files.len()
@@ -718,6 +789,9 @@ impl<'a> ArchiveReader<'a> {
                                 let packed = plan.packed[0];
                                 let span = &packed[r.packed_start..r.packed_end];
                                 let t_block = debug.then(Instant::now);
+                                let branch = mem_probe::Branch::BlockJob;
+                                mem_probe::count(branch);
+                                mem_probe::sample(branch);
                                 match pipeline::lzma2::decode_lzma2_block(
                                     span,
                                     plan.props_byte.expect("cut plan carries props"),
@@ -969,6 +1043,786 @@ impl<'a> ArchiveReader<'a> {
         }
 
         Ok(result)
+    }
+}
+
+// ── Target-routed extraction (streamed output sides) ─────────────────────────
+
+/// Per-branch peak-RSS + job-count probe for the target routes (knob
+/// `7ZIPPY_MEM_PROBE`; unset = zero cost — one `OnceLock` read per extract).
+///
+/// The receipt asks which decode branch each measured row actually took and
+/// what each branch held: the probe counts jobs per branch in `AtomicUsize`
+/// slots and samples `/proc/self/statm`'s resident field at branch
+/// boundaries (block job entry/exit, whole-folder decode entry/exit,
+/// Copy-span entry/exit), keeping the per-branch maximum. Samples read the
+/// whole process's resident pages, so concurrent branches inflate each
+/// other's reads — they attribute, they do not partition; the run's true
+/// peak stays with `/usr/bin/time` (the probe's own reads recurse through
+/// the same page tables it counts).
+pub(crate) mod mem_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The decode branches the target routes can take for a run.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Branch {
+        /// Block jobs of a cut single-coder LZMA2 folder (the knob's own
+        /// worker pool).
+        BlockJob,
+        /// A whole-folder decode (LZMA and every non-LZMA2 codec, chains,
+        /// unsplittable LZMA2 streams — the fallback arm of the schedule).
+        WholeFolder,
+        /// A whole-folder decode under a password run whose folder carries
+        /// the AES coder (the 2-coder pair or the over-chain shape).
+        AesFolder,
+        /// The Copy-identity route (packed-slice / positional-read writes).
+        Copy,
+    }
+
+    const BRANCHES: usize = 4;
+    static ENABLED: AtomicUsize = AtomicUsize::new(0); // 0 unknown, 1 off, 2 on
+    static JOBS: [AtomicUsize; BRANCHES] = [const { AtomicUsize::new(0) }; BRANCHES];
+    static PEAK_KB: [AtomicUsize; BRANCHES] = [const { AtomicUsize::new(0) }; BRANCHES];
+
+    /// Whether the probe is engaged (evaluated once per process).
+    pub(crate) fn enabled() -> bool {
+        match ENABLED.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let on = std::env::var_os("7ZIPPY_MEM_PROBE").is_some_and(|v| !v.is_empty())
+                    || std::env::var_os("7ZIPPY_DEBUG_EXTRACT").is_some_and(|v| !v.is_empty());
+                ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+
+    /// Count one decode event on this branch (block job, whole-folder job,
+    /// Copy folder).
+    pub(crate) fn count(branch: Branch) {
+        if !enabled() {
+            return;
+        }
+        let slot = match &branch {
+            Branch::BlockJob => 0,
+            Branch::WholeFolder => 1,
+            Branch::AesFolder => 2,
+            Branch::Copy => 3,
+        };
+        JOBS[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sample the resident set at a branch moment (a boundary touch).
+    pub(crate) fn sample(branch: Branch) {
+        if !enabled() {
+            return;
+        }
+        let slot = match &branch {
+            Branch::BlockJob => 0,
+            Branch::WholeFolder => 1,
+            Branch::AesFolder => 2,
+            Branch::Copy => 3,
+        };
+        if let Some(kb) = resident_kb() {
+            PEAK_KB[slot].fetch_max(kb, Ordering::Relaxed);
+        }
+    }
+
+    /// Print the per-branch attribution (jobs + sampled peaks) once per run.
+    pub(crate) fn report(kind: &str) {
+        if !enabled() {
+            return;
+        }
+        for (name, slot) in [
+            ("block-jobs", 0),
+            ("whole-folder", 1),
+            ("aes-folder", 2),
+            ("copy", 3),
+        ] {
+            if JOBS[slot].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            eprintln!(
+                "[mem] {kind} branch {name}: {} sample(s), sampled peak {} KB",
+                JOBS[slot].load(Ordering::Relaxed),
+                PEAK_KB[slot].load(Ordering::Relaxed),
+            );
+        }
+    }
+
+    /// Resident pages → KiB from `/proc/self/statm` (field 2). `None` off a
+    /// Linux procfs; the divisor is the 4 KiB page every shipping runtime
+    /// here (aarch64 box + x86_64 runner + macOS arm64) uses.
+    fn resident_kb() -> Option<usize> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages = statm.split_whitespace().nth(1)?.parse::<usize>().ok()?;
+        Some(resident_pages * 4096 / 1024)
+    }
+}
+
+/// Where one file member's extracted bytes land.
+pub(crate) enum ExtractTarget {
+    /// Positional writes into a pre-created member file: each fragment
+    /// writes its own byte span at its member-relative offset (a kernel
+    /// pwrite on unix; no fragment is re-read or concatenated).
+    File {
+        file: std::sync::Arc<std::fs::File>,
+        /// Guards [seek](std::io::Seek)+write on platforms without positional
+        /// writes (concurrent blocks stop fighting over the cursor); unused
+        /// on unix where pwrite positions every write itself.
+        #[allow(dead_code)]
+        lock: std::sync::Arc<std::sync::Mutex<()>>,
+    },
+    /// Integrity-test destination: fragment CRCs fold per fragment
+    /// ([`crc32_combine`](crate::container::crc::crc32_combine)); no member
+    /// bytes are ever held (the whole-output Vec the `t` route kept was a
+    /// full private buffer for the whole run).
+    Digest(std::sync::Arc<std::sync::Mutex<DigestAcc>>),
+}
+
+/// Fragment-CRC accumulator for one member (one sub-stream slot).
+#[derive(Default)]
+pub(crate) struct DigestAcc {
+    /// `(span start, span end, fragment crc32)` — fragments are disjoint
+    /// member-local byte spans, one per block write.
+    spans: Vec<(u64, u64, u32)>,
+}
+
+impl DigestAcc {
+    /// Fold the fragment CRCs in span order; `None` when the spans do not
+    /// tile the stream exactly (a missing or ill-placed fragment reports a
+    /// failed verification instead of a plausible CRC).
+    pub(crate) fn compute_crc(&self) -> Option<u32> {
+        let mut spans = self.spans.clone();
+        spans.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut crc = crc32(&[]);
+        let mut pos = 0u64;
+        for (start, end, crc_i) in spans {
+            if start != pos {
+                return None;
+            }
+            crc = crc32_combine(crc, crc_i, end - start);
+            pos = end;
+        }
+        Some(crc)
+    }
+}
+
+impl ExtractTarget {
+    /// Write `data` at member-relative position `pos` (or fold its CRC).
+    fn write_at(&self, pos: u64, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            ExtractTarget::File { file, .. } => {
+                std::os::unix::fs::FileExt::write_all_at(file.as_ref(), data, pos)
+            }
+            #[cfg(not(unix))]
+            ExtractTarget::File { file, lock } => {
+                use std::io::{Seek, SeekFrom, Write};
+                let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                file.seek(SeekFrom::Start(pos))?;
+                file.write_all(data)
+            }
+            ExtractTarget::Digest(digest) => {
+                let mut acc = digest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                acc.spans.push((pos, pos + data.len() as u64, crc32(data)));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Bounded-chunk positional copy of `len` archive bytes from file offset
+/// `abs_start` into `target` (the Copy-folder fast path): one 1 MiB scratch
+/// per worker, kernel pwrite per chunk — the member never exists in RAM,
+/// and the archive file's pages stay kernel-side.
+fn stream_span_pread(
+    file: &std::fs::File,
+    abs_start: u64,
+    len: u64,
+    target: &ExtractTarget,
+) -> SevenZippyResult<()> {
+    const SCRATCH: usize = 1 << 20;
+    let mut scratch = vec![0u8; SCRATCH];
+    let mut pos = 0u64;
+    while pos < len {
+        let end = pos as usize + SCRATCH;
+        let n = end.min(len as usize) - pos as usize;
+        std::os::unix::fs::FileExt::read_exact_at(file, &mut scratch[..n], abs_start + pos)?;
+        target
+            .write_at(pos, &scratch[..n])
+            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
+        pos += n as u64;
+    }
+    Ok(())
+}
+
+/// Hand `data` — a contiguous folder-output span beginning at `span_start` —
+/// to every member whose sub-stream range intersects it, sliced per member.
+/// Block jobs call this with their decoded block; whole jobs with the whole
+/// folder output at span 0.
+fn fan_spans(
+    members: &[(usize, u64, u64)],
+    targets: &[Option<ExtractTarget>],
+    span_start: u64,
+    data: &[u8],
+) -> SevenZippyResult<()> {
+    let span_end = span_start + data.len() as u64;
+    for &(idx, offset, size) in members {
+        let member_end = offset.saturating_add(size);
+        let start = span_start.max(offset);
+        let end = span_end.min(member_end);
+        if end <= start {
+            continue;
+        }
+        let Some(target) = targets[idx].as_ref() else {
+            return Err(SevenZippyError::invalid_argument(format!(
+                "file {idx} has a sub-stream but no extraction target"
+            )));
+        };
+        let slice = &data[(start - span_start) as usize..(end - span_start) as usize];
+        target
+            .write_at(start - offset, slice)
+            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
+    }
+    Ok(())
+}
+
+/// One extraction plan: a folder with its folded member spans.
+///
+/// The collect routes build an equivalent (folder_idx, members) pair; this
+/// shape also carries the single-coder LZMA2 block cut and the Copy-identity
+/// flag the target routes dispatch on.
+struct FolderPlan<'b> {
+    folder_idx: usize,
+    /// `(file idx, folder-output offset, size)` per member file.
+    members: Vec<(usize, u64, u64)>,
+    /// Per unbound input stream: packed bytes (1 slice for a single-coder
+    /// LZMA2 / Copy folder).
+    packed: Vec<&'b [u8]>,
+    /// LZMA2 props byte for the block route (`Some` iff cut).
+    props_byte: Option<u8>,
+    /// Dict-reset block spans inside `packed[0]`, `None` = whole.
+    blocks: Option<Vec<pipeline::lzma2::Lzma2BlockSpan>>,
+    /// Copy-identity folder (no decode: packed == unpacked stream).
+    copy: bool,
+}
+
+impl<'a> ArchiveReader<'a> {
+    /// [`extract_all_parallel_with_threads`](Self::extract_all_parallel_with_threads)
+    /// with destinations instead of returned buffers: every member's bytes
+    /// stream straight to their [`ExtractTarget`] — block-decode fragments
+    /// write their disjoint output spans at their own member offsets, Copy
+    /// folders write their packed slices, and no folder output outlives its
+    /// jobs (the collect route's `Vec<(String, Vec<u8>)>` and the block
+    /// route's in-memory concat — a 256 MB member reading at 626 MB RSS with
+    /// the knob on — are both gone from this path).
+    ///
+    /// `targets` is indexed by file index; only entries owning a sub-stream
+    /// slot are written to (directory / empty / anti entries are the
+    /// caller's). Duplicate destinations are the caller's contract — the
+    /// CLI falls back to the collect route when two members would aim at one
+    /// path. Errors are the collect route's classes, surfaced from the
+    /// first (file-order) failing job.
+    pub(crate) fn extract_all_to_targets(
+        &self,
+        password: Option<&str>,
+        threads: usize,
+        targets: &[Option<ExtractTarget>],
+    ) -> SevenZippyResult<()> {
+        let knob_on = pipeline::lzma2::block_decode_enabled();
+        let outcome = match knob_on {
+            true => self.extract_all_grouped_block_schedule_targets(password, threads, targets),
+            false => self.extract_all_grouped_targets(password, threads, targets),
+        };
+        mem_probe::report(if knob_on { "knob-on" } else { "knob-off" });
+        outcome
+    }
+
+    /// The grouped whole-archive extraction over [`ExtractTarget`]s: the
+    /// folder-job shape of `extract_all_grouped` with members' byte ranges
+    /// streamed into the destinations inside the worker.
+    pub(crate) fn extract_all_grouped_targets(
+        &self,
+        password: Option<&str>,
+        threads: usize,
+        targets: &[Option<ExtractTarget>],
+    ) -> SevenZippyResult<()> {
+        let plans = self.build_target_plans(password)?;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let ms = self.ms()?;
+        let debug = debug_extract();
+
+        // Claims go out largest-folder-first (the collect route's LPT
+        // schedule: folder decode walls grow with member size, so oversized
+        // folders start at t=0).
+        let mut claim_order: Vec<usize> = (0..plans.len()).collect();
+        claim_order.sort_by_key(|&pi| {
+            std::cmp::Reverse(
+                ms.folders[plans[pi].folder_idx]
+                    .unpack_sizes
+                    .iter()
+                    .sum::<u64>(),
+            )
+        });
+
+        let next_plan = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(test)]
+        let parent_in_window = crate::pipeline::decode_tap::in_window();
+
+        let t_spawn = debug.then(Instant::now);
+        let workers = threads.max(1).min(plans.len().max(1));
+        let worker_first_err: Vec<Option<(usize, SevenZippyError)>> =
+            std::thread::scope(|scope| {
+                let next_plan = &next_plan;
+                let plans = &plans;
+                let claim_order = &claim_order;
+                let targets = &targets;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        #[cfg(test)]
+                        crate::pipeline::decode_tap::worker_adopts_parent_in_window(
+                            parent_in_window,
+                        );
+                        let mut first_err: Option<(usize, SevenZippyError)> = None;
+                        loop {
+                            let claim =
+                                next_plan.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(pi) = claim_order.get(claim) else {
+                                break;
+                            };
+                            let plan = &plans[*pi];
+                            let first = plan.members.first().map_or(0, |m| m.0);
+                            let outcome =
+                                self.run_whole_plan_to_targets(plan, password, targets, debug);
+                            if let Err(err) = outcome {
+                                first_err.get_or_insert((first, err));
+                            }
+                        }
+                        first_err
+                    }));
+                }
+                let mut joined = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    joined.push(handle.join().unwrap_or_else(|panicked| {
+                        panic!("decode thread crashed: {panicked:?}");
+                    }));
+                }
+                Ok::<_, SevenZippyError>(joined)
+            })?;
+        let t_join = t_spawn.map(|t| t.elapsed());
+        if let Some(window) = t_join {
+            eprintln!(
+                "[extract] {} job(s) over {} worker(s): spawn+decode+join {:.2} ms",
+                plans.len(),
+                workers,
+                window.as_secs_f64() * 1e3,
+            );
+        }
+        let mut first_err: Option<(usize, SevenZippyError)> = None;
+        for w_err in worker_first_err.into_iter().flatten() {
+            if first_err.as_ref().is_none_or(|(first, _)| w_err.0 < *first) {
+                first_err = Some(w_err);
+            }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// The block-granular alternate schedule over [`ExtractTarget`]s: the
+    /// knob (`7ZIPPY_BLOCK_DECODE`) cuts single-coder LZMA2 folders into
+    /// dict-reset block jobs exactly like `extract_all_grouped_block_schedule`,
+    /// but each block writes its own disjoint output span directly at its
+    /// member offsets instead of joining a concat buffer.
+    pub(crate) fn extract_all_grouped_block_schedule_targets(
+        &self,
+        password: Option<&str>,
+        threads: usize,
+        targets: &[Option<ExtractTarget>],
+    ) -> SevenZippyResult<()> {
+        let mut plans = self.build_target_plans(password)?;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let ms = self.ms()?;
+        let debug = debug_extract();
+
+        // Cut eligible single-coder LZMA2 folders at their dict-reset block
+        // boundaries (identical eligibility to the collect route).
+        for (pi, plan) in plans.iter_mut().enumerate() {
+            let folder = &ms.folders[plan.folder_idx];
+            let eligible = password.is_none()
+                && !plan.copy
+                && folder.coders.len() == 1
+                && folder.bonds.is_empty()
+                && folder.coders[0].method_id == container::MethodId::lzma2()
+                && plan.packed.len() == 1
+                && folder.coders[0].properties.len() == 1;
+            if eligible {
+                let packed = plan.packed[0];
+                let unpack_size = folder.unpack_sizes.first().copied().unwrap_or(0) as usize;
+                plan.props_byte = Some(folder.coders[0].properties[0]);
+                if let Some(runs) =
+                    pipeline::lzma2::scan_lzma2_dict_reset_blocks(packed, unpack_size)
+                {
+                    if runs.len() >= 2 {
+                        plan.blocks = Some(runs);
+                    }
+                }
+            }
+            let _ = pi;
+        }
+
+        // ── flat job list; claims largest-output-first.
+        enum Job {
+            Blocks { plan: usize, run: usize },
+            Whole { plan: usize },
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        for (pi, plan) in plans.iter().enumerate() {
+            match &plan.blocks {
+                Some(runs) => {
+                    for ri in 0..runs.len() {
+                        jobs.push(Job::Blocks { plan: pi, run: ri });
+                    }
+                }
+                None => jobs.push(Job::Whole { plan: pi }),
+            }
+        }
+        let claim_order: Vec<usize> = {
+            let est = |j: &Job| -> usize {
+                match j {
+                    Job::Blocks { plan, run } => {
+                        let runs = plans[*plan].blocks.as_ref().expect("cut plan");
+                        runs[*run].out_len
+                    }
+                    Job::Whole { plan } => {
+                        plans[*plan].members.iter().map(|&(_, _, s)| s).sum::<u64>() as usize
+                    }
+                }
+            };
+            let mut order: Vec<usize> = (0..jobs.len()).collect();
+            order.sort_by_key(|&j| std::cmp::Reverse(est(&jobs[j])));
+            order
+        };
+
+        // Cut-folder decode-count bookkeeping mirrors the collect route's
+        // one-folder decode-per-cut-folder tap (test-only counting).
+        #[cfg(test)]
+        let blocks_left: Vec<std::sync::atomic::AtomicUsize> = plans
+            .iter()
+            .map(|plan| {
+                std::sync::atomic::AtomicUsize::new(
+                    plan.blocks.as_ref().map_or(0, |runs| runs.len()),
+                )
+            })
+            .collect();
+
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(test)]
+        let parent_in_window = crate::pipeline::decode_tap::in_window();
+
+        let t_spawn = debug.then(Instant::now);
+        let workers = threads.max(1).min(jobs.len().max(1));
+        let worker_first_err: Vec<Option<(usize, SevenZippyError)>> =
+            std::thread::scope(|scope| {
+                let next_job = &next_job;
+                let jobs = &jobs;
+                let claim_order = &claim_order;
+                let plans = &plans;
+                let targets = &targets;
+                #[cfg(test)]
+                let blocks_left = &blocks_left;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        #[cfg(test)]
+                        crate::pipeline::decode_tap::worker_adopts_parent_in_window(
+                            parent_in_window,
+                        );
+                        let mut first_err: Option<(usize, SevenZippyError)> = None;
+                        loop {
+                            let claim = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = claim_order.get(claim) else {
+                                break;
+                            };
+                            match &jobs[*job] {
+                                Job::Blocks { plan, run } => {
+                                    let pidx = *plan;
+                                    let plan = &plans[pidx];
+                                    let r = &plan.blocks.as_ref().expect("cut plan")[*run];
+                                    let packed = plan.packed[0];
+                                    let span = &packed[r.packed_start..r.packed_end];
+                                    let t_block = debug.then(Instant::now);
+                                    let branch = mem_probe::Branch::BlockJob;
+                                    mem_probe::count(branch);
+                                    mem_probe::sample(branch);
+                                    match pipeline::lzma2::decode_lzma2_block(
+                                        span,
+                                        plan.props_byte.expect("cut plan carries props"),
+                                        r.out_len,
+                                    ) {
+                                        Ok(bytes) => {
+                                            if let Some(t) = t_block {
+                                                eprintln!(
+                                                    "[extract] folder {} block {} \
+                                                 ({} MB unpack): decode {:.2} ms",
+                                                    plan.folder_idx,
+                                                    run,
+                                                    r.out_len / (1 << 20),
+                                                    t.elapsed().as_secs_f64() * 1e3,
+                                                );
+                                            }
+                                            debug_assert_eq!(
+                                                bytes.len(),
+                                                r.out_len,
+                                                "block decode length"
+                                            );
+                                            mem_probe::sample(mem_probe::Branch::BlockJob);
+                                            let res = fan_spans(
+                                                plan.members.as_slice(),
+                                                targets,
+                                                r.out_start as u64,
+                                                &bytes,
+                                            );
+                                            #[cfg(test)]
+                                            {
+                                                let pid = pidx;
+                                                let left = blocks_left[pid].fetch_sub(
+                                                    1,
+                                                    std::sync::atomic::Ordering::AcqRel,
+                                                );
+                                                if left == 1 {
+                                                    crate::pipeline::decode_tap::bump();
+                                                }
+                                            }
+                                            if let Err(err) = res {
+                                                let first = plan.members.first().map_or(0, |m| m.0);
+                                                first_err.get_or_insert((first, err));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let first = plan.members.first().map_or(0, |m| m.0);
+                                            first_err.get_or_insert((first, err));
+                                        }
+                                    }
+                                }
+                                Job::Whole { plan } => {
+                                    let pidx = *plan;
+                                    let plan = &plans[pidx];
+                                    let first = plan.members.first().map_or(0, |m| m.0);
+                                    let outcome = self
+                                        .run_whole_plan_to_targets(plan, password, targets, debug);
+                                    if let Err(err) = outcome {
+                                        first_err.get_or_insert((first, err));
+                                    }
+                                }
+                            }
+                        }
+                        first_err
+                    }));
+                }
+                let mut joined = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    joined.push(handle.join().unwrap_or_else(|panicked| {
+                        panic!("decode thread crashed: {panicked:?}");
+                    }));
+                }
+                Ok::<_, SevenZippyError>(joined)
+            })?;
+        let t_join = t_spawn.map(|t| t.elapsed());
+        if let Some(window) = t_join {
+            eprintln!(
+                "[extract] {} job(s) over {} worker(s): spawn+decode+join {:.2} ms",
+                jobs.len(),
+                workers,
+                window.as_secs_f64() * 1e3,
+            );
+        }
+        let mut first_err: Option<(usize, SevenZippyError)> = None;
+        for w_err in worker_first_err.into_iter().flatten() {
+            if first_err.as_ref().is_none_or(|(first, _)| w_err.0 < *first) {
+                first_err = Some(w_err);
+            }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// The `t`` route's folder plan aim: a Copy folder writes its packed
+    /// slices per member span (zero decode, zero big buffer); everything
+    /// else decodes once and fans out.
+    fn run_whole_plan_to_targets(
+        &self,
+        plan: &FolderPlan,
+        password: Option<&str>,
+        targets: &[Option<ExtractTarget>],
+        debug: bool,
+    ) -> SevenZippyResult<()> {
+        if plan.copy {
+            return self.write_copy_plan_to_targets(plan, targets);
+        }
+        let folder = &self.ms()?.folders[plan.folder_idx];
+        let mut branch = mem_probe::Branch::WholeFolder;
+        #[cfg(feature = "aes")]
+        if password.is_some() && pipeline::aes_folder::has_aes_coder(folder) {
+            branch = mem_probe::Branch::AesFolder;
+        }
+        mem_probe::count(branch);
+        mem_probe::sample(branch);
+        let t_job = debug.then(Instant::now);
+        let decoded = decode_folder_route(folder, &plan.packed, password);
+        mem_probe::sample(branch);
+        let t_decode = t_job.map(|t| t.elapsed());
+        if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
+            eprintln!(
+                "[extract] folder {} ({} MB packed): decode {:.2} ms",
+                plan.folder_idx,
+                refs.iter().map(|p| p.len()).sum::<usize>() / (1 << 20),
+                decode.as_secs_f64() * 1e3,
+            );
+        }
+        let decoded = decoded?;
+        // Sub-stream accounting: the collect route validates every member's
+        // span against the decoded output; the target route does too — a
+        // member outside the folder's stream is a header lie, not a gap.
+        for &(idx, offset, size) in &plan.members {
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+            if end > decoded.len() as u64 {
+                return Err(SevenZippyError::truncated(format!(
+                    "folder {} decoded to {} bytes but sub-stream {} needs \
+                     bytes {offset}..{end}",
+                    plan.folder_idx,
+                    decoded.len(),
+                    idx
+                )));
+            }
+        }
+        fan_spans(plan.members.as_slice(), targets, 0, &decoded)
+    }
+
+    /// Copy-identity folder: the packed stream IS the unpacked stream, so
+    /// each member's range indexes the packed bytes directly — zero decode,
+    /// zero member-sized buffer. File-backed archives ([`Archive::from_file`])
+    /// stream the span through bounded positional reads: the kernel serves
+    /// every chunk from its page cache without making the whole packed file
+    /// resident in this process (the map route touches every page; a 256 MB
+    /// copy member sat at 1x member RSS through the read alone).
+    fn write_copy_plan_to_targets(
+        &self,
+        plan: &FolderPlan,
+        targets: &[Option<ExtractTarget>],
+    ) -> SevenZippyResult<()> {
+        let folder = &self.ms()?.folders[plan.folder_idx];
+        mem_probe::count(mem_probe::Branch::Copy);
+        mem_probe::sample(mem_probe::Branch::Copy);
+        let unpack_size = folder.unpack_sizes.first().copied().unwrap_or(0);
+        let packed = plan.packed[0];
+        if packed.len() as u64 != unpack_size {
+            return Err(SevenZippyError::truncated(format!(
+                "Copy coder: packed size {} != unpacked size {}",
+                packed.len(),
+                unpack_size
+            )));
+        }
+        // Absolute file offset of this folder's packed stream (the pread
+        // route only exists for a mapped-archive carrying its file handle).
+        // The pointer arithmetic IS the file offset: `bytes`' slice starts
+        // at file offset 0.
+        let abs_base = self.archive.source_file().map(|_| {
+            (packed.as_ptr() as usize - self.archive.bytes.as_slice().as_ptr() as usize) as u64
+        });
+        let file = self.archive.source_file().map(|f| f.as_ref());
+        for &(idx, offset, size) in &plan.members {
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+            if end > packed.len() as u64 {
+                return Err(SevenZippyError::truncated(format!(
+                    "folder {} packed to {} bytes but sub-stream {} needs \
+                     bytes {offset}..{end}",
+                    plan.folder_idx,
+                    packed.len(),
+                    idx,
+                )));
+            }
+            let Some(target) = targets[idx].as_ref() else {
+                return Err(SevenZippyError::invalid_argument(format!(
+                    "file {idx} has a sub-stream but no extraction target"
+                )));
+            };
+            if let (Some(file), Some(abs_base)) = (file, abs_base) {
+                stream_span_pread(file, abs_base + offset, end - offset, target)?;
+            } else {
+                let slice = &packed[offset as usize..end as usize];
+                target
+                    .write_at(0, slice)
+                    .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
+            }
+        }
+        mem_probe::sample(mem_probe::Branch::Copy);
+        #[cfg(test)]
+        if plan.blocks.is_none() {
+            crate::pipeline::decode_tap::bump();
+        }
+        Ok(())
+    }
+
+    /// The `main_streams` info, or the shared invalid-header error.
+    fn ms(&self) -> SevenZippyResult<&'a container::UnpackedStreams> {
+        self.archive
+            .header
+            .main_streams
+            .as_ref()
+            .ok_or_else(|| SevenZippyError::invalid_header("archive has no main-streams info"))
+    }
+
+    /// Fold the archive's stream-carrying files into one plan per folder
+    /// (the grouped routes' fold), fetching each folder's packed slices and
+    /// flagging Copy folders for the identity dispatch.
+    fn build_target_plans(&self, password: Option<&str>) -> SevenZippyResult<Vec<FolderPlan<'a>>> {
+        let ms = self.ms()?;
+        let slots = self.archive.header.file_substream_slots()?;
+        let mut plans: Vec<FolderPlan> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let (folder_idx, offset) = ms.folder_offset_for_substream(*slot)?;
+            let size = ms.substream_size(*slot)?;
+            match plans.last_mut() {
+                Some(plan) if plan.folder_idx == folder_idx => {
+                    plan.members.push((idx, offset, size));
+                }
+                _ => plans.push(FolderPlan {
+                    folder_idx,
+                    members: vec![(idx, offset, size)],
+                    packed: Vec::new(),
+                    props_byte: None,
+                    blocks: None,
+                    copy: false,
+                }),
+            }
+        }
+        for plan in &mut plans {
+            let folder = &ms.folders[plan.folder_idx];
+            plan.packed = self.packed_slices_for_folder(folder, ms)?;
+            plan.copy = password.is_none()
+                && folder.coders.len() == 1
+                && folder.bonds.is_empty()
+                && folder.coders[0].method_id == container::MethodId::copy();
+        }
+        Ok(plans)
     }
 }
 
