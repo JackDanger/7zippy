@@ -29,7 +29,10 @@ crc32fast = "1"
 # Codec sub-crates (feature-gated).
 lazippy    = { version = "0.0.1", path = "../lazippy",    optional = true }
 pippyzippy = { version = "0.0.1", path = "../pippyzippy", optional = true }
-bzippy2    = { version = "0.0.1", path = "../bzippy2",    optional = true }
+# The engine-streaming PR (JackDanger/bzippy2 engine-streaming) carries the
+# additive decode_streaming API this route consumes; on its merge this
+# returns to the sibling path dep.
+bzippy2    = { version = "0.0.1", git = "https://github.com/JackDanger/bzippy2.git", branch = "engine-streaming", optional = true }
 # BCJ filters via jumpzippy sub-crate (wraps lzma-rust2 BCJ backend in Phase 1).
 jumpzippy   = { version = "0.0.1", path = "../jumpzippy",  optional = true }
 # lazippier was renamed to xzippy upstream (2026-05-18, JackDanger/lazippier →

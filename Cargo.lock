@@ -109,6 +109,7 @@ dependencies = [
 [[package]]
 name = "bzippy2"
 version = "0.0.1"
+source = "git+https://github.com/JackDanger/bzippy2.git?branch=engine-streaming#a4a412adef8c2f62783bff900942bd01b9ff6e39"
 dependencies = [
  "bzip2",
  "thiserror",

@@ -221,6 +221,64 @@ fn block_schedule_targets_write_member_spans() {
     assert_eq!(one, expected);
 }
 
+/// A multi-block BZip2 member through the streamed route: the engine
+/// hands back one fragment per decoded block and the route writes each
+/// fragment at its member offset — exactly the collect route's bytes
+/// (which decode the whole member in memory first).
+#[cfg(feature = "bzip2")]
+#[test]
+fn bzip2_stream_targets_match_collect_route_on_multiblock() {
+    // ~3 MB of alternating compressible runs and pseudo-random bytes:
+    // hundreds of 100 KB bzip2 blocks at level 1.
+    let data: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|i| {
+            if i % 2 == 0 {
+                (i & 0x1f) as u8
+            } else {
+                ((i * 31) % 251) as u8
+            }
+        })
+        .collect();
+    let packed = bzippy2::encode(&data, 1).unwrap();
+    let folder = FolderMeta {
+        coders: vec![CoderMeta {
+            method_id: MethodId::bzip2(),
+            num_in_streams: 1,
+            num_out_streams: 1,
+            properties: Vec::new(),
+        }],
+        bonds: vec![],
+        packed_stream_indices: vec![0],
+        unpack_sizes: vec![data.len() as u64],
+        unpack_crc: Some(crate::container::crc::crc32(&data)),
+    };
+    let mut builder = ArchiveBuilder::new();
+    builder.add_encoded_file(
+        "one.bin",
+        vec![packed],
+        folder,
+        crate::container::crc::crc32(&data),
+    );
+    let bytes = builder.build().unwrap();
+
+    let archive = Archive::from_vec(bytes).unwrap();
+    let collect = archive
+        .reader()
+        .extract_all_parallel_with_threads(4)
+        .unwrap_or_else(|e| panic!("collect route failed: {e}"));
+
+    let dir = TempDir::new().unwrap();
+    let grouped = run_grouped_targets(&archive, dir.path(), None);
+    assert_files_match("bzip2 multiblock grouped", &collect, &grouped);
+
+    let dir = TempDir::new().unwrap();
+    let blocks = run_block_targets(&archive, dir.path(), None);
+    assert_files_match("bzip2 multiblock schedule", &collect, &blocks);
+
+    let one = std::fs::read(dir.path().join("m00")).unwrap();
+    assert_eq!(one, data);
+}
+
 /// The digest targets fold to the header's sub-stream CRCs wherever the
 /// archive carries one (the `t` route's verification shape, fragment-wise).
 #[test]

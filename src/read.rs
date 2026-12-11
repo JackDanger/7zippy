@@ -1232,9 +1232,13 @@ pub(crate) mod mem_probe {
         AesFolder,
         /// The Copy-identity route (packed-slice / positional-read writes).
         Copy,
+        /// A single-coder BZip2 folder decoded fragment-wise: the engine's
+        /// per-block sink hands back each block's output span, fanned into
+        /// the member targets as it decodes (no folder-sized buffer).
+        StreamFolder,
     }
 
-    const BRANCHES: usize = 4;
+    const BRANCHES: usize = 5;
     static ENABLED: AtomicUsize = AtomicUsize::new(0); // 0 unknown, 1 off, 2 on
     static JOBS: [AtomicUsize; BRANCHES] = [const { AtomicUsize::new(0) }; BRANCHES];
     static PEAK_KB: [AtomicUsize; BRANCHES] = [const { AtomicUsize::new(0) }; BRANCHES];
@@ -1264,6 +1268,7 @@ pub(crate) mod mem_probe {
             Branch::WholeFolder => 1,
             Branch::AesFolder => 2,
             Branch::Copy => 3,
+            Branch::StreamFolder => 4,
         };
         JOBS[slot].fetch_add(1, Ordering::Relaxed);
     }
@@ -1278,6 +1283,7 @@ pub(crate) mod mem_probe {
             Branch::WholeFolder => 1,
             Branch::AesFolder => 2,
             Branch::Copy => 3,
+            Branch::StreamFolder => 4,
         };
         if let Some(kb) = resident_kb() {
             PEAK_KB[slot].fetch_max(kb, Ordering::Relaxed);
@@ -1294,6 +1300,7 @@ pub(crate) mod mem_probe {
             ("whole-folder", 1),
             ("aes-folder", 2),
             ("copy", 3),
+            ("stream-folder", 4),
         ] {
             if JOBS[slot].load(Ordering::Relaxed) == 0 {
                 continue;
@@ -1889,6 +1896,23 @@ impl<'a> ArchiveReader<'a> {
             return self.write_copy_plan_to_targets(plan, targets);
         }
         let folder = &self.ms()?.folders[plan.folder_idx];
+        // The engine-streaming axis (the memory-axis audit's open row): a
+        // single-coder BZip2 folder decodes block-by-block straight into the
+        // member targets — the folder output never exists whole (the sink
+        // destination), while the collect routes keep the whole-Vec
+        // `decode` API. Chained, AES and multi-coder folders keep the
+        // whole-folder route: their engines expose whole-slice APIs only,
+        // and the bond-graph walk is untouched.
+        if password.is_none()
+            && folder.coders.len() == 1
+            && folder.bonds.is_empty()
+            && plan.packed.len() == 1
+            && folder.coders[0].num_in_streams == 1
+            && folder.coders[0].num_out_streams == 1
+            && folder.coders[0].method_id == container::MethodId::bzip2()
+        {
+            return self.write_bzip2_fragments(plan, targets, debug);
+        }
         let mut branch = mem_probe::Branch::WholeFolder;
         #[cfg(feature = "aes")]
         if password.is_some() && pipeline::aes_folder::has_aes_coder(folder) {
@@ -1927,6 +1951,58 @@ impl<'a> ArchiveReader<'a> {
             }
         }
         fan_spans(plan.members.as_slice(), targets, 0, &decoded)
+    }
+
+    /// Single-coder BZip2 folder decoded straight into the member targets:
+    /// the engine hands back one fragment per decoded block, each fanned into
+    /// the members whose sub-stream spans intersect it (a kernel pwrite per
+    /// member span — no folder-sized buffer exists on this route; the engine
+    /// itself holds only its decode windows plus one block's expansion).
+    /// Sub-stream accounting like the whole-folder route: a member span
+    /// running past the decoded stream is a header lie, surfaced after the
+    /// stream (the fragments were already written).
+    fn write_bzip2_fragments(
+        &self,
+        plan: &FolderPlan,
+        targets: &[Option<ExtractTarget>],
+        debug: bool,
+    ) -> SevenZippyResult<()> {
+        let branch = mem_probe::Branch::StreamFolder;
+        mem_probe::count(branch);
+        mem_probe::sample(branch);
+        let t_job = debug.then(Instant::now);
+        let packed = plan.packed.first().copied().unwrap_or(&[]);
+        let members = plan.members.as_slice();
+        let mut stream_end = 0u64;
+        let written = pipeline::bzip2::decode_fragments(packed, &mut |pos: u64, frag: &[u8]| {
+            mem_probe::sample(branch);
+            stream_end = pos + frag.len() as u64;
+            fan_spans(members, targets, pos, frag)
+        });
+        let t_decode = t_job.map(|t| t.elapsed());
+        if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
+            eprintln!(
+                "[extract] folder {} ({} MB packed): bzip2 stream decode {:.2} ms",
+                plan.folder_idx,
+                refs.iter().map(|p| p.len()).sum::<usize>() / (1 << 20),
+                decode.as_secs_f64() * 1e3,
+            );
+        }
+        let written = written?;
+        mem_probe::sample(branch);
+        for &(idx, offset, size) in members {
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+            if end > written as u64 {
+                return Err(SevenZippyError::truncated(format!(
+                    "folder {} decoded to {} bytes but sub-stream {} needs \
+                     bytes {offset}..{end}",
+                    plan.folder_idx, written, idx
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Copy-identity folder: the packed stream IS the unpacked stream, so
