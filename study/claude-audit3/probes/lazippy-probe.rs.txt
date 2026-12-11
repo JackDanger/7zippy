@@ -1,0 +1,7 @@
+fn main(){
+  let a:Vec<String>=std::env::args().collect();
+  let all=std::fs::read(&a[1]).unwrap(); let ps:usize=a[2].parse().unwrap(); let us:u64=a[3].parse().unwrap();
+  let packed=&all[32..32+ps]; let props:Vec<u8>=hex(&a[4]);
+  let out=lazippy::decode::decode_7z(packed,&props,us).unwrap(); println!("{}",out.len());
+}
+fn hex(s:&str)->Vec<u8>{ (0..s.len()/2).map(|i|u8::from_str_radix(&s[2*i..2*i+2],16).unwrap()).collect() }

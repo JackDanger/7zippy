@@ -1,0 +1,16 @@
+fn status(k:&str)->u64{ std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l|l.starts_with(k)).map(|l|l.split_whitespace().nth(1).unwrap().parse().unwrap()).unwrap_or(0)}
+fn main(){
+  let a:Vec<String>=std::env::args().collect();
+  // seq: triples file packed declared ; decodes in THIS thread, prints RSS after each (output dropped)
+  let mut i=2;
+  println!("start rss={}KB",status("VmRSS"));
+  while i+2<a.len(){
+    let all=std::fs::read(&a[i]).unwrap(); let ps:usize=a[i+1].parse().unwrap(); let packed=all[32..32+ps].to_vec(); drop(all);
+    let declared:usize=a[i+2].parse().unwrap();
+    let base=status("VmRSS");
+    let out=gzippy::decompress_raw_declared(&packed,declared).unwrap();
+    let l=out.len(); drop(out);
+    println!("{} len={} rss_after_drop={}KB (input held {}KB, rss before {}KB) hwm={}KB",a[i],l,status("VmRSS"),packed.len()/1024,base,status("VmHWM"));
+    i+=3;
+  }
+}

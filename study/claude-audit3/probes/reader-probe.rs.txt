@@ -1,0 +1,21 @@
+use sevenzippy::Archive;
+use std::time::Instant;
+fn status(k:&str)->u64{ std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l|l.starts_with(k)).map(|l|l.split_whitespace().nth(1).unwrap().parse().unwrap()).unwrap_or(0)}
+fn main(){
+  let a:Vec<String>=std::env::args().collect();
+  let mode=&a[1]; let path=&a[2];
+  let ar=Archive::from_file(std::path::Path::new(path)).unwrap();
+  let n=ar.file_count();
+  let t=Instant::now();
+  match mode.as_str(){
+   "loop"=>{ let calls:usize=a[3].parse().unwrap(); let r=ar.reader(); let mut b=0; for i in 0..calls{ b+=r.extract(i%n).unwrap().len(); } println!("loop calls={calls} bytes={b} wall={:.3} counters={:?}",t.elapsed().as_secs_f64(),r.memo_counters());}
+   "alt"=>{ // alternate between index x and y (different folders)
+      let x:usize=a[3].parse().unwrap(); let y:usize=a[4].parse().unwrap(); let calls:usize=a[5].parse().unwrap(); let r=ar.reader(); for i in 0..calls{ r.extract(if i%2==0{x}else{y}).unwrap(); } println!("alt calls={calls} wall={:.3} counters={:?}",t.elapsed().as_secs_f64(),r.memo_counters());}
+   "conc"=>{ let th:usize=a[3].parse().unwrap(); let r=ar.reader(); std::thread::scope(|s|{ for k in 0..th{ let r=&r; s.spawn(move||{ r.extract(k%n.max(1)).unwrap(); }); } }); println!("conc threads={th} wall={:.3} counters={:?} hwm={}KB",t.elapsed().as_secs_f64(),r.memo_counters(),status("VmHWM"));}
+   "retain"=>{ let r=ar.reader(); let before=status("RssAnon"); let v=r.extract(0).unwrap(); let l=v.len(); drop(v); let after=status("RssAnon"); let hwm=status("VmHWM"); drop(r); let dropped=status("RssAnon"); println!("retain member={l} anon_before={before}KB anon_after_call={after}KB hwm={hwm}KB anon_after_reader_drop={dropped}KB");}
+   "fresh"=>{ let calls:usize=a[3].parse().unwrap(); for i in 0..calls{ ar.reader().extract(i%n).unwrap(); } println!("fresh calls={calls} wall={:.3}",t.elapsed().as_secs_f64());}
+   "late"=>{ let r=ar.reader(); let f=std::fs::OpenOptions::new().write(true).open(path).unwrap(); f.set_len(512).unwrap(); let idx:usize=a[3].parse().unwrap(); println!("late: {:?}", r.extract(idx).map(|v|v.len()).map_err(|e|e.to_string())); }
+   "all"=>{ let r=ar.reader(); let _v=r.extract_all().unwrap(); println!("all wall={:.3}",t.elapsed().as_secs_f64());}
+   _=>panic!()
+  }
+}
