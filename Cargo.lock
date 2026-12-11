@@ -502,9 +502,9 @@ dependencies = [
 
 [[package]]
 name = "gzippy"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f7205bdcda63e78f0b68b7487b5074208c0a9655fe20c79212ffa717a40d3ed"
+checksum = "b1f930c2d0705c5c824b5df1a93ca8f9ab56af43e0a28462e10fe962138ec0ed"
 dependencies = [
  "allocator-api2",
  "anyhow",
