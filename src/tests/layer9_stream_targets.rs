@@ -279,6 +279,96 @@ fn bzip2_stream_targets_match_collect_route_on_multiblock() {
     assert_eq!(one, data);
 }
 
+/// The AES bare pair ([`ArchiveBuilder::add_encrypted_file`], the 7zz-`-p`
+/// shape) streams its LZMA2 stage on password runs: the streamed route's
+/// member bytes are the collect route's, byte for byte. `aes_lzma2.7z` is
+/// 7zz's own bare pair (its LZMA2 lane is the streamed route); the other
+/// shape is the AES-over-chain (BCJ between LZMA2 and the member), which
+/// keeps the whole-folder route by contract — both must stay identical.
+#[cfg(feature = "aes")]
+#[test]
+fn aes_pair_target_routes_match_collect_route() {
+    for (name, password) in [
+        ("aes_lzma2.7z", "test1234"),
+        ("bcj_lzma2_aes.7z", "bcj-chain-2026"),
+    ] {
+        let path = fixture_path(name);
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+        let collect = archive
+            .reader()
+            .extract_all_parallel_with_password_and_threads(password, 4)
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let grouped = run_password_grouped(&archive, dir.path(), password);
+        assert_files_match(name, &collect, &grouped);
+    }
+
+    // The builder's own bare pair (our writer's AES-256 + LZMA2 shape).
+    let src_dir = TempDir::new().unwrap();
+    let payload_path = src_dir.path().join("enc.bin");
+    std::fs::write(&payload_path, fixtures_payload(700_000)).unwrap();
+    let archive_path = src_dir.path().join("enc.7z");
+    let mut builder = ArchiveBuilder::new();
+    {
+        let password = "pr-scale-2026";
+        builder.add_encrypted_file("enc.bin", std::fs::read(&payload_path).unwrap(), password);
+        let bytes = builder.build().unwrap();
+        std::fs::write(&archive_path, bytes).unwrap();
+    }
+    let archive = Archive::from_vec(std::fs::read(&archive_path).unwrap()).unwrap();
+    assert!(
+        archive
+            .header()
+            .main_streams
+            .as_ref()
+            .map(|ms| ms.folders.iter().any(|f| f
+                .coders
+                .iter()
+                .any(|c| c.method_id == crate::container::MethodId::aes_sha256())))
+            .unwrap_or(false),
+        "the builder must write the AES-bare-pair shape"
+    );
+    let collect = archive
+        .reader()
+        .extract_all_parallel_with_password_and_threads("pr-scale-2026", 4)
+        .unwrap();
+    let dir = TempDir::new().unwrap();
+    let grouped = run_password_grouped(&archive, dir.path(), "pr-scale-2026");
+    assert_files_match("builder aes pair", &collect, &grouped);
+}
+
+/// Password-run grouped route over pre-created member files.
+#[cfg(feature = "aes")]
+fn run_password_grouped(archive: &Archive, dir: &std::path::Path, password: &str) -> Vec<Vec<u8>> {
+    let targets = file_targets_for(archive, dir);
+    archive
+        .reader()
+        .extract_all_grouped_targets(Some(password), 4, &targets)
+        .unwrap_or_else(|e| panic!("aes-pair grouped route failed: {e}"));
+    read_back_by_slotless(archive, dir)
+}
+
+/// A pseudorandom but deterministic payload at the 700 KB scale so the
+/// builder's `add_encrypted_file` produces multi-chunk LZMA2 streams.
+#[cfg(feature = "aes")]
+fn fixtures_payload(len: usize) -> Vec<u8> {
+    let mut s = 0x2B1E_992A_C7C5u64;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        out.extend_from_slice(&s.to_le_bytes());
+        // Interleave repeated phrases so the LZMA2 stage writes
+        // uncompressed passthrough chunks occasionally.
+        out.extend_from_slice(b"phrase ");
+        out.extend_from_slice(&[0u8; 4096]);
+    }
+    out.truncate(len);
+    out
+}
+
 /// The digest targets fold to the header's sub-stream CRCs wherever the
 /// archive carries one (the `t` route's verification shape, fragment-wise).
 #[test]

@@ -155,6 +155,67 @@ impl Coder for Lzma2Coder {
     }
 }
 
+// ── streamed decode into extraction targets (the memory axis's row) ───────────
+
+/// Streamed decode into extraction targets: decode `packed` as a raw LZMA2
+/// chunk stream and hand every engine-level chunk boundary's bytes to
+/// `fragment` with its folder-output offset, in stream order. The engine
+/// (`xzippy::decode::decode_7z_streaming`, the additive branch of the whole
+/// production chunk walk) never holds the folder output — its memory stays
+/// at window scale (the readable dictionary tail plus one chunk's writes) —
+/// where [`Lzma2Coder::decode`] materialises it for the collect routes,
+/// which keep their whole-Vec `decode` API. The bytes written are exactly
+/// [`Lzma2Coder::decode`]'s: same decode internals, same chunk walk, same
+/// accept/reject behaviour and error classes (a decode failure surfaces as
+/// a `Coder` error; a target write failure as the engine's io error).
+///
+/// Returns the total decoded length.
+pub(crate) fn decode_lzma2_fragments(
+    packed: &[u8],
+    props_byte: u8,
+    unpack_size: u64,
+    fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+) -> SevenZippyResult<usize> {
+    struct Fan<'f> {
+        fragment: &'f mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+        pos: u64,
+        abort: Option<SevenZippyError>,
+    }
+
+    impl std::io::Write for Fan<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match (self.fragment)(self.pos, buf) {
+                Ok(()) => {
+                    self.pos += buf.len() as u64;
+                    Ok(buf.len())
+                }
+                Err(e) => {
+                    self.abort = Some(e);
+                    Err(std::io::Error::other("extract target write failed"))
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut fan = Fan {
+        fragment,
+        pos: 0,
+        abort: None,
+    };
+    let res = lazippier::decode::decode_7z_streaming(packed, &[props_byte], unpack_size, &mut fan);
+    match fan.abort.take() {
+        Some(e) => Err(e),
+        None => {
+            res.map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+            Ok(fan.pos as usize)
+        }
+    }
+}
+
 // ── dict-reset block fan-out (7ZIPPY_BLOCK_DECODE) ────────────────────────────
 //
 // The batch decode routes fan folder jobs across workers (read.rs), but the

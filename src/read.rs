@@ -1913,6 +1913,48 @@ impl<'a> ArchiveReader<'a> {
         {
             return self.write_bzip2_fragments(plan, targets, debug);
         }
+        // The engine-streaming axis (the memory-axis audit's open row): a
+        // single-coder LZMA2 folder decodes chunk-by-chunk straight into
+        // the member targets — the folder output never exists whole (the
+        // sink destination), while the collect routes keep the whole-Vec
+        // `decode` API. The knob's multi-block cut rides further out;
+        // unsplittable or single-run folders land here (knob-off
+        // single-member runs included). The AES bare pair (the decrypt
+        // stage's own output is the LZMA2 stream) streams its LZMA2 stage
+        // the same way on password runs — the decrypt stays an owned
+        // buffer (its ciphertext, the stream's compressed size), the
+        // member never materialises. Chained filter folders (BCJ/Delta
+        // under LZMA2) and multi-coder shapes keep the whole-folder route:
+        // their transforms need the whole stream, and the bond-graph walk
+        // is untouched.
+        if password.is_none()
+            && folder.coders.len() == 1
+            && folder.bonds.is_empty()
+            && plan.packed.len() == 1
+            && folder.coders[0].num_in_streams == 1
+            && folder.coders[0].num_out_streams == 1
+            && folder.coders[0].method_id == container::MethodId::lzma2()
+            && folder.coders[0].properties.len() == 1
+        {
+            return self.write_lzma2_fragments(plan, targets, debug);
+        }
+        #[cfg(feature = "aes")]
+        if password.is_some()
+            && folder.coders.len() == 2
+            && folder.bonds.len() == 1
+            && folder.bonds[0].in_index == 1
+            && folder.bonds[0].out_index == 0
+            && plan.packed.len() == 1
+            && folder.coders[0].num_in_streams == 1
+            && folder.coders[0].num_out_streams == 1
+            && folder.coders[1].num_in_streams == 1
+            && folder.coders[1].num_out_streams == 1
+            && folder.coders[0].method_id == container::MethodId::aes_sha256()
+            && folder.coders[1].method_id == container::MethodId::lzma2()
+            && folder.coders[1].properties.len() == 1
+        {
+            return self.write_aes_lzma2_pair_fragments(plan, targets, password, debug);
+        }
         let mut branch = mem_probe::Branch::WholeFolder;
         #[cfg(feature = "aes")]
         if password.is_some() && pipeline::aes_folder::has_aes_coder(folder) {
@@ -2068,6 +2110,135 @@ impl<'a> ArchiveReader<'a> {
         #[cfg(test)]
         if plan.blocks.is_none() {
             crate::pipeline::decode_tap::bump();
+        }
+        Ok(())
+    }
+
+    /// Single-coder LZMA2 folder decoded straight into the member targets:
+    /// the engine hands back one fragment per LZMA2 chunk boundary and per
+    /// dictionary reset, each fanned into the members whose sub-stream
+    /// spans intersect it (a kernel pwrite per member span — no
+    /// folder-sized buffer exists on this route). Sub-stream accounting
+    /// like the whole-folder route: a member span running past the decoded
+    /// stream is a header lie, surfaced after the stream (the fragments
+    /// were already written).
+    fn write_lzma2_fragments(
+        &self,
+        plan: &FolderPlan,
+        targets: &[Option<ExtractTarget>],
+        debug: bool,
+    ) -> SevenZippyResult<()> {
+        let branch = mem_probe::Branch::StreamFolder;
+        mem_probe::count(branch);
+        mem_probe::sample(branch);
+        let t_job = debug.then(Instant::now);
+        let folder = &self.ms()?.folders[plan.folder_idx];
+        let packed = plan.packed.first().copied().unwrap_or(&[]);
+        let members = plan.members.as_slice();
+        let mut stream_end = 0u64;
+        let written = pipeline::lzma2::decode_lzma2_fragments(
+            packed,
+            folder.coders[0].properties[0],
+            folder.unpack_sizes.first().copied().unwrap_or(0),
+            &mut |pos: u64, frag: &[u8]| {
+                mem_probe::sample(branch);
+                stream_end = pos + frag.len() as u64;
+                fan_spans(members, targets, pos, frag)
+            },
+        );
+        let t_decode = t_job.map(|t| t.elapsed());
+        if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
+            eprintln!(
+                "[extract] folder {} ({} MB packed): lzma2 stream decode {:.2} ms",
+                plan.folder_idx,
+                refs.iter().map(|p| p.len()).sum::<usize>() / (1 << 20),
+                decode.as_secs_f64() * 1e3,
+            );
+        }
+        let written = written?;
+        mem_probe::sample(branch);
+        for &(idx, offset, size) in members {
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+            if !(end <= stream_end) {
+                return Err(SevenZippyError::truncated(format!(
+                    "folder {} decoded to {} bytes but sub-stream {} needs \
+                     bytes {offset}..{end}",
+                    plan.folder_idx, written, idx,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The AES bare pair (an AES coder then an LZMA2 coder over one bond)
+    /// on a password run: the decrypt stage runs exactly as the bond-graph
+    /// route runs it — the cached-KDF in-place CBC over an owned ciphertext
+    /// buffer (its own compressed size, the same bytes the walk hands to
+    /// the LZMA2 stage) — then the LZMA2 stage streams per chunk into the
+    /// member targets. The member never materialises; the decrypt's owned
+    /// ciphertext stays a compressed-size buffer (the whole-Vec chain walk
+    /// holds it plus the plaintext).
+    #[cfg(feature = "aes")]
+    fn write_aes_lzma2_pair_fragments(
+        &self,
+        plan: &FolderPlan,
+        targets: &[Option<ExtractTarget>],
+        password: Option<&str>,
+        debug: bool,
+    ) -> SevenZippyResult<()> {
+        let branch = mem_probe::Branch::StreamFolder;
+        mem_probe::count(branch);
+        mem_probe::sample(branch);
+        let t_job = debug.then(Instant::now);
+        let folder = &self.ms()?.folders[plan.folder_idx];
+        let packed = plan.packed.first().copied().unwrap_or(&[]);
+        // The decrypt stage exactly as the recapitulated bond-graph route
+        // produces it: the password-carrying coder, the AES stage's own
+        // declared stream length, the same cached KDF and in-place CBC
+        // (an owned ciphertext buffer of the stream's compressed size).
+        let decrypt = pipeline::aes_folder::AesDecryptCoder::new(
+            &folder.coders[0],
+            password.expect("the password route carries the password"),
+        );
+        let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
+        let lzma2_stream =
+            crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared)?;
+        let members = plan.members.as_slice();
+        let mut stream_end = 0u64;
+        let written = pipeline::lzma2::decode_lzma2_fragments(
+            &lzma2_stream,
+            folder.coders[1].properties[0],
+            folder.unpack_sizes.get(1).copied().unwrap_or(0),
+            &mut |pos: u64, frag: &[u8]| {
+                mem_probe::sample(branch);
+                stream_end = pos + frag.len() as u64;
+                fan_spans(members, targets, pos, frag)
+            },
+        );
+        let t_decode = t_job.map(|t| t.elapsed());
+        if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
+            eprintln!(
+                "[extract] folder {} ({} MB packed): aes pair lzma2 stream decode {:.2} ms",
+                plan.folder_idx,
+                refs.iter().map(|p| p.len()).sum::<usize>() / (1 << 20),
+                decode.as_secs_f64() * 1e3,
+            );
+        }
+        let written = written?;
+        mem_probe::sample(branch);
+        for &(idx, offset, size) in members {
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+            if !(end <= stream_end) {
+                return Err(SevenZippyError::truncated(format!(
+                    "folder {} decoded to {} bytes but sub-stream {} needs \
+                     bytes {offset}..{end}",
+                    plan.folder_idx, written, idx,
+                )));
+            }
         }
         Ok(())
     }
