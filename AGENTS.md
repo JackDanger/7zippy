@@ -1,7 +1,7 @@
 ---
 project: 7zippy
 status: in-progress
-status_description: "Fix round complete: four slice PRs merged (lazippy raw-decode tie band, ppmd zeros/seq ours-under, container-chunk fan-out NO-GO receipted, CBC-encrypt tie band via HotCbc256); v28 codec battery is the standing receipt; LANE_AGREEMENT.md is the lane reconciliation table."
+status_description: "Fix round complete: four slice PRs merged (lazippy raw-decode tie band, ppmd zeros/seq ours-under, container-chunk fan-out NO-GO receipted, CBC-encrypt tie band via HotCbc256); round-2 Claude-audit rows land on main (extract-idx per-Reader memo + mmap SIGBUS guard, study/extract-idx.md); v28 codec battery is the standing receipt; LANE_AGREEMENT.md is the lane reconciliation table."
 last_updated: 2026-12-09
 last_updated_by:
   - human:termag

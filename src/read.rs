@@ -136,6 +136,19 @@ impl Archive {
     /// Open the file and parse; a zero-length file (a stream-less archive is
     /// at least the 32-byte signature, but be robust) reads to an owned
     /// buffer instead of mapping.
+    ///
+    /// Before anything maps, the 32-byte signature header is read with
+    /// bounded positional reads (a short file can never fault this way) and
+    /// the header-declared stream region — bytes `[32, 32 +
+    /// next_header_offset + next_header_size)` — is checked against the
+    /// actual file length: an archive truncated short of its region returns
+    /// [`SevenZippyError::InvalidArgument`] instead of leaving the mapping
+    /// to fault (SIGBUS) when a codec touches a page the file no longer has.
+    /// Pack-span checks at folder-slice time (see
+    /// [`packed_slices_for_folder`](ArchiveReader::packed_slices_for_folder)
+    /// and [`Self::extract`]) re-validate the same boundary with a fresh
+    /// file length; a shrink between the two checkpoints is the documented
+    /// mid-read contract below, divided closer, not eliminated.
     fn open_file_bytes(
         path: &std::path::Path,
         password: Option<&str>,
@@ -149,7 +162,45 @@ impl Archive {
         // the contract is stated on `from_file`'s docs.
         let bytes = match len {
             0 => ArchiveBytes::Owned(Vec::new()),
-            _ => ArchiveBytes::Mapped(unsafe { memmap2::Mmap::map(&file)? }),
+            _ => {
+                use std::os::unix::fs::FileExt;
+                let mut sig = [0u8; 32];
+                let mut got = 0usize;
+                while got < sig.len() {
+                    let n = file.read_at(&mut sig[got..], got as u64)?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                if got < sig.len() {
+                    return Err(SevenZippyError::invalid_argument(format!(
+                        "archive file is {len} bytes; the 32-byte signature header \
+                         must come first"
+                    )));
+                }
+                let sig_header = container::SignatureHeader::parse(&sig)?;
+                let region_end = sig_header
+                    .next_header_offset
+                    .checked_add(sig_header.next_header_size)
+                    .and_then(|region| region.checked_add(32))
+                    .ok_or_else(|| {
+                        SevenZippyError::invalid_argument(
+                            "signature header stream region overflows u64",
+                        )
+                    })?;
+                if len < region_end {
+                    return Err(SevenZippyError::invalid_argument(format!(
+                        "archive file is {len} bytes but the header's stream region \
+                         needs bytes up to {region_end} (file truncated?)"
+                    )));
+                }
+                // Mapping happens only after the file is proven to contain
+                // the whole header-declared region: no parse access can
+                // touch a page beyond EOF, so the SIGBUS window starts not
+                // at the header but at a file rewritten mid-read after open.
+                ArchiveBytes::Mapped(unsafe { memmap2::Mmap::map(&file)? })
+            }
         };
         Self::parse_bytes_with(bytes, password, Some(std::sync::Arc::new(file)))
     }
@@ -223,7 +274,12 @@ impl Archive {
 
     /// Borrow an [`ArchiveReader`] that can extract file contents.
     pub fn reader(&self) -> ArchiveReader<'_> {
-        ArchiveReader { archive: self }
+        ArchiveReader {
+            archive: self,
+            memo: std::sync::Mutex::new(None),
+            memo_hits: std::sync::atomic::AtomicU64::new(0),
+            memo_misses: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// The archive file handle when parsed from one ([`from_file`](Self::from_file)).
@@ -251,6 +307,28 @@ impl Archive {
 /// Extraction handle borrowed from an [`Archive`].
 pub struct ArchiveReader<'a> {
     archive: &'a Archive,
+    /// Per-Reader decode memo (see [`ArchiveReader::memo_counters`]): one
+    /// slot holding the most recent folder decode, keyed by its folder index
+    /// and the route that produced it.
+    memo: std::sync::Mutex<Option<MemoSlot>>,
+    /// Telemetry: extract calls served from the memo (a slice copy, no
+    /// re-decode) vs calls that had to decode their folder.
+    memo_hits: std::sync::atomic::AtomicU64,
+    memo_misses: std::sync::atomic::AtomicU64,
+}
+
+/// One memo slot: the decoded folder output kept for reuse, with the key it
+/// was cached under. The Arc lets `extract_substream_slot` hand out slices
+/// while the cache holds the buffer; the memory cost is one folder output at
+/// a time (the reader drops it when a different folder replaces the slot, or
+/// on the reader's own drop).
+struct MemoSlot {
+    folder_idx: usize,
+    /// Whether a password route decoded this folder (plain `extract` and
+    /// `extract_with_password` stay separate: a plain lookup must never
+    /// serve an AES folder's decrypted output).
+    password_route: bool,
+    output: std::sync::Arc<Vec<u8>>,
 }
 
 impl<'a> ArchiveReader<'a> {
@@ -261,6 +339,17 @@ impl<'a> ArchiveReader<'a> {
     /// by a sub-stream of one folder ("solid" folders carry several files).
     /// The owning folder is decoded in full and the sub-stream's byte range
     /// sliced out.
+    ///
+    /// Repeated calls through **the same reader** reuse the owning folder's
+    /// decoded output: the reader keeps a one-slot memo of the most recent
+    /// folder decode (keyed by folder index), so the embedder pattern of
+    /// walking `extract(i)` across the members of one solid folder decodes
+    /// the folder once, not once per member — the batch route
+    /// ([`extract_all`](Self::extract_all)) already had this shape; this
+    /// memo is the per-member-API equivalent. The memo lives with the
+    /// reader: it holds at most one folder's output, it is replaced when a
+    /// call lands on a different folder, and no Archive keeps a reference.
+    /// See [`memo_counters`](Self::memo_counters) for the telemetry.
     ///
     /// # Errors
     ///
@@ -283,9 +372,7 @@ impl<'a> ArchiveReader<'a> {
         // Entries without packed data extract to the empty byte string.
         let slot = self.substream_slot(idx, ms)?;
 
-        self.extract_substream_slot(slot, ms, move |folder, refs| {
-            pipeline::decode_folder(folder, refs)
-        })
+        self.extract_substream_slot(slot, ms, false, None)
     }
 
     /// Extract file `idx` from an AES-encrypted archive using the given password.
@@ -307,9 +394,7 @@ impl<'a> ArchiveReader<'a> {
             })?;
 
         let slot = self.substream_slot(idx, ms)?;
-        self.extract_substream_slot(slot, ms, move |folder, refs| {
-            pipeline::decode_folder_with_password(folder, refs, password)
-        })
+        self.extract_substream_slot(slot, ms, true, Some(password))
     }
 
     /// The flat sub-stream slot feeding file `idx`; `None` for entries with no
@@ -340,35 +425,86 @@ impl<'a> ArchiveReader<'a> {
 
     /// Decode the owning folder and slice out sub-stream `slot`'s byte range.
     ///
-    /// `decode` is the folder decode route (plain or password-derived).
-    fn extract_substream_slot<D>(
+    /// The reader's one-slot memo ([`ArchiveReader::memo_counters`]) short-
+    /// circuits the decode when this call lands on the same folder the last
+    /// call decoded (same folder index, same route): the sub-stream is then
+    /// a plain slice copy out of the cached output. A miss decodes the
+    /// folder, keeps the output in the slot (validated bounds first), and
+    /// slices from the copy — which is what the pre-memo code returned.
+    fn extract_substream_slot(
         &self,
         slot: Option<usize>,
         ms: &container::UnpackedStreams,
-        mut decode: D,
-    ) -> SevenZippyResult<Vec<u8>>
-    where
-        D: FnMut(&container::Folder, &[&[u8]]) -> SevenZippyResult<Vec<u8>>,
-    {
+        password_route: bool,
+        password: Option<&str>,
+    ) -> SevenZippyResult<Vec<u8>> {
         let Some(slot) = slot else {
             return Ok(Vec::new());
         };
         let (folder_idx, offset) = ms.folder_offset_for_substream(slot)?;
         let size = ms.substream_size(slot)?;
-        let folder = &ms.folders[folder_idx];
-        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
-        let folder_out = decode(folder, &packed_refs)?;
         let end = offset
             .checked_add(size)
-            .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
-        if folder_out.len() < end as usize {
+            .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?
+            as usize;
+
+        {
+            let memo = self
+                .memo
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = memo.as_ref() {
+                if cached.folder_idx == folder_idx && cached.password_route == password_route {
+                    self.memo_hits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cached.output.len() < end {
+                        return Err(SevenZippyError::truncated(format!(
+                            "folder {folder_idx} decoded to {} bytes but sub-stream {slot} \
+                             needs bytes {offset}..{end}",
+                            cached.output.len()
+                        )));
+                    }
+                    return Ok(cached.output[offset as usize..end].to_vec());
+                }
+            }
+        }
+        self.memo_misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let folder = &ms.folders[folder_idx];
+        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
+        let folder_out = decode_folder_route(folder, &packed_refs, password)?;
+        if folder_out.len() < end {
             return Err(SevenZippyError::truncated(format!(
                 "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs \
                  bytes {offset}..{end}",
                 folder_out.len()
             )));
         }
-        Ok(folder_out[offset as usize..end as usize].to_vec())
+        let output = std::sync::Arc::new(folder_out);
+        *self
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(MemoSlot {
+            folder_idx,
+            password_route,
+            output: std::sync::Arc::clone(&output),
+        });
+        Ok(output[offset as usize..end].to_vec())
+    }
+
+    /// The per-Reader decode memo's counters: `(hits, misses)` over the
+    /// calls this reader has served so far (several counters, since the
+    /// telemetry rides the reader, not the archive). A hit serves the
+    /// sub-stream out of the one-slot cached folder output; a miss decodes.
+    /// Calls for entries without packed data (directories, empty files) are
+    /// not counted. The receipt stage of the round-2 audit quotes these as
+    /// the per-branch counters (`study/extract-idx.md`).
+    pub fn memo_counters(&self) -> (u64, u64) {
+        (
+            self.memo_hits.load(std::sync::atomic::Ordering::Relaxed),
+            self.memo_misses.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Extract all files, returning `(name, bytes)` pairs.
@@ -1013,6 +1149,16 @@ impl<'a> ArchiveReader<'a> {
 
         let full = self.archive.packed_bytes();
         let mut result = Vec::with_capacity(folder.packed_stream_indices.len());
+        // A file-backed archive re-validates its spans against the file's
+        // CURRENT length: truncation after open (the mmap SIGBUS window the
+        // round-2 audit notes) turns into this clean InvalidArgument here,
+        // at the last checkpoint before any mapped page is read. There is
+        // still a shrink-after-stat race — the mid-read contract from
+        // `from_file` covers the remainder.
+        let file_len = self
+            .archive
+            .source_file()
+            .and_then(|f| f.metadata().ok().map(|m| m.len()));
 
         // Determine the base stream index for this folder by counting how many
         // packed streams are consumed by all prior folders.
@@ -1038,6 +1184,15 @@ impl<'a> ArchiveReader<'a> {
                      (packed_data len={})",
                     full.len()
                 )));
+            }
+            if let Some(len) = file_len {
+                let file_end = self.archive.packed_offset + data_end;
+                if file_end as u64 > len {
+                    return Err(SevenZippyError::invalid_argument(format!(
+                        "packed stream {abs_idx} [{data_start}..{data_end}] lies \
+                         beyond the archive file's current {len} bytes (file truncated?)"
+                    )));
+                }
             }
             result.push(&full[data_start..data_end]);
         }
@@ -1979,6 +2134,150 @@ mod tests {
         let archive = Archive::parse(&bytes).unwrap();
         let result = archive.reader().extract(1); // only 1 file (index 0)
         assert!(result.is_err());
+    }
+
+    // ── Per-Reader decode memo (`extract(idx)` reuse) ─────────────────────
+
+    /// A solid folder's members served through ONE reader decode the folder
+    /// exactly once: the first `extract` call is a memo miss, every call on
+    /// the same folder after it (including other members of that folder) is
+    /// a hit. Results stay byte-identical to the batch route's slices and to
+    /// each other. (The pre-memo behaviour was one decode per call — 122.5 s
+    /// for 400 calls over a 32 MB folder per resources.md T2.)
+    #[test]
+    fn solid_extract_one_reader_decodes_folder_once() {
+        let path = fixture_path("solid_multi_lzma2.7z");
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+        let archive = Archive::parse(&bytes).unwrap();
+        assert_eq!(archive.file_count(), 5);
+
+        let reader = archive.reader();
+        let batch = archive.reader().extract_all().unwrap();
+        pipeline::decode_tap::scoped(|| {
+            // The five entries hold three sub-streams (idx 0 is the
+            // directory, idx 1 the empty file — neither touches the memo);
+            // idx 2..4 are this folder's sliced members.
+            let first = reader.extract(2).unwrap();
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                1,
+                "first extract(idx) call decodes the owning folder once"
+            );
+            assert_eq!(reader.memo_counters(), (0, 1), "miss on the first call");
+
+            for idx in [2usize, 3, 4] {
+                assert_eq!(
+                    reader.extract(idx).unwrap(),
+                    batch[idx].1,
+                    "file {idx}: memoized extract stays byte-identical to the batch route"
+                );
+            }
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                1,
+                "repeated extract(i) over the members of one solid folder: no re-decode"
+            );
+            assert_eq!(
+                reader.memo_counters(),
+                (3, 1),
+                "3 hits so far, 1 miss total"
+            );
+            assert_eq!(
+                reader.extract(2).unwrap(),
+                first,
+                "byte-identical to the first call's result"
+            );
+            assert_eq!(reader.memo_counters(), (4, 1));
+        });
+    }
+
+    /// The memo holds ONE folder: a call on another folder replaces the slot
+    /// and re-decodes it (one decode per folder visit, offsets of a folder's
+    /// output are never stale). Also contracts the fresh-reader pattern:
+    /// `archive.reader().extract(i)` per call keeps today's per-call decode
+    /// count.
+    #[test]
+    fn extract_memo_holds_one_folder_only() {
+        let path = fixture_path("two_folders_lzma2.7z");
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+        let archive = Archive::from_vec(bytes).unwrap();
+        assert_eq!(archive.file_count(), 2);
+
+        let reader = archive.reader();
+        pipeline::decode_tap::scoped(|| {
+            let first0 = reader.extract(0).unwrap();
+            assert_eq!(pipeline::decode_tap::count_scoped(), 1);
+            let first1 = reader.extract(1).unwrap();
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                2,
+                "second folder replaces the slot: one decode per folder"
+            );
+            assert!(!first1.is_empty(), "second folder produced bytes");
+            assert_eq!(reader.extract(0).unwrap(), first0);
+            assert_eq!(
+                pipeline::decode_tap::count_scoped(),
+                3,
+                "returning to folder 0 re-decodes (one slot, no thrash-free LRU)"
+            );
+            assert_eq!(reader.memo_counters(), (0, 3));
+
+            // Fresh reader per call: the memo is per-Reader, so a call that
+            // builds its reader first decodes every time (documented
+            // behaviour unchanged for that pattern).
+            let before = pipeline::decode_tap::count_scoped();
+            let replayed = archive.reader().extract(0).unwrap();
+            assert_eq!(pipeline::decode_tap::count_scoped(), before + 1);
+            assert_eq!(replayed, first0);
+        });
+    }
+
+    // ── mmap open-time SIGBUS guard ───────────────────────────────────────
+
+    /// A file truncated short of its header-declared stream region opens as
+    /// a clean [`SevenZippyError::InvalidArgument`] instead of a SIGBUS
+    /// crash (resources.md O5), for the committed fixture cut mid stream
+    /// region — and for the runtime-trimmed variants (inside the signature
+    /// header, at the stream region's end minus one byte).
+    #[test]
+    fn truncated_archive_from_file_errors_cleanly() {
+        let path = fixture_path("truncated_solid_lzma2.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes.len() >= 32,
+            "fixture must carry the whole signature header to exercise the region check"
+        );
+        let err = match Archive::from_file(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("truncated archive must not open"),
+        };
+        assert!(
+            matches!(err, SevenZippyError::InvalidArgument(_)),
+            "truncated archive must error InvalidArgument, got {err:?}"
+        );
+
+        // Also: cut within the signature header (clean short-read error),
+        // at end header boundary, and one byte less than the full region.
+        let dir = tempfile::tempdir().unwrap();
+        let paste = dir.path().join("trim.7z");
+        for cut in [31usize, 32, bytes.len() - 1] {
+            std::fs::write(&paste, &bytes[..cut]).unwrap();
+            let err = match Archive::from_file(&paste) {
+                Err(err) => err,
+                Ok(_) => panic!("archive cut at {cut} bytes must not open"),
+            };
+            assert!(
+                matches!(err, SevenZippyError::InvalidArgument(_)),
+                "cut at {cut} bytes must error InvalidArgument, got {err:?}"
+            );
+        }
+
+        // A length-0 file reads to the owned-buffer route and parses as a
+        // truncated container — an error, never a fault.
+        std::fs::write(&paste, b"").unwrap();
+        assert!(Archive::from_file(&paste).is_err());
     }
 
     // ── Folder-shared batch decode ────────────────────────────────────────
