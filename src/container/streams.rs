@@ -82,7 +82,7 @@ pub(crate) fn parse_pack_info(input: &mut &[u8]) -> SevenZippyResult<PackedStrea
 /// Solid archives pack several files into ONE packed stream: folder *k* holds
 /// `num_unpack_streams[k]` sub-streams, and their sizes/CRCs are flattened
 /// folder-major into `unpack_stream_sizes` / `unpack_stream_crcs`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct UnpackedStreams {
     /// All folders in this archive.
     pub folders: Vec<Folder>,
@@ -98,12 +98,73 @@ pub struct UnpackedStreams {
     /// CRC32 per sub-stream, flattened folder-major. Empty when the header
     /// carries no SubStreamsInfo::Crc block.
     pub unpack_stream_crcs: Vec<Option<u32>>,
+    /// Memoized `O(n)` prefix accumulation over `unpack_stream_sizes`
+    /// (`starts[slot]` = byte offset of slot inside its folder's output) plus
+    /// each folder's first flat slot — the per-call linear scans two hops
+    /// down were quadratic over the sub-stream loop when the extract plan
+    /// walked a 200k-member solid folder (2.72 s of `t` vs 7zz's 0.11 s).
+    /// Hashing/eq semantics are the fields only; the memo is an internal
+    /// cache and never compared.
+    start_table: std::sync::OnceLock<(Vec<u64>, Vec<usize>)>,
+}
+
+/// Manual `Clone`: the prefix-sum memo is an internal cache, not part of
+/// the archive's parsed value — a clone starts cold and rebuilds it on
+/// first lookup.
+impl Clone for UnpackedStreams {
+    fn clone(&self) -> Self {
+        Self {
+            folders: self.folders.clone(),
+            num_unpack_streams: self.num_unpack_streams.clone(),
+            unpack_stream_sizes: self.unpack_stream_sizes.clone(),
+            unpack_stream_crcs: self.unpack_stream_crcs.clone(),
+            start_table: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 impl UnpackedStreams {
+    /// Constructor for the container module: a cold (memo-unbuilt) table.
+    pub(crate) fn new(
+        folders: Vec<Folder>,
+        num_unpack_streams: Vec<u64>,
+        unpack_stream_sizes: Vec<u64>,
+        unpack_stream_crcs: Vec<Option<u32>>,
+    ) -> Self {
+        Self {
+            folders,
+            num_unpack_streams,
+            unpack_stream_sizes,
+            unpack_stream_crcs,
+            start_table: std::sync::OnceLock::new(),
+        }
+    }
+
     /// Total number of sub-streams across all folders.
     pub fn num_total_unpack_streams(&self) -> usize {
         self.num_unpack_streams.iter().map(|&n| n as usize).sum()
+    }
+
+    /// The flat slot each folder starts at, plus the prefix-summed sub-stream
+    /// offsets (`starts[slot]` = the slot's byte position inside its own
+    /// folder's decoded output). Built once on first lookup.
+    fn start_table(&self) -> &(Vec<u64>, Vec<usize>) {
+        self.start_table.get_or_init(|| {
+            let total = self.num_total_unpack_streams();
+            let mut starts = Vec::with_capacity(total);
+            let mut folder_first = Vec::with_capacity(self.num_unpack_streams.len());
+            let mut acc = 0u64;
+            let mut base = 0usize;
+            for &n in &self.num_unpack_streams {
+                folder_first.push(base);
+                for _ in 0..n as usize {
+                    starts.push(acc);
+                    acc += self.unpack_stream_sizes.get(base).copied().unwrap_or(0);
+                    base += 1;
+                }
+            }
+            (starts, folder_first)
+        })
     }
 
     /// Byte size of the `slot`-th sub-stream (flat folder-major index).
@@ -128,7 +189,10 @@ impl UnpackedStreams {
 
     /// Locate sub-stream `slot`: returns `(folder_index, offset)` where
     /// `offset` is the byte position of the sub-stream inside that folder's
-    /// decoded output.
+    /// decoded output. Folder lookup is a binary search over the folder
+    /// start table and the offset reads the precomputed prefix sums — the
+    /// per-call linear scans here were quadratic when the extract plan
+    /// walked every sub-stream of a 200k-member solid folder (G7).
     pub fn folder_offset_for_substream(&self, slot: usize) -> SevenZippyResult<(usize, u64)> {
         let total = self.num_total_unpack_streams();
         if slot >= total {
@@ -140,18 +204,12 @@ impl UnpackedStreams {
             // No SubStreamsInfo: sub-streams map 1:1 onto folders.
             return Ok((slot, 0));
         }
-        let mut base = 0usize;
-        for (fi, &n) in self.num_unpack_streams.iter().enumerate() {
-            let n = n as usize;
-            if slot < base + n {
-                let offset: u64 = self.unpack_stream_sizes[base..slot].iter().sum();
-                return Ok((fi, offset));
-            }
-            base += n;
-        }
-        Err(SevenZippyError::invalid_header(format!(
-            "sub-stream slot {slot} not covered by any folder"
-        )))
+        let (starts, folder_first) = self.start_table();
+        let folder = match folder_first.binary_search(&slot) {
+            Ok(fi) => fi,
+            Err(ins) => ins - 1,
+        };
+        Ok((folder, starts[slot] - starts[folder_first[folder]]))
     }
 }
 
