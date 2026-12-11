@@ -1414,6 +1414,13 @@ pub(crate) struct FdPool {
     entries: std::sync::Mutex<
         std::collections::VecDeque<(std::path::PathBuf, std::sync::Arc<std::fs::File>)>,
     >,
+    /// Destinations that had their extraction-time truncate applied. The
+    /// truncate happens once per dest at its FIRST open (`File::create`
+    /// semantics — a stale longer file from an earlier run must not leave a
+    /// tail when the member is shorter); re-opens after LRU eviction use
+    /// truncate-false so already-written fragments survive (G1, round-3
+    /// audit: a 5-byte member over a 100 KB file used to keep the tail).
+    truncated: std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
 }
 
 const FD_POOL_CAP: usize = 64;
@@ -1422,11 +1429,13 @@ impl FdPool {
     pub(crate) fn new() -> Self {
         Self {
             entries: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            truncated: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
-    /// Get the open file for `dest`, opening (File::create) on the first
-    /// use and evicting the least-recently-used entry past the cap. A
+    /// Get the open file for `dest`, opening on the first use and evicting
+    /// the least-recently-used entry past the cap. The extraction truncate
+    /// is applied exactly once per destination (the first open); a
     /// concurrently-borrowed `Arc<File>` survives eviction (the write
     /// holds its clone); the next write to that dest re-opens it.
     fn get_or_open(
@@ -1443,6 +1452,20 @@ impl FdPool {
                 return Ok(file);
             }
         }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dest)?;
+        {
+            let mut truncated = self.truncated.lock().unwrap_or_else(|p| p.into_inner());
+            if truncated.insert(dest.to_path_buf()) {
+                file.set_len(0)?;
+            }
+        }
+        while entries.len() >= FD_POOL_CAP {
+            entries.pop_front();
+        }
         let file = std::sync::Arc::new(
             std::fs::OpenOptions::new()
                 .write(true)
@@ -1450,9 +1473,6 @@ impl FdPool {
                 .truncate(false)
                 .open(dest)?,
         );
-        while entries.len() >= FD_POOL_CAP {
-            entries.pop_front();
-        }
         entries.push_back((dest.to_path_buf(), file.clone()));
         Ok(file)
     }

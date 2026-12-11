@@ -301,12 +301,12 @@ fn parse_unpack_info(input: &mut &[u8]) -> SevenZippyResult<UnpackedStreams> {
         }
     }
 
-    Ok(UnpackedStreams {
-        num_unpack_streams: vec![1; num_folders],
-        unpack_stream_sizes: Vec::new(),
-        unpack_stream_crcs: Vec::new(),
+    Ok(UnpackedStreams::new(
         folders,
-    })
+        vec![1; num_folders],
+        Vec::new(),
+        Vec::new(),
+    ))
 }
 
 // ── SubStreamsInfo ────────────────────────────────────────────────────────────
