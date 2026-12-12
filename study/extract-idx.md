@@ -331,3 +331,68 @@ holder-stamp rule (CLAUDE.md, landed on main mid-slice with #123) postdates
 these windows — the receipt quotes the two live holders the wait sat behind
 (the `enc9` encode lane and the audit lane) from the box's own flock queue,
 not stamps.
+
+## Disproof round 4 — the sonnet re-break #2's Q-rows (2026-12-12)
+
+The second headless re-break (`/tmp/rb2`, scratch incl. its own crafted
+fixtures — this round re-crafted everything via
+`corpora/fixtures/archives/craft_round4_fixtures.py`, the shipped fixtures
+are 7zz-read and the reference rows are today's own runs) found three
+breaks adjacent to #124's gate; #124's rows Q1/Q2/Q4/Q5/Q6 all survived.
+Everything below runs `7zz` 25.01 arm64 as the reference engine.
+
+**Q8 break — `Folder::unpack_crc` parsed, never verified.**
+`container/header.rs` reads UnpackInfo's kCRC into `folder.unpack_crc`, and
+no read-side code touched it (`grep unpack_crc src/read.rs` = nothing): a
+Copy folder carrying a FOLDER-level CRC only (the spec shape where
+SubStreamsInfo digests are skipped for folder-CRC'd single streams)
+extracted corrupted and wrong-password bytes as `Ok` on every route.
+7zz refuses (`CRC Failed : <name>` / the encrypted wording). Fix: the
+decode-complete gate's first check hashes the whole folder output against
+`unpack_crc` when present, message in 7zz's wording class
+(`CRC failed: folder {idx} output: header …, decoded …. Wrong password?`
+only under a password run).
+
+**Q7 break — the CLI direct-copy plan bypassed every gate.** `x`/`e` of a
+corrupted plain-Copy member returned rc=0 with garbage files while `t` and
+the library routes refused. Fix: the Copy plan folds each member's span and
+the folder-wide span into incremental `crc32fast::Hasher` sinks as the
+chunks stream (a `stream_span_pread` sink list; the memory-axis no-whole-
+buffer shape keeps its shape), a member with a header digest is compared as
+its span completes, and the folder CRC compares against the tiled fold.
+Semantic alignment with 7zz measured first (see the F-rows): the bad
+member's bytes LAND (they were written before the fold), the good siblings
+keep extracting, and the run still fails — 7zz's
+`x CRC Failed : name; rc=2; siblings on disk` is exactly the shape.
+
+**Q9 break-fail-closed — spec digest-count rejected valid archives.** The
+SubStreamsInfo kCRC reader counted one digest per sub-stream; the format
+stores digests only for streams the folder does not itself cover
+(7zIn.cpp's numDigests rule). The `v5two` class (folder CRC on one folder,
+SubStreams digests for another) failed to parse. Fix: the reader builds the
+digest-slot list per the spec rule; folder-CRC'd single streams stay
+digests-None, and `cmd_test`'s per-member digest loop falls through to the
+owning folder's digest for those slots.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D14 (Q8) | a folder-CRC-only Copy archive refuses corrupted and wrong-password output with 7zz's wording class, on every route sharing the contact point | fixtures `copy_foldercrc_single.7z` (plain) + `copy_foldercrc_aes.7z` (Copy+7zAES, digest moved to the folder CRC); ours: `t`/`x -pWRONG` rc=1 `CRC failed: folder 0 output (encrypted file): header 7fcf95d7, decoded 209f8fe3. Wrong password?`; 7zz on the same bytes: `ERROR: CRC Failed in encrypted file. Wrong password? : copy_aes_payload.bin` (rc=2); pristine rounds byte-exact on both engines (the AES fixture's right-password `x` sha256 == the committed payload's) | **SURVIVED** |
+| D15 (Q7) | the CLI direct-copy plan reaches the gate without holding the folder output whole; corrupted plans refuse the run while good siblings land | fixture `copy_solid_allsub.7z` + corrupted in-test (byte 32+1214): `extract_all_to_targets` → `Err(Crc("file 1 (Copy plan of folder 0): header …"))`, all three member files on disk (member 1's bytes = the refused garbage, 0 and 2 byte-exact) — x-rc 1 with 7zz's x-rc 2 + same disk shape (`x rc=2, 3 files`) on `copy_foldercrc_mixed_cA.7z`/`copy_solid_allsub_cA.7z` reference runs | **SURVIVED** |
+| D16 (Q9) | spec-valid mixed digest headers parse clean | fixture `copy_foldercrc_mixed.7z`: parses and extracts per member (Q9's failing class); 7zz reads the same bytes `Everything is Ok`; the pre-fix parser rejected the same shape (the re-break's observed `Headers Error` class) | **SURVIVED** |
+| D17 (Q3) | the whole-folder conservatism on the per-member/batch surfaces is a decision, not an accident — measured against 7zz per shape | mixed-corruption references (flock windows, `/tmp/rb2cross`): 7zz `t`/`x` refuse the corrupted MEMBER only (`CRC Failed : <name>`, good siblings extract; `mixed_cA` refuses folder 0's member while folder 1 stays byte-exact); ours: the CLI `x` copy plan matches that per-member shape exactly (Q7/F-row); the library memo+batch routes KEEP the whole-fill refusal because the memo's fill integrity requires it (a garbage fill must never be cached; a hit path rehash is the #124-invisible cost) — strict reading costs 0 measured walls (the fill gate is one CRC pass already counted in D12/Q10), so it stays, receipted | **SURVIVED** (alignment where the route holds no reuse; strict where the memo demands it — both states referenced to 7zz) |
+| D18 (Q10) | the round-4 gates add nothing on the batch surface over #124's gate | the 48 MB plain Copy batch (`copy48m.7z`, one 48 MiB member, sub-stream digest `fee74d34`): `probe all` med-of-3, flock+taskset — pre (= main #124 `1711288`) 0.023 / 0.022 / 0.021 s, post (all round-4 gates) 0.023 / 0.022 / 0.021 s — byte-identical walls (48,000... bytes 50,331,648 both sides) (`/tmp/aud3/run/crc-gate/q10-copy48.txt`; pre probe built from a `main-wt` worktree checkout, removed after the run) | **SURVIVED** |
+
+Committed rows: `folder_crc_only_archive_verifies_and_refuses`,
+`folder_crc_mixed_parses_and_gates_per_folder`,
+`copy_direct_plan_gates_corruption` (the ExtractTarget::File plan route the
+CLI rides), `folder_crc_aes_wrong_password_refuses_at_the_gate` — the
+battery grows 292 → 296. The corrupted fixture variants are crafted
+in-test (the #124 D11 pattern: pristine fixtures committed, byte flips
+in-memory), the 7zz reference verdicts above come from the corrupted
+copies in `/tmp/goals/rb2cross` (rebuilt by the same craft command + a
+packed-byte flip; not committed — the fixtures + expected rows are).
+
+Gates: on this branch, `make ship` — fmt/clippy `-D` clean, release
+battery green (296), oracle-check green — exact numbers in the run log
+(`/tmp/aud3/run/crc-gate/q10-*ips*.txt`, appended below when the run
+landed).

@@ -358,18 +358,34 @@ fn parse_sub_streams_info(
                 }
             }
             PropertyId::Crc => {
-                // Sub-stream CRCs
-                let total_sub: usize = us.num_unpack_streams.iter().map(|&n| n as usize).sum();
+                // Sub-stream digests. The format stores a digest only for
+                // streams the folder itself does NOT carry a digest for: a
+                // folder with a defined folder-level CRC and exactly one
+                // sub-stream contributes nothing (7zIn.cpp's numDigests rule
+                // — the sub-stream digest IS the folder CRC, verified via
+                // `Folder::unpack_crc` at the decode-complete CRC gate).
+                // Counting `total_sub` digests instead rejected spec-valid
+                // archives (folder CRC on some folders, digests for others)
+                // and misaligned every digest after the skipped slot.
+                let mut digest_slots: Vec<usize> = Vec::new();
+                let mut base = 0usize;
+                for (fi, &n_sub) in us.num_unpack_streams.iter().enumerate() {
+                    let n_sub = n_sub as usize;
+                    if n_sub != 1 || us.folders[fi].unpack_crc.is_none() {
+                        digest_slots.extend(base..base + n_sub);
+                    }
+                    base += n_sub;
+                }
                 let all_defined = read_u8(input)?;
                 let defined: Vec<bool> = if all_defined != 0 {
-                    vec![true; total_sub]
+                    vec![true; digest_slots.len()]
                 } else {
-                    read_bit_vector(input, total_sub)?
+                    read_bit_vector(input, digest_slots.len())?
                 };
-                us.unpack_stream_crcs = vec![None; total_sub];
+                us.unpack_stream_crcs = vec![None; base];
                 for (i, &def) in defined.iter().enumerate() {
                     if def {
-                        us.unpack_stream_crcs[i] = Some(read_u32_le(input)?);
+                        us.unpack_stream_crcs[digest_slots[i]] = Some(read_u32_le(input)?);
                     }
                 }
             }

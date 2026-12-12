@@ -1208,7 +1208,19 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             .get(i)
             .copied()
             .flatten()
-            .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()));
+            .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()))
+            // Formats store no sub-stream digest for the streams the folder
+            // itself covers (the spec's digest-skip rule); the folder's own
+            // digest stands in for those members.
+            .or_else(|| {
+                slots.get(i).copied().flatten().and_then(|s| {
+                    ms.and_then(|m| m.folder_offset_for_substream(s).ok())
+                        .and_then(|(fi, _)| {
+                            ms.and_then(|m| m.folders.get(fi))
+                                .and_then(|f| f.unpack_crc)
+                        })
+                })
+            });
         match expected {
             Some(c) => {
                 // The digest exists for every stream-carrying member.
@@ -1466,9 +1478,16 @@ mod tests {
         let code = exec_cmd(Command::Test {
             archive,
             password: None,
-        })
-        .unwrap();
-        assert_eq!(code, ExitCode::FAILURE, "corrupted archive must fail `t`");
+        });
+        // The copy plan's CRC gate refuses a corrupted Copy member before
+        // the digest loop can count it, so `t` surfaces the refusal either
+        // as the gate's error return or as the digest loop's FAILURE — both
+        // non-zero, both carry 7zz's wording class (see #124's wrong-
+        // password row for the same dual-acceptance shape).
+        assert!(
+            matches!(code, Err(_) | Ok(ExitCode::FAILURE)),
+            "corrupted archive must fail `t`: {code:?}"
+        );
     }
 
     // ── Solid multi-file bundles ─────────────────────────────────────────────
