@@ -134,3 +134,23 @@ done-claim, with commands:
    follow-up PR) and a fresh pass — never a narrative hand-wave.
 3. Only after every D-row survives may the agent state completion in chat;
    the statement then quotes the surviving D-rows.
+
+## Fleet Bench-Lock Holder Stamp (2026-12-12)
+
+- `/tmp/jz-fleet/bench.lock` is a flock-held FILE, not a probe dir: a
+  window opens the fd, takes the flock (`flock -w <timeout>`), and writes
+  the line `HOLDER=<session> PID=<pid> START=<epoch>` as the **first
+  write of its held window** — before any timed run starts.
+- A holder never unlinks another holder's stamp file and leaves the stamp
+  in place through the window; the stamp outlives the hold so later
+  waiters can read who held it and since when.
+- A waiter whose `flock -w` expires re-reads the stamp and REPORTS the
+  holder line in its receipt. A stamp whose PID has no live process is a
+  dead holder (the kernel releases flock on process death, so a leftover
+  sticker lies); a long-but-live holder is a legitimate window — wait
+  again later, do not spin-poll. The next acquirer rewrites the stamp, so
+  a dead stamp self-heals at the next hold.
+- The wall gate stays load < 3 with pre/post stamps quoted per window.
+- Background: 2026-12-12 — two lanes burned their 900 s sits on a stale
+  lock file the mkdir probe could never clear; the holder stamp makes the
+  wait accountable instead of blind.
