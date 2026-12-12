@@ -1208,19 +1208,14 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             .get(i)
             .copied()
             .flatten()
-            .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()))
-            // Formats store no sub-stream digest for the streams the folder
-            // itself covers (the spec's digest-skip rule); the folder's own
-            // digest stands in for those members.
-            .or_else(|| {
-                slots.get(i).copied().flatten().and_then(|s| {
-                    ms.and_then(|m| m.folder_offset_for_substream(s).ok())
-                        .and_then(|(fi, _)| {
-                            ms.and_then(|m| m.folders.get(fi))
-                                .and_then(|f| f.unpack_crc)
-                        })
-                })
-            });
+            .and_then(|s| slot_crcs.and_then(|v| v.get(s).copied().flatten()));
+        // No folder-CRC fall-through here (the re-break #3's S7): the spec
+        // says the folder's own kCRC stands in for a stream ONLY when the
+        // folder has exactly one sub-stream, and header.rs's digest parser
+        // translates exactly those slots into `unpack_stream_crcs` — this
+        // path consulted the folder CRC for every member without a digest,
+        // which false-failed valid partial-digest archives on `t` (r1/r3
+        // class) while `x` and the library routes accepted them.
         match expected {
             Some(c) => {
                 // The digest exists for every stream-carrying member.
@@ -1488,6 +1483,26 @@ mod tests {
             matches!(code, Err(_) | Ok(ExitCode::FAILURE)),
             "corrupted archive must fail `t`: {code:?}"
         );
+    }
+
+    /// The re-break #3's S7, on the CLI's `t` route: a spec-valid
+    /// multi-stream folder whose digest section covers only some members
+    /// must test clean — the round-4 fold-through that applied the folder
+    /// CRC to every digest-less member printed `CRC FAILED: r5_m1.bin` for
+    /// this archive while 7zz said `Everything is Ok`. The parser now
+    /// translates folder CRCs into slot digests exactly where the spec
+    /// says they stand in, so no fall-through exists.
+    #[test]
+    fn test_r5_multi_partial_digests_tests_clean() {
+        let archive = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r5_multi_foldercrc.7z");
+
+        let code = exec_cmd(Command::Test {
+            archive,
+            password: None,
+        })
+        .expect("the S7-class archive must test clean, not refuse");
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 
     // ── Solid multi-file bundles ─────────────────────────────────────────────
