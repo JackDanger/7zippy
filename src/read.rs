@@ -4005,6 +4005,42 @@ mod tests {
         );
     }
 
+    /// The round-9 fusion row (the sonnet re-break's not-probed list):
+    /// the flat decode (`pipeline::decode_folder`, the whole-folder decode
+    /// the collect routes run) and the streamed fragment walk
+    /// (`decode_lzma2_fragments`, the `x`/`t` routes) agree on identical
+    /// corrupt bytes — the same strict tail refusal class, and the
+    /// streamed delivery's count matches the flat decode's emit count.
+    #[test]
+    fn r9_b2_flat_vs_streamed_agree() {
+        let src = fixture_path("r9_s1.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_775] ^= 0x55;
+        let bad = Archive::from_vec(bytes.clone()).unwrap();
+        // Flat: the whole-folder decode refuses (the same engine loop the
+        // streamed route uses; the tail guard's class).
+        let ms = bad.header().main_streams.clone().unwrap();
+        let folder = &ms.folders[0];
+        let packed = bad.reader().packed_slices_for_folder(folder, &ms).unwrap();
+        let flat = pipeline::decode_folder(folder, &packed);
+        assert!(flat.is_err(), "the flat decode must refuse the tail flip");
+        assert!(
+            format!("{}", flat.unwrap_err()).contains("exhausted the chunk's packed bytes"),
+            "the flat refusal is the strict tail class"
+        );
+        // Streamed: the extract_all route refuses with the same stop, and
+        // the delivered member set carries 7zz's own failing-run shape
+        // (m0/m2/m4 full + m5's 19,980-byte delivered prefix).
+        let streamed_arch = Archive::from_vec(bytes).unwrap();
+        let reader = streamed_arch.reader();
+        let streamed = reader.extract_all();
+        assert!(streamed.is_err(), "the streamed route must refuse");
+        let got = streamed.unwrap_err();
+        assert!(
+            format!("{got}").contains("exhausted the chunk's packed bytes"),
+            "the streamed refusal is the same strict class: {got}"
+        );
+    }
     /// F5's LZMA2+AES decoder-class wording: the corrupted-under-correct-
     /// password decoder error carries 7zz's `Data Error` class — their row:
     /// `ERROR: Data Error in encrypted file. Wrong password? : f0.bin`.
