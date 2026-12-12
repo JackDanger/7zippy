@@ -189,7 +189,7 @@ fn bzippy2_lib_tests_pass() {
     );
 }
 
-/// Verify that gzippy 0.7's raw-deflate and Deflate64 API functions are
+/// Verify that gzippy 1.1's raw-deflate and Deflate64 API functions are
 /// callable and produce correct round-trips. gzippy is a published crate
 /// (not a sibling path dep), so we call its public API directly rather than
 /// spawning a subprocess.
