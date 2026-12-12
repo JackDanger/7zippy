@@ -492,7 +492,11 @@ mod tests {
         let plaintext = b"secret data for encryption";
         let encoded = encode_aes_folder(plaintext, "correct").expect("encode failed");
         let folder = folder_from_encode(&encoded);
-        // With wrong password, decode either errors (LZMA2 rejects garbage) or produces wrong output.
+        // With wrong password, decode either errors (LZMA2 rejects garbage)
+        // or produces wrong output — garbage that the archive layer's
+        // decode-complete CRC gate (read.rs `verify_substream_crcs`, 7zz's
+        // "CRC Failed in encrypted file. Wrong password?" class) refuses, so
+        // it never reaches an `Ok` at the API surface.
         let result = decode_aes_folder(&folder, &encoded.ciphertext, "wrong");
         match result {
             Err(_) => {} // Expected: LZMA2 rejects garbage

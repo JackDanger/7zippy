@@ -61,7 +61,14 @@ fn chain_archive(
         unpack_crc: None,
     };
     let mut b = ArchiveBuilder::new();
-    b.add_encoded_file("f.bin", vec![packed], folder, 0);
+    // The sub-stream CRC must be the payload's own (a placeholder disagrees
+    // with the decoded content and dies at the decode-complete CRC gate).
+    b.add_encoded_file(
+        "f.bin",
+        vec![packed],
+        folder,
+        crate::container::crc::crc32(payload),
+    );
     b.build()
 }
 
@@ -159,7 +166,12 @@ fn bcj2_option_tail_is_rejected_cleanly() {
         crate::pipeline::encode_bcj2_folder(&payload).expect("bcj2 encode");
     folder.coders[1].properties = vec![0u8; 20];
     let mut b = ArchiveBuilder::new();
-    b.add_encoded_file("f.bin", packed_streams, folder, 0);
+    b.add_encoded_file(
+        "f.bin",
+        packed_streams,
+        folder,
+        crate::container::crc::crc32(&payload),
+    );
     let archive_bytes = b.build().expect("container builds with the tail present");
 
     let archive = Archive::parse(&archive_bytes).expect("container parses");
@@ -214,7 +226,12 @@ fn aes_kdf_cycles_out_of_band_is_rejected_cleanly() {
         unpack_crc: None,
     };
     let mut b = ArchiveBuilder::new();
-    b.add_encoded_file("f.bin", vec![packed_inner], folder, 0);
+    b.add_encoded_file(
+        "f.bin",
+        vec![packed_inner],
+        folder,
+        crate::container::crc::crc32(&payload),
+    );
     let bytes = b.build().expect("container builds");
 
     let archive = Archive::parse(&bytes).expect("container parses");

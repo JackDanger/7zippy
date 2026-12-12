@@ -50,6 +50,14 @@ pub enum SevenZippyError {
     /// The archive or folder is AES-encrypted and a password is required.
     #[error("encrypted content: {0}")]
     EncryptedContent(String),
+
+    /// Decoded sub-stream data failed the header's CRC32 (the message names
+    /// the slot and both CRC values; on a password run it carries the same
+    /// wrong-password hint 7zz prints — "CRC Failed in encrypted file.
+    /// Wrong password?" — because a wrong password on routes whose inner
+    /// coder accepts garbage, Copy above 7zAES, is exactly this shape).
+    #[error("CRC failed: {0}")]
+    Crc(String),
 }
 
 impl SevenZippyError {
@@ -86,6 +94,11 @@ impl SevenZippyError {
     /// Construct an [`EncryptedContent`](SevenZippyError::EncryptedContent) error.
     pub fn encrypted_content<T: fmt::Display>(msg: T) -> Self {
         SevenZippyError::EncryptedContent(msg.to_string())
+    }
+
+    /// Construct a [`Crc`](SevenZippyError::Crc) error.
+    pub fn crc<T: fmt::Display>(msg: T) -> Self {
+        SevenZippyError::Crc(msg.to_string())
     }
 
     /// Construct an [`UnsupportedMethod`](SevenZippyError::UnsupportedMethod) error.

@@ -211,6 +211,26 @@ impl UnpackedStreams {
         };
         Ok((folder, starts[slot] - starts[folder_first[folder]]))
     }
+
+    /// The flat sub-stream slot range of folder `folder_idx`: `(first,
+    /// first + count)`. Sub-streams are folder-major and contiguous, so the
+    /// range comes straight off the folder-start table (the decode-complete
+    /// CRC gate walks a folder's sub-streams this way).
+    pub(crate) fn folder_slot_range(&self, folder_idx: usize) -> SevenZippyResult<(usize, usize)> {
+        let total_folders = self.num_unpack_streams.len();
+        if folder_idx >= total_folders {
+            return Err(SevenZippyError::invalid_header(format!(
+                "folder index {folder_idx} out of range ({total_folders} folders)"
+            )));
+        }
+        if self.unpack_stream_sizes.is_empty() {
+            // No SubStreamsInfo: sub-streams map 1:1 onto folders.
+            return Ok((folder_idx, folder_idx + 1));
+        }
+        let (_, folder_first) = self.start_table();
+        let first = folder_first[folder_idx];
+        Ok((first, first + self.num_unpack_streams[folder_idx] as usize))
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
