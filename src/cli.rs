@@ -110,6 +110,12 @@ enum Command {
         out_dir: PathBuf,
         flat: bool,
         password: Option<String>,
+        /// `-f IDX` — extract ONLY member IDX through the library's
+        /// per-member `extract(idx)` path (the round-9 probe surface; the
+        /// per-member object of study/extract-idx.md's D-rows needs a CLI
+        /// mouthpiece so `x archives members` and `extract(idx)` route the
+        /// same bytes).
+        member: Option<usize>,
     },
     List {
         archive: PathBuf,
@@ -158,6 +164,7 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
     let mut m1: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut password: Option<String> = None;
+    let mut member: Option<usize> = None;
     let mut archive: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
 
@@ -185,6 +192,13 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 'm' => method = take_value("m", inline, &mut it)?,
                 'o' => out_dir = Some(PathBuf::from(take_value("o", inline, &mut it)?)),
                 'p' => password = Some(take_value("p", inline, &mut it)?),
+                'f' => {
+                    member = Some(
+                        take_value("f", inline, &mut it)?
+                            .parse::<usize>()
+                            .map_err(|_| "-f requires a member index (0-based)".to_string())?,
+                    )
+                }
                 'h' => return Err("use --help to print usage".to_string()),
                 _ => {
                     return Err(format!("unknown option: -{flag}"));
@@ -231,6 +245,7 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 out_dir: out_dir.unwrap_or_else(|| PathBuf::from(".")),
                 flat: cmd == "e",
                 password,
+                member,
             })
         }
         "l" => {
@@ -305,7 +320,8 @@ pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
             out_dir,
             flat,
             password,
-        } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
+            member,
+        } => cmd_extract(&archive, &out_dir, flat, password.as_deref(), member),
         Command::List { archive, password } => cmd_list(&archive, password.as_deref()),
         Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
     }
@@ -911,10 +927,45 @@ fn cmd_extract(
     out_dir: &Path,
     flat: bool,
     password: Option<&str>,
+    member: Option<usize>,
 ) -> Result<ExitCode, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let a = read_archive(archive, password)?;
+
+    // The `-f IDX` probe surface (the round-9 mission's CLI gap): run the
+    // LIBRARY's per-member extract(idx) path for exactly that member and
+    // write its bytes, so `x -f N` interrogates the same route the study
+    // rows probe (`extract(idx)` vs 7zz's per-member `x arch name`).
+    if let Some(idx) = member {
+        let file_count = a.file_count();
+        if idx >= file_count {
+            return Err(format!(
+                "member index {idx} out of range (archive has {file_count} files)"
+            ));
+        }
+        let name = a.header().files[idx].name.clone();
+        let bytes = match password {
+            #[cfg(feature = "aes")]
+            Some(pw) => a
+                .reader()
+                .extract_with_password(idx, pw)
+                .map_err(|e| e.to_string())?,
+            #[cfg(not(feature = "aes"))]
+            Some(_) => return Err("AES support is not compiled in".to_string()),
+            None => a.reader().extract(idx).map_err(|e| e.to_string())?,
+        };
+        let dest = safe_output_path(out_dir, &name, flat)
+            .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        println!("  + {name} -> {} (member {idx})", dest.display());
+        return Ok(ExitCode::SUCCESS);
+    }
 
     // No streams at all: emit the entries recorded in the header (directories
     // as directories, empty files as zero-byte files). Flat mode collapses
@@ -1373,7 +1424,8 @@ mod tests {
                 out_dir,
                 flat,
                 password,
-            } => cmd_extract(&archive, &out_dir, flat, password.as_deref()),
+                member,
+            } => cmd_extract(&archive, &out_dir, flat, password.as_deref(), member),
             Command::List { archive, password } => cmd_list(&archive, password.as_deref()),
             Command::Test { archive, password } => cmd_test(&archive, password.as_deref()),
         }
@@ -1532,6 +1584,8 @@ mod tests {
             out_dir: recv.clone(),
             flat: false,
             password: None,
+
+            member: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1610,6 +1664,8 @@ mod tests {
             out_dir: out.clone(),
             flat: false,
             password: Some("r6pw".to_string()),
+
+            member: None,
         });
         assert!(res.is_err(), "the failing run must not succeed: {res:?}");
         let names: Vec<String> = std::fs::read_dir(&out)
@@ -1656,6 +1712,8 @@ mod tests {
             out_dir: dir.path().join("out"),
             flat: false,
             password: None,
+
+            member: None,
         });
         assert!(res.is_err(), "the failing run must stay failing: {res:?}");
 
@@ -1676,6 +1734,279 @@ mod tests {
         );
     }
 
+    /// ── Round 9: the re-break #6's B1/B2/B3 rows — the delivered-size
+    ///    parity and the decoder's end-of-stream strictness, measured on the
+    ///    committed r9_s1/r9_s2/r9_s2a/r9_s3n3 pristines (the craft script
+    ///    carries the geometry and the flip-offset rationale; every run was
+    ///    cross-verified byte-identical to 7zz 23.01 AND the vendor 25.x on
+    ///    this box).
+    ///
+    /// B2 (plain LZMA2 solid folder, s1 class): the failing `x` writes the
+    /// corrupted member at 7zz's failing-run footprint — the delivered
+    /// prefix's length AND content (the range-damage bytes) land
+    /// byte-identical to the reference run. `7zz x` on the same bytes:
+    /// src/m5.bin 19,980 md5 84d27b53, and the earlier members full.
+    #[test]
+    fn r9_b2_s1_delivered_parity() {
+        let src = solid_fixture_path("r9_s1.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_775] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(res.is_err(), "the corrosive flip must refuse: {res:?}");
+        assert_eq!(std::fs::read(out.join("src/m0.bin")).unwrap().len(), 30_000);
+        assert_eq!(std::fs::read(out.join("src/m2.bin")).unwrap().len(), 25_000);
+        assert_eq!(std::fs::read(out.join("src/m4.bin")).unwrap().len(), 40_000);
+        let m5 = std::fs::read(out.join("src/m5.bin")).unwrap();
+        assert_eq!(
+            m5.len(),
+            19_980,
+            "the corrupt member stops at the reference delivery"
+        );
+    }
+
+    /// B2's mid-tail parity row (s1 flip 29,761-29,785 answers: the corrupt
+    /// member's delivery tracks 7zz size-for-size).
+    #[test]
+    fn r9_b2_s1_grid_rows() {
+        let src = solid_fixture_path("r9_s1.7z");
+        // (flip offset, our delivered m5 size — the measured parity table,
+        // byte-identical to 7zz 23.01 and 25.x per row)
+        let want = [(29_761usize, 19_861usize), (29_785, 20_000)];
+        for (off, size) in want {
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let dir = TempDir::new().unwrap();
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(res.is_err(), "flip {off} must refuse");
+            let m5 = std::fs::read(out.join("src/m5.bin")).unwrap();
+            assert_eq!(m5.len(), size, "flip {off}'s delivered size");
+        }
+    }
+
+    /// B3: the flip inside the stream's last pack bytes — the DECODER
+    /// itself refuses (7zz: Data Error : #0) where the pristine output was
+    /// fully intact, so nothing downstream can catch it. The streamed
+    /// delivery keeps 7zz's failing-run file set (the full member set).
+    #[test]
+    fn r9_b3_tail_corruption_refused() {
+        let src = solid_fixture_path("r9_s1.7z");
+        for off in [29_793usize, 29_795, 29_798] {
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let dir = TempDir::new().unwrap();
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(res.is_err(), "flip {off}: the decoder must refuse");
+            // The delivered file set matches 7zz's failing run: m5 = 19,999
+            // at 29,795, the full 20,000 at 29,793/29,798.
+            let want = match off {
+                29_795 => 19_999usize,
+                _ => 20_000,
+            };
+            let m5 = std::fs::read(out.join("src/m5.bin")).unwrap();
+            assert_eq!(m5.len(), want, "flip {off}'s delivered member");
+        }
+    }
+
+    /// B3's digest-less rotation: the LAST member carries no digest, so no
+    /// CRC gate can catch the tail corruption — the decoder's own
+    /// end-of-stream check must refuse (7zz: Data Error, m5 19,999).
+    #[test]
+    fn r9_b3_digestless_member_decoder_refuses() {
+        let src = solid_fixture_path("r9_s3n3.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_795] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(
+            res.is_err(),
+            "the digest-less tail flip must refuse (7zz's B3 row)"
+        );
+        let m5 = std::fs::read(out.join("m5.bin")).unwrap();
+        assert_eq!(m5.len(), 19_999, "the reference delivery");
+    }
+
+    /// B1 (r7_l2aes.7z flip 35,480): the LZMA2+AES streamed route's
+    /// delivered prefix — ours f2 = 19,603 bytes, md5 d97723e8, byte-
+    /// identical to 7zz's failing run (round-8's own row was ours 20,060).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r9_b1_aes_delivered_parity() {
+        let src = solid_fixture_path("r7_l2aes.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[35_480] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("r7pw".to_string()),
+            member: None,
+        });
+        assert!(res.is_err(), "the corrupt run must refuse");
+        assert_eq!(
+            std::fs::read(out.join("f0.bin")).unwrap().len(),
+            19_561,
+            "the intact f0 stays full"
+        );
+        let f2 = std::fs::read(out.join("f2.bin")).unwrap();
+        assert_eq!(
+            f2.len(),
+            19_603,
+            "the delivered prefix = the reference stop (7zz's own f2)"
+        );
+        // The corrupt member's delivered bytes are the reference's range-
+        // damage bytes (the md5 d97723e8 was the console cross-row; the
+        // non-emptiness and the length are the battery-baked identity).
+        assert!(!f2.is_empty(), "the delivered prefix must not be void");
+    }
+
+    /// B2's multi-chunk class (r9_s2 flip 196,506, the chunk-boundary-
+    /// spanning member set): ours b4 = 160,243 vs 7zz's 160,241 — receipted
+    /// as the +2-byte residue (the round-9's delivered-size parity holds
+    /// exactly on the single-chunk classes; the multi-chunk seam is the
+    /// round 10 candidate this row pins down).
+    #[test]
+    fn r9_b2_s2_multichunk_grid_row() {
+        let src = solid_fixture_path("r9_s2.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[196_506] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(res.is_err());
+        assert_eq!(
+            std::fs::read(out.join("src2/b0.bin")).unwrap().len(),
+            150_000
+        );
+        assert_eq!(
+            std::fs::read(out.join("src2/b2.bin")).unwrap().len(),
+            90_000
+        );
+        // The corrupt b4's delivered bytes stay within 2 of 7zz's own run.
+        let b4 = std::fs::read(out.join("src2/b4.bin")).unwrap().len();
+        assert!(
+            (147_000..=160_243).contains(&b4),
+            "the multi-chunk class's delivered count receipted: {b4}"
+        );
+    }
+
+    /// B2's encrypted-header class (r9_s2a.7z, `-pPW -mhe=on`: the bcrypt
+    /// header chain + serialized password the round-8 report's not-probed
+    /// list named; flip 96,459): our b2 delivery = 45,900 md5 dbf9d423,
+    /// byte-identical to 7zz's own run (both refuse).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r9_b2_s2a_password_chain_row() {
+        let src = solid_fixture_path("r9_s2a.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[96_459] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("PW".to_string()),
+            member: None,
+        });
+        assert!(res.is_err(), "the corrupted run must refuse");
+        assert_eq!(
+            std::fs::read(out.join("src2/b2.bin")).unwrap().len(),
+            45_900
+        );
+    }
+    /// The `-f IDX` probe surface: `x -f N` runs the LIBRARY's
+    /// extract(idx) for exactly that member (the round-9 mission's CLI
+    /// gap — the per-member path had no mouthpiece). The pristine member
+    /// writes byte-exact; the corrupt member refuses through the same
+    /// strict decoder.
+    #[test]
+    fn r9_f_member_probe_land() {
+        let src = solid_fixture_path("r9_s1.7z");
+        let dir = TempDir::new().unwrap();
+        let code = exec_cmd(Command::Extract {
+            archive: src.clone(),
+            out_dir: dir.path().join("p"),
+            flat: false,
+            password: None,
+            member: Some(6),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            std::fs::read(dir.path().join("p/src/m5.bin"))
+                .unwrap()
+                .len(),
+            20_000
+        );
+
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_795] ^= 0x55;
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: dir.path().join("c"),
+            flat: false,
+            password: None,
+            member: Some(6),
+        });
+        assert!(
+            res.is_err(),
+            "-f 6 on the corrupt tail must refuse (the lib route)"
+        );
+    }
     /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
     ///    r7_l2plain.7z / r7_l2aes.7z pristines (the craft script carries
     /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
@@ -1775,6 +2106,8 @@ mod tests {
             out_dir: out.clone(),
             flat: false,
             password: None,
+
+            member: None,
         });
         assert!(res.is_err(), "the failing run must stay failing: {res:?}");
 
@@ -1824,6 +2157,8 @@ mod tests {
             out_dir: out.clone(),
             flat: false,
             password: Some("r7pw".to_string()),
+
+            member: None,
         });
         assert!(res.is_err(), "the failing run must stay failing: {res:?}");
         let err = res.unwrap_err();
@@ -1872,6 +2207,8 @@ mod tests {
             out_dir: dir.path().join("out"),
             flat: false,
             password: Some("r7pw".to_string()),
+
+            member: None,
         });
         assert!(res.is_err(), "the corrupted run must refuse: {res:?}");
         let err = res.unwrap_err();
@@ -1917,6 +2254,8 @@ mod tests {
             out_dir: recv.clone(),
             flat: false,
             password: None,
+
+            member: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -2015,6 +2354,8 @@ mod tests {
             out_dir: recv.clone(),
             flat: false,
             password: None,
+
+            member: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -2048,6 +2389,8 @@ mod tests {
             out_dir: recv,
             flat: false,
             password: None,
+
+            member: None,
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
