@@ -404,14 +404,17 @@ impl<'a> ArchiveReader<'a> {
     /// it misses, decodes, and is rejected at the decode-complete gate:
     /// the CALL's own sub-stream digest is verified before anything is
     /// stored or served (the re-break #4's T8 per-member semantics — a
-    /// corrupt member refuses exactly its own `extract(i)`, intact
-    /// siblings extract, matching 7zz), so a folder whose inner coder
-    /// accepts garbage (Copy above 7zAES) still fails the extract with
-    /// 7zz's wording class instead of returning `Ok` garbage, and nothing
-    /// lands in the memo. The hit path re-hashes its returned slice, a
-    /// receipted exception to #124's no-re-hash shape with the 400-call
-    /// wall row in band. See [`memo_counters`](Self::memo_counters) for
-    /// the telemetry.
+    /// corrupt member refuses exactly its own `extract(i)`; intact
+    /// siblings extract through the bounded per-member decode, whose
+    /// preceding-solid-corruption class is NOT checked here: 7zz reports
+    /// the *preceding* member's corruption at `x` rc=2 in member framing,
+    /// and this API's honest class is per-member only). So a folder whose
+    /// inner coder accepts garbage (Copy above 7zAES) still fails the
+    /// extract with a CRC-class message instead of returning `Ok`
+    /// garbage, and nothing lands in the memo. The hit path re-hashes its
+    /// returned slice, a receipted exception to #124's no-re-hash shape
+    /// with the 400-call wall row in band. See
+    /// [`memo_counters`](Self::memo_counters) for the telemetry.
     ///
     /// # Errors
     ///
@@ -499,7 +502,9 @@ impl<'a> ArchiveReader<'a> {
     /// here made a corrupt sibling refuse every `extract(i)` of the folder.
     /// The batch/collect surfaces keep the whole-fold gate at their own
     /// fill (they materialize the folder once; run-level refusal for
-    /// library surfaces is the receipted shape).
+    /// library surfaces is the receipted shape). The hint fires only when
+    /// the folder actually carries an AES coder (the re-break #5's F5: a
+    /// plain folder under `-p` must stay hint-free, 7zz-parity).
     fn verify_one_substream_crc(
         ms: &container::UnpackedStreams,
         folder_idx: usize,
@@ -514,21 +519,95 @@ impl<'a> ArchiveReader<'a> {
         };
         let observed = crc32(slice);
         if observed != expected {
-            let hinted = if password.is_some() {
-                format!(
+            let hinted =
+                password.is_some() && pipeline::aes_folder::has_aes_coder(&ms.folders[folder_idx]);
+            if hinted {
+                Err(SevenZippyError::crc(format!(
                     "sub-stream {slot} of folder {folder_idx} (encrypted file): header \
                      {expected:08x}, decoded {observed:08x}. Wrong password?"
-                )
+                )))
             } else {
-                format!(
+                Err(SevenZippyError::crc(format!(
                     "sub-stream {slot} of folder {folder_idx}: header {expected:08x}, \
                      decoded {observed:08x}"
-                )
-            };
-            Err(SevenZippyError::crc(hinted))
+                )))
+            }
         } else {
             Ok(())
         }
+    }
+
+    /// The bounded per-member LZMA2 decode (the re-break #5's F1(b)): walk
+    /// the folder's LZMA2 stream and abort when the requested member's byte
+    /// span is complete — the engine's own `out_len` guard stops the walk
+    /// before the range-coder ever reads a corrupt SIBLING's bytes, so the
+    /// decode error of a later region never refuses this member (7zz stops
+    /// its decoder at the member's end the same way). Returns the member's
+    /// slice; the whole-folder path remains for spans covering the output.
+    fn bounded_lzma2_member_decode(
+        &self,
+        folder: &container::Folder,
+        packed_refs: &[&[u8]],
+        offset: usize,
+        end: usize,
+        password: Option<&str>,
+    ) -> SevenZippyResult<Vec<u8>> {
+        // Plain single-coder LZMA2, or the AES bare pair on a password run
+        // (decrypt the whole ciphertext — compressed-size buffer — then
+        // bound the LZMA2 walk on the decrypted stream).
+        let encrypted_pair = password.is_some()
+            && folder.coders.len() == 2
+            && folder.bonds.len() == 1
+            && pipeline::aes_folder::has_aes_coder(folder)
+            && folder.coders[1].method_id == container::MethodId::lzma2()
+            && folder.coders[1].properties.len() == 1
+            && packed_refs.len() == 1;
+        let plain = folder.coders.len() == 1
+            && folder.bonds.is_empty()
+            && folder.coders[0].method_id == container::MethodId::lzma2()
+            && folder.coders[0].properties.len() == 1
+            && packed_refs.len() == 1;
+        let (lzma2_input, props_byte) = if encrypted_pair {
+            let decrypt = pipeline::aes_folder::AesDecryptCoder::new(
+                &folder.coders[0],
+                password.expect("the password route carries the password"),
+            );
+            let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
+            (
+                crate::pipeline::Coder::decode_owned(&decrypt, packed_refs[0].to_vec(), declared)?,
+                folder.coders[1].properties[0],
+            )
+        } else if plain {
+            (packed_refs[0].to_vec(), folder.coders[0].properties[0])
+        } else {
+            return Err(SevenZippyError::invalid_header(
+                "bounded decode requires a plain LZMA2 or AES+LZMA2 folder",
+            ));
+        };
+
+        let mut out: Vec<u8> = Vec::with_capacity(end - offset);
+        pipeline::lzma2::decode_lzma2_fragments(
+            &lzma2_input,
+            props_byte,
+            end as u64,
+            &mut |pos: u64, frag: &[u8]| {
+                let frag_end = pos + frag.len() as u64;
+                let lo = pos.max(offset as u64);
+                let hi = frag_end.min(end as u64);
+                if hi > lo {
+                    out.extend_from_slice(&frag[(lo - pos) as usize..(hi - pos) as usize]);
+                }
+                Ok(())
+            },
+        )?;
+        if out.len() < end - offset {
+            return Err(SevenZippyError::truncated(format!(
+                "bounded decode produced {} bytes but sub-stream needs {}",
+                out.len(),
+                end - offset
+            )));
+        }
+        Ok(out.split_off(0))
     }
 
     /// Decode the owning folder and slice out sub-stream `slot`'s byte range.
@@ -592,7 +671,61 @@ impl<'a> ArchiveReader<'a> {
 
         let folder = &ms.folders[folder_idx];
         let packed_refs = self.packed_slices_for_folder(folder, ms)?;
-        let folder_out = decode_folder_route(folder, &packed_refs, password)?;
+        let folder_out = match decode_folder_route(folder, &packed_refs, password) {
+            Ok(out) => out,
+            Err(whole_err) => {
+                // The re-break #5's F1(b): on a decoder-class whole-folder
+                // failure, decode the CALL's member bounded to its own span
+                // — the engine's `out_len` guard stops the LZMA2 walk before
+                // a corrupt sibling's damage ever enters the reader, so an
+                // intact member extracts exactly the way 7zz's member decode
+                // does. Only LZMA2 shapes and spans that end inside the
+                // folder's output are eligible; everything else keeps the
+                // whole-decode error.
+                let folder_out_len = folder.main_output_size().unwrap_or(0);
+                if end < folder_out_len as usize {
+                    let bounded = match self.bounded_lzma2_member_decode(
+                        folder,
+                        &packed_refs,
+                        offset as usize,
+                        end,
+                        password,
+                    ) {
+                        Ok(slice) => slice,
+                        Err(bounded_err) => {
+                            // F5's class-switch: an AES-carrying folder's
+                            // decoder failure under a password run carries
+                            // 7zz's Data Error wording.
+                            let remapped = password.is_some()
+                                && pipeline::aes_folder::has_aes_coder(folder)
+                                && matches!(bounded_err, SevenZippyError::Coder(_));
+                            if remapped {
+                                return Err(SevenZippyError::Coder(
+                                    "Data Error in encrypted file. Wrong password?".into(),
+                                ));
+                            }
+                            return Err(bounded_err);
+                        }
+                    };
+                    Self::verify_one_substream_crc(ms, folder_idx, slot, &bounded, password)?;
+                    return Ok(bounded);
+                }
+                // F5's class-switch rides the whole-decode path too (the
+                // last member's span covers the output, so the bounded
+                // route is ineligible): an AES-carrying folder's decoder
+                // error under a password run carries 7zz's Data Error
+                // wording.
+                if password.is_some()
+                    && pipeline::aes_folder::has_aes_coder(folder)
+                    && matches!(whole_err, SevenZippyError::Coder(_))
+                {
+                    return Err(SevenZippyError::Coder(
+                        "Data Error in encrypted file. Wrong password?".into(),
+                    ));
+                }
+                return Err(whole_err);
+            }
+        };
         if folder_out.len() < end {
             return Err(SevenZippyError::truncated(format!(
                 "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs \
@@ -1735,7 +1868,11 @@ impl MemberCrcFolds {
 
     /// Compare every folded digest against the header's; the FIRST
     /// (file-order) refusal wins.
-    fn finish(mut self, folder_idx: usize, password: Option<&str>) -> SevenZippyResult<()> {
+    /// `hint` = the 7zz wording gate (the re-break #5's F5): the Wrong-
+    /// password hint carries only when a password ran AND the folder
+    /// actually carries an AES coder — a plain folder under `-p` stays
+    /// hint-free, matching 7zz's `CRC Failed : <name>`.
+    fn finish(mut self, folder_idx: usize, hint: bool) -> SevenZippyResult<()> {
         let mut first_err: Option<SevenZippyError> = None;
         for (mi, &(idx, ..)) in self.members.iter().enumerate() {
             let Some(expected) = self.expected[mi] else {
@@ -1746,7 +1883,7 @@ impl MemberCrcFolds {
                 .expect("a digest-carrying member carries its hasher");
             let observed = hasher.finalize();
             if observed != expected && first_err.is_none() {
-                let msg = if password.is_some() {
+                let msg = if hint {
                     format!(
                         "file {idx} (streamed decode of folder {folder_idx}, encrypted file): \
                          header {expected:08x}, written {observed:08x}. Wrong password?"
@@ -2316,7 +2453,7 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        folds.finish(plan.folder_idx, None)
+        folds.finish(plan.folder_idx, false)
     }
 
     /// Copy-identity folder: the packed stream IS the unpacked stream, so
@@ -2513,7 +2650,7 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        folds.finish(plan.folder_idx, None)
+        folds.finish(plan.folder_idx, false)
     }
 
     /// The AES bare pair (an AES coder then an LZMA2 coder over one bond)
@@ -2547,8 +2684,16 @@ impl<'a> ArchiveReader<'a> {
             password.expect("the password route carries the password"),
         );
         let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
+        // The streamed route's F5 class-switch: the pair's decoder-stage
+        // errors (the decrypt stage or the LZMA2 walk over the decrypted
+        // bytes) carry 7zz's `Data Error in encrypted file. Wrong
+        // password?` on a real AES-carrying folder (7zz's own wording —
+        // measured on the same corrupt bytes).
+        let data_err =
+            || SevenZippyError::Coder("Data Error in encrypted file. Wrong password?".into());
         let lzma2_stream =
-            crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared)?;
+            crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared)
+                .map_err(|_| data_err())?;
         let members = plan.members.as_slice();
         let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
@@ -2562,7 +2707,8 @@ impl<'a> ArchiveReader<'a> {
                 folds.feed(pos, frag);
                 fan_spans(members, targets, pos, frag)
             },
-        );
+        )
+        .map_err(|_| data_err());
         let t_decode = t_job.map(|t| t.elapsed());
         if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
             eprintln!(
@@ -2587,7 +2733,10 @@ impl<'a> ArchiveReader<'a> {
             }
         }
         let _ = lzma2_stream;
-        folds.finish(plan.folder_idx, password)
+        folds.finish(
+            plan.folder_idx,
+            password.is_some() && pipeline::aes_folder::has_aes_coder(folder),
+        )
     }
 
     /// The `main_streams` info, or the shared invalid-header error.
@@ -2706,18 +2855,18 @@ pub(crate) fn verify_substream_crcs(
         }
         let observed = crc32(&decoded[offset as usize..end as usize]);
         if observed != expected {
-            let hinted = if password.is_some() {
-                format!(
+            let hinted =
+                password.is_some() && pipeline::aes_folder::has_aes_coder(&ms.folders[folder_idx]);
+            if hinted {
+                return Err(SevenZippyError::crc(format!(
                     "sub-stream {slot} of folder {folder_idx} (encrypted file): header \
                      {expected:08x}, decoded {observed:08x}. Wrong password?"
-                )
-            } else {
-                format!(
-                    "sub-stream {slot} of folder {folder_idx}: header {expected:08x}, \
-                     decoded {observed:08x}"
-                )
-            };
-            return Err(SevenZippyError::crc(hinted));
+                )));
+            }
+            return Err(SevenZippyError::crc(format!(
+                "sub-stream {slot} of folder {folder_idx}: header {expected:08x}, \
+                 decoded {observed:08x}"
+            )));
         }
     }
     Ok(())
@@ -3701,6 +3850,108 @@ mod tests {
         // per-member gate — hits re-verify their own slice (the receipted
         // T8 exception).
         assert_eq!(reader.extract(1).unwrap(), pb, "memo hit re-verified");
+    }
+
+    // ── Round 7: the bounded per-member decode + hint scope + failing-x
+    //    truthfulness (the re-break #5's F-rows) ─────────────────────────
+
+    /// F1(b): the sharp break — a solid LZMA2 folder whose LATER member's
+    /// region is damaged. The old whole-decode path fed the range-coder
+    /// damage through every member; the bounded per-member decode exits
+    /// once the requested member's bytes complete, so intact siblings
+    /// extract exactly the way 7zz's member decode does (their per-member
+    /// row: `7zz x U_late.7z f0.bin` rc=0 writes the clean member).
+    #[test]
+    fn extract_bounded_decode_survives_late_damage() {
+        let path = fixture_path("r5_lzma2_solid.7z");
+        // Pristine members' expected sizes (the round-5 craft's 3 members:
+        // 20 KB / 16 KB / 12 KB pseudo-random payloads, seed 0x7E5).
+        let sizes = [20000usize, 16000, 12000];
+        for (flip, refusing_idx) in [(42000usize, 2usize), (2000, 0)] {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[32 + flip] ^= 0x55;
+            let bad = Archive::from_vec(bytes).unwrap();
+            let reader = bad.reader();
+            for (i, want) in sizes.iter().enumerate() {
+                let res = reader.extract(i);
+                if i == refusing_idx {
+                    assert!(
+                        res.is_err(),
+                        "the corrupt member itself must refuse: {res:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        res.unwrap().len(),
+                        *want,
+                        "the intact per-member decode lands at member {i}'s size"
+                    );
+                }
+            }
+        }
+    }
+
+    /// F5: the Wrong-password hint keyed on the folder's OWN coder — a
+    /// plain (Copy) folder read under `-pPW` must NOT carry the hint; and
+    /// an AES-carrying folder must still carry it through the per-member
+    /// gate (7zz's own wording stays).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn wrong_password_hint_fires_only_for_aes_folders() {
+        // Plain folder under -p: flip a digest'd member first.
+        let mut bytes = std::fs::read(fixture_path("r5_multi_foldercrc.7z")).unwrap();
+        bytes[32 + 40] ^= 0x55;
+        let plain = Archive::from_vec(bytes).unwrap();
+        let err = plain.reader().extract_with_password(0, "PW").unwrap_err();
+        assert!(
+            !format!("{err}").contains("Wrong password?"),
+            "a plain folder must stay hint-free: {err}"
+        );
+
+        // The AES-carrying folder keeps the 7zz class (the same wording).
+        let mut aes_bytes = std::fs::read(fixture_path("r6_copyaes_empty.7z")).unwrap();
+        aes_bytes[32 + 40] ^= 0x55;
+        let aes = Archive::from_vec(aes_bytes).unwrap();
+        assert_eq!(
+            aes.header().files.iter().position(|f| f.name == "f0.bin"),
+            Some(1),
+            "premise: 7zz orders the empty member first"
+        );
+        let err = aes.reader().extract_with_password(1, "r6pw").unwrap_err();
+        assert!(
+            matches!(err, SevenZippyError::Crc(ref m) if m.contains("Wrong password?")),
+            "the AES folder carries the 7zz class: {err}"
+        );
+    }
+
+    /// F5's LZMA2+AES decoder-class wording: the corrupted-under-correct-
+    /// password decoder error carries 7zz's `Data Error` class — their row:
+    /// `ERROR: Data Error in encrypted file. Wrong password? : f0.bin`.
+    #[cfg(feature = "aes")]
+    #[test]
+    fn aes_decoding_error_carries_data_error_class() {
+        let path = fixture_path("r5_aes_solid.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let pristine = Archive::from_vec(bytes.clone()).unwrap();
+        assert_eq!(
+            pristine
+                .reader()
+                .extract_with_password(0, "r5-pw")
+                .unwrap()
+                .len(),
+            20000,
+            "premise: member 0 is the 20 KB payload at index 0"
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[32 + 5] ^= 0x55; // inside the LZMA2 chunk header (the LZMA2 grammar)
+        let aes = Archive::from_vec(bytes).unwrap();
+        let err = aes.reader().extract_with_password(0, "r5-pw").unwrap_err();
+        assert!(
+            format!("{err}").contains("Data Error in encrypted file. Wrong password?"),
+            "the decoder error must carry 7zz's Data Error class: {err}"
+        );
+        // 7zz's cross-row on the same corrupt bytes:
+        // `ERROR: Data Error in encrypted file. Wrong password? : m0.bin`
+        let _ = path;
     }
 
     // ── mmap open-time SIGBUS guard ───────────────────────────────────────

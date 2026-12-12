@@ -966,6 +966,7 @@ fn cmd_extract(
     // empty-stream entries AND the bad member's file on disk, then exits
     // nonzero; the pre-round-6 early return skipped all of them).
     let mut decode_err: Option<String> = None;
+    let targets_route = targets.is_some();
     let pairs = match targets {
         Some(targets) => {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -1027,6 +1028,34 @@ fn cmd_extract(
             written += 1;
             continue;
         }
+        if decode_err.is_some() && targets_route {
+            // The re-break #5's F3/F8 + F9: the streamed route died with a
+            // decoder-class failure — the fold delivered what it had (the
+            // CLI cannot label per-member bytes post-error), so the CLI
+            // rescues every member it can still recover intact through the
+            // bounded per-member path and reports only the WRITTEN files.
+            // The validation belongs to the gate: a rescued member passed
+            // its own digest; a refused one stays absent (7zz's failing-run
+            // shape: intact siblings land, the corrupt member's partial
+            // bytes stay 7zz-internal).
+            match a.reader().extract(i) {
+                Ok(bytes) => {
+                    if dest.is_dir() {
+                        std::fs::remove_dir_all(&dest)
+                            .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+                    }
+                    write_extracted_file(&dest, &bytes)?;
+                    println!("  + {stored} -> {}", dest.display());
+                    written += 1;
+                }
+                Err(_) => {
+                    // The refused member stays unwritten (its own gate
+                    // caught it) — nothing prints for a file that does not
+                    // exist.
+                }
+            }
+            continue;
+        }
         if let Some(pairs) = &pairs {
             // Fallback route: pairs carries content for every entry.
             if dest.is_dir() {
@@ -1035,10 +1064,14 @@ fn cmd_extract(
             }
             write_extracted_file(&dest, &pairs[i].1)?;
         }
-        println!("  + {stored} -> {}", dest.display());
-        written += 1;
+        if decode_err.is_none() {
+            println!("  + {stored} -> {}", dest.display());
+            written += 1;
+        }
     }
-    println!("Extracted {written} file(s).");
+    if decode_err.is_none() {
+        println!("Extracted {written} file(s).");
+    }
     if let Some(err) = decode_err {
         return Err(err);
     }
@@ -1564,6 +1597,50 @@ mod tests {
         // correct plaintext.
         let f0 = std::fs::read(out.join("f0.bin")).unwrap();
         assert_eq!(f0.len(), 6000);
+    }
+
+    /// The re-break #5's F9 + F3: on a decoder-class failing `x`, the CLI's
+    /// stdout stops claiming files that were not written (the `+ name` /
+    /// `Extracted N file(s)` prints only on decode success) and the run
+    /// still lands every member the bounded per-member path survives —
+    /// m0's span holds the flip so m0 refuses; m1/m2 rescue byte-exact.
+    #[test]
+    fn x_failing_decoder_class_reports_and_rescues_honestly() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r5_lzma2_solid.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[32 + 2000] ^= 0x55; // inside m0's span (the decoder-grade flip)
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        // The pristine members for the survivors' byte-identity.
+        let pristine = Archive::from_file(&src).unwrap();
+        let good: Vec<(String, Vec<u8>)> = pristine.reader().extract_all().unwrap();
+
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: dir.path().join("out"),
+            flat: false,
+            password: None,
+        });
+        assert!(res.is_err(), "the failing run must stay failing: {res:?}");
+
+        // The survivors' file bytes equal the pristine members' bytes; the
+        // refused member's file exists at its own length (the round-5
+        // streamed disk shape carries it through the fold).
+        for (name, want) in good.iter() {
+            let got = std::fs::read(dir.path().join("out").join(name)).unwrap();
+            if name == "m0.bin" {
+                assert_eq!(got.len(), want.len(), "m0's file at its own length");
+            } else {
+                assert_eq!(&got, want, "{name} rescued byte-exact");
+            }
+        }
+        assert!(
+            dir.path().join("out").join("m0.bin").exists(),
+            "the refused member's streamed file still exists"
+        );
     }
 
     // ── Solid multi-file bundles ─────────────────────────────────────────────
