@@ -189,3 +189,35 @@ weakened for this slice.
 
 Probe sources and raw run files stay in /tmp/aud3 (probe sources, runset
 scripts, per-row files); the receipt quotes their paths per row.
+
+## Disproof round (2026-12-12, post-merge)
+
+**Coverage check first** — `git fetch origin; git log --oneline c48b0b1..origin/main -- src/read.rs`
+shows main moved past this slice's merge (3693ba8) with PRs #108/#112-#115;
+the commits touching `src/read.rs` are 9f801c1 (round-3: G1 fd-pool
+truncate-once + G7 substream prefix-table), 0c117fd (bzip2 engine-streaming
+targets), and 2d43bce (style nits). `git diff 3693ba8..origin/main --
+src/read.rs` changed the target-route dispatch, `FdPool`, `mem_probe`,
+and the substream-lookup tables — `extract_substream_slot`, `MemoSlot`,
+`memo_counters`, the `open_file_bytes` region guard and
+`packed_slices_for_folder`'s fresh-stat guard are byte-unchanged (grep at
+main: `struct MemoSlot` read.rs:325, `memo_counters` :503,
+`region_end = sig_header` :183). The attacks re-run the receipt's own
+commands against a clean `origin/main` worktree (629c536), probe binary
+rebuilt against it (`cargo build --release` of the same probe source; all
+sets under `flock /tmp/jz-fleet/bench.lock`, `taskset -c 0,1`):
+
+| D | claim (from the rows above) | attack command (today) | verdict |
+|---|---|---|---|
+| D1 | the 400-call set lands near one folder decode | `perf stat -x, -e task-clock,… -o … -- /usr/bin/time -v -o … taskset -c 0,1 probe extract /tmp/aud3/m2000s.7z 400` vs current main | **SURVIVED** — 0.312 s (`0:00.32`), `memo hits=398 misses=1`, bytes 6,537,216 (identical), maxrss 42,880 KB; `perf stat`: task-clock 312.3 ms, IPC 2.66, branches 242.0 M — same branch shape as yesterday's 0.352 s row |
+| D2 | the batch route's wall is untouched | `taskset -c 0,1 probe all /tmp/aud3/m2000s.7z` ×3 | **SURVIVED** — 0.326 / 0.300 / 0.300 s (the A/B's 0.296–0.300 med band) |
+| D3 | one cold extract = the single-decode reference | `/usr/bin/time -v taskset … probe one` | **SURVIVED** — 0.283 s (`0:00.29`), maxrss 42,880 KB |
+| D4 | fresh readers never hit the memo (per-Reader lifetime) | `taskset … probe fresh … 20` | **SURVIVED** — 5.226 s / 20 calls ≈ 0.26 s per call (one decode each; byte sum 311,296 = 19 members ×16 KB + the dir entry) |
+| D5 | the committed truncated fixture opens as clean `InvalidArgument` | `trunc-probe try corpora/fixtures/archives/truncated_solid_lzma2.7z` (new build) | **SURVIVED** — same message and class as the receipt row |
+| D6 | late truncation errors at the span guard, no SIGBUS | `late-probe late solid_full.7z scratch` and `late m2000s.7z scratch` (new build) | **SURVIVED** — `InvalidArgument` both, exit 0 |
+| D7 | the receipt's library battery rows still green on current main | `PATH=vendor/bin:$PATH cargo test --release --lib -- read::tests layer5_cross` | **SURVIVED** — 70 passed / 0 failed (read::tests rows + the layer5 live 7zz cross rows; none skipped: 0 `skipped` in the run log) |
+
+**Verdict: 7/7 SURVIVED, nothing REFUTED** — the receipt's claims match the
+code on current main today (D-row runs: 2026-12-12, raw files
+`/tmp/aud3/run/{disproof-log.txt,perf-d1.txt,timev-d*.txt,battery-d.log}`).
+No follow-up PR needed.
