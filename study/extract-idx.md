@@ -599,3 +599,31 @@ r7 battery drives the committed round-5/6 fixtures
 (`craft_round7_fixtures.py` notes the pointer). The SIBLING change
 (lazippier's `decode_chunk_stream` bound clamp) lands as its own PR —
 the umbrella's row holds only with the sibling merge in.
+
+**Round-7 landing verification pass (2026-12-12, the verification slice
+over d701537; every run below is our own command at the landing
+worktree, oracle = local `7zz` 23.01 at /usr/local/bin).** Lessons and
+repro set: the re-break #5 scratch (`/tmp/f5`), rebuilt at this box's
+own copies (`/tmp/f7/w/*`) — U_late/L_late = the scratch pristine
+U.7z/L.7z flipped at 19004/18532 (offsets recovered by diffing their
+classes against the pristine; both the original ^0x5a and our ^0xff
+values land the identical classes). CRITICAL pitfall receipted here:
+`/tmp/f5/tgt/release/probe` is the re-break box's 14:55 build (pre-clamp,
+pre-round-7) — running the F-rows against it reproduces the whole-decode
+BREAK text ("range coder error: distance 7855478 exceeds available
+window (58709)") for all three U_late slots; the fresh post-land probe
+(`cargo build --release` from the vendored `../lazippier` at the clamped
+xzippy#25 head 72328fe) flips the rows clean. Engine-level cross: direct
+`decode_7z_streaming(packed, [0x08], 19561|39119)` on the pristine U
+stream errors the same way pre-clamp-style only when the packed slice is
+chopped (the 19102-short cut truncates mid-chunk); the container's real
+19134-byte region (6-byte chunk header + 19127 payload + the
+terminating 0x00) decodes Ok at BOTH bounds with the damage present —
+the clamp holds at the sibling.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D31 (D26/F1(b) re-verified at the landing) | extract(idx) pulls intact members when a LATER member's region is corrupted, plain and LZMA2+AES; the corrupt member's own error carries the right class | own crafts `/tmp/f7/w/U_late.7z`, `L_late.7z`, `L_late_5a.7z` (flip ^0xff and their exact ^0x5a at 19004/18532; classes identical). Fresh probe: plain `U_late` extract(0)/(1)=dd/e0 Ok, extract(2)=f0 19561 Ok crc=313857f1, extract(3)=f1 19558 Ok crc=a96ca592, extract(4)=f2 Err (the member's own damage: `distance 7855478 exceeds available window (58709)` at the WHOLE-decode route; per-member bounded pulls f0/f1 clean). CRC-identity cross: `7zz x -o… U_late.7z f0.bin` rc=0 "Everything is Ok", file crc32 313857f1 == ours == pristine member digest; 7zz f1 19558; 7zz f2 rc=2 "ERROR: Data Error : f2.bin" wrote 19590 partial. AES class `L_late -pPW`: extract(2)/extract(3) Ok byte-exact (same CRCs — the bounded decrypt-then-bound path), extract(4) carries `coder error: Data Error in encrypted file. Wrong password?` (the F5 class remap at the aes boundary); 7zz's per-member x on the same bytes refuses EVERY member rc=2 `ERROR: Data Error in encrypted file. Wrong password? : f0.bin` — our encrypted-class intact-pull runs CLEANER than 7zz (their per-member decode cannot window through the AES+LZMA2 pair) | **SURVIVED** (+ D26's L_late line receipted stale: their cell recorded extract(2..4) all carrying the class; at the landed commit the intact slots pull Ok — the F1(b) claim's verdict itself holds on both classes) |
+| D32 (D27/D28 re-verified via own CLI runs) | the failing-`x` writes exactly what survived, reports honestly, exits rc=1; hint scope is the folder's OWN coder | plain u_late `x`: stdout `+ dd/`, `+ e0`, `+ f0.bin`, `+ f1.bin` and NO `Extracted N file(s)`; disk dd/e0/19561/19558, f2 ABSENT (its own gate refused); rc=1 with the decoder-class error line. Byte-identity: `cmp` 7zz's same-run f0/f1 files == ours. m0-span anatomy (`r5_lzma2_solid.7z` + own flip@2000): m0.bin present at its own 20000 (the streamed fold's own-length file), m1/m2 rescued byte-exact (on-disk CRCs 40b6285a/48eb32ab == header digests), no Extracted line, rc=1. Hint classes: plain `r5_multi_foldercrc.7z`+flip@40 under `-pPW` → `CRC failed: sub-stream 0 of folder 0: header 4ef1131d, decoded 49b3b851` (NO hint; 7zz word cross `ERROR: CRC Failed : r5_m0.bin`); the AES pair (`r6_copyaes_empty.7z`+flip@40 under `-pr6pw`) → `(encrypted file): header dc81f608, decoded 16d1b30f. Wrong password?` == 7zz's `ERROR: CRC Failed in encrypted file. Wrong password? : f0.bin` on the same bytes | **SURVIVED** |
+| D33 (F3's remaining class, measured) | the LZMA2+AES failing-`x` disk set: ours prints the 7zz Data Error wording but writes no data files; 7zz writes the intact + partial members | `x -o… -ppw /tmp/f7/w/L_late.7z` → stdout `+ dd/`, `+ e0`, NO member files, rc=1, error `coder error: Data Error in encrypted file. Wrong password?` (the wording class matches); disk dd+e0 only. 7zz same run: dd/e0/f0.bin 19561/f1.bin 19558/f2.bin 19590 partial, rc=2. Mechanism read from the landed code: the streamed targets route rescues per-member via `a.reader().extract(i)` — the PASSWORDLESS extract, which can never re-enter an AES folder; the library's bounded path DOES pull the intact members (D31). Dishonesty is off (nothing claims unwritten bytes — F9 holds); the disk set stays narrow on this class | **SURVIVED** (with residue receipted: a round-8 candidate — route the streamed rescue through the password-carrying extract when the folder carries AES) |
+| D34 (gate receipts) | the r7 landing's own-run gate set | lean tank `cargo test --workspace --release` (640.03s): **312 passed; 0 failed; 2 ignored** + 1 doctest; per-name lib rows sum to the 314-row battery (`1 passed; 313 filtered out` per r7 row). The four r7 rows individually green: `extract_bounded_decode_survives_late_damage`, `wrong_password_hint_fires_only_for_aes_folders`, `aes_decoding_error_carries_data_error_class`, `x_failing_decoder_class_reports_and_rescues_honestly`. Keep-the-lights re-runs green: `r5_zero_length_member_lands_on_disk`, `r5_multi_partial_digests_parse_and_extract` (+ its cli row), `extract_memo_holds_one_folder_only`, `wrong_password_never_serves_the_memo`. `cargo fmt --check` clean; `cargo clippy --release --all-targets -- -D warnings` clean. The CLI rows ran against a post-commit rebuild (`cargo build --release --bin 7zippy` — the ambient binary dated 15:38:52 pre-dates the final 15:45:23 sources, same 24s rebuild discipline note as the probe) | **SURVIVED** |
