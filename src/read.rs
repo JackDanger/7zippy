@@ -354,7 +354,9 @@ struct MemoSlot {
     /// served another password's decrypted output (the round-3 break D1: the
     /// bool route tag let `right`-then-`wrong` hand the plaintext over).
     /// The gate runs before the slot is stored, so no fill ever caches
-    /// garbage, and the hit path re-hashes nothing.
+    /// garbage; each served slice is verified against its own digest at
+    /// return time (the hit path re-hashes it, per the receipted T8
+    /// exception).
     password: Option<[u8; 32]>,
     output: std::sync::Arc<Vec<u8>>,
 }
@@ -399,12 +401,16 @@ impl<'a> ArchiveReader<'a> {
     /// Password runs fingerprint their password into the memo key (a
     /// SHA-256; the plaintext is never kept), so a wrong password can
     /// neither hit another password's slot nor be served decrypted bytes —
-    /// it misses, decodes, and is rejected at the decode-complete CRC gate:
-    /// the folder's sub-stream CRCs are verified the moment the fill
-    /// decodes, so a folder whose inner coder accepts garbage (Copy above
-    /// 7zAES) still fails the extract with 7zz's wording class instead of
-    /// returning `Ok` garbage, and nothing lands in the memo. The hit path
-    /// re-hashes nothing. See [`memo_counters`](Self::memo_counters) for
+    /// it misses, decodes, and is rejected at the decode-complete gate:
+    /// the CALL's own sub-stream digest is verified before anything is
+    /// stored or served (the re-break #4's T8 per-member semantics — a
+    /// corrupt member refuses exactly its own `extract(i)`, intact
+    /// siblings extract, matching 7zz), so a folder whose inner coder
+    /// accepts garbage (Copy above 7zAES) still fails the extract with
+    /// 7zz's wording class instead of returning `Ok` garbage, and nothing
+    /// lands in the memo. The hit path re-hashes its returned slice, a
+    /// receipted exception to #124's no-re-hash shape with the 400-call
+    /// wall row in band. See [`memo_counters`](Self::memo_counters) for
     /// the telemetry.
     ///
     /// # Errors
@@ -486,22 +492,62 @@ impl<'a> ArchiveReader<'a> {
         Ok(Some(prev))
     }
 
+    /// The per-member decode-complete gate (the re-break #4's T8): hash the
+    /// ONE sub-stream slice and compare against ITS digest. `extract(idx)`
+    /// must refuse exactly the corrupt member and pass intact siblings the
+    /// way 7zz's per-member extract does — the previous whole-folder gate
+    /// here made a corrupt sibling refuse every `extract(i)` of the folder.
+    /// The batch/collect surfaces keep the whole-fold gate at their own
+    /// fill (they materialize the folder once; run-level refusal for
+    /// library surfaces is the receipted shape).
+    fn verify_one_substream_crc(
+        ms: &container::UnpackedStreams,
+        folder_idx: usize,
+        slot: usize,
+        slice: &[u8],
+        password: Option<&str>,
+    ) -> SevenZippyResult<()> {
+        let Some(expected) = ms.unpack_stream_crcs.get(slot).copied().flatten() else {
+            // No digest stored for this slot (and the translation placed
+            // none): nothing to gate — 7zz verifies nothing here either.
+            return Ok(());
+        };
+        let observed = crc32(slice);
+        if observed != expected {
+            let hinted = if password.is_some() {
+                format!(
+                    "sub-stream {slot} of folder {folder_idx} (encrypted file): header \
+                     {expected:08x}, decoded {observed:08x}. Wrong password?"
+                )
+            } else {
+                format!(
+                    "sub-stream {slot} of folder {folder_idx}: header {expected:08x}, \
+                     decoded {observed:08x}"
+                )
+            };
+            Err(SevenZippyError::crc(hinted))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Decode the owning folder and slice out sub-stream `slot`'s byte range.
     ///
     /// The reader's one-slot memo ([`ArchiveReader::memo_counters`]) short-
     /// circuits the decode when this call lands on the same folder the last
     /// call decoded (same folder index, same password fingerprint): the
     /// sub-stream is then a plain slice copy out of the cached output. A
-    /// miss decodes the folder, verifies the folder's header-stored sub-
-    /// stream CRCs at decode-complete (fill time; see
-    /// [`verify_substream_crcs`] — a wrong password's garbage dies before
-    /// the slot is stored), keeps the output in the slot, and slices from
-    /// the copy — which is what the pre-memo code returned. The fingerprint
-    /// is `None` for the plain route and `Some(SHA-256(password))`
-    /// otherwise, so a wrong password can never be served the cached
-    /// plaintext: its digest misses, the call decodes, and the CRC gate
-    /// rejects the garbage. The hit path re-hashes nothing — it serves a
-    /// fill that was verified whole.
+    /// miss decodes the folder and slices from the copy — which is what the
+    /// pre-memo code returned. The fingerprint is `None` for the plain
+    /// route and `Some(SHA-256(password))` otherwise, so a wrong password
+    /// can never be served the cached plaintext: its digest misses, the
+    /// call decodes, and the per-member CRC gate refuses the garbage. Every
+    /// RETURNED slice — on a miss and on a hit alike — is verified against
+    /// its own slot digest before the hand-back (the re-break #4's T8:
+    /// `extract(idx)` refuses exactly the corrupt member, intact siblings
+    /// pass, 7zz's per-member semantics); the hit path therefore re-hashes
+    /// its returned slice, a receipted exception to #124's no-re-hash
+    /// shape with the 400-call wall row showing the band held.
     fn extract_substream_slot(
         &self,
         slot: Option<usize>,
@@ -535,7 +581,9 @@ impl<'a> ArchiveReader<'a> {
                             cached.output.len()
                         )));
                     }
-                    return Ok(cached.output[offset as usize..end].to_vec());
+                    let slice = &cached.output[offset as usize..end];
+                    Self::verify_one_substream_crc(ms, folder_idx, slot, slice, password)?;
+                    return Ok(slice.to_vec());
                 }
             }
         }
@@ -552,11 +600,17 @@ impl<'a> ArchiveReader<'a> {
                 folder_out.len()
             )));
         }
-        // Decode-complete CRC gate, at fill time: a wrong password's garbage
-        // is rejected here and the memo stores nothing (see
-        // [`verify_substream_crcs`]). The memo-hit path above returns the
-        // verified slot's slice without a CRC pass.
-        verify_substream_crcs(ms, folder_idx, &folder_out, password)?;
+        // Decode-complete gate, per member (T8): the CALL's own sub-stream
+        // is verified against its digest before anything is stored, so a
+        // wrong password's garbage never reaches the memo (a corrupt fill
+        // errors out and caches nothing).
+        Self::verify_one_substream_crc(
+            ms,
+            folder_idx,
+            slot,
+            &folder_out[offset as usize..end],
+            password,
+        )?;
         let output = std::sync::Arc::new(folder_out);
         *self
             .memo
@@ -568,7 +622,6 @@ impl<'a> ArchiveReader<'a> {
         });
         Ok(output[offset as usize..end].to_vec())
     }
-
     /// The per-Reader decode memo's counters: `(hits, misses)` over the
     /// calls this reader has served so far (several counters, since the
     /// telemetry rides the reader, not the archive). A hit serves the
@@ -2182,13 +2235,6 @@ impl<'a> ArchiveReader<'a> {
             );
         }
         let decoded = decoded?;
-        // Decode-complete CRC gate (see [`verify_substream_crcs`]): a
-        // wrong password on a folder whose inner coder accepts garbage
-        // (Copy above 7zAES) dies here instead of landing garbage in the
-        // destinations. The fragment-streaming branches above never hold
-        // the folder output whole; their on-disk CRC parity rides their
-        // own per-member fragment folds (round 5).
-        verify_substream_crcs(ms, plan.folder_idx, &decoded, password)?;
         // Sub-stream accounting: the collect route validates every member's
         // span against the decoded output; the target route does too — a
         // member outside the folder's stream is a header lie, not a gap.
@@ -2206,7 +2252,14 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        fan_spans(plan.members.as_slice(), targets, 0, &decoded)
+        // Write-then-gate (the re-break #4's T9): the members' bytes land in
+        // the destinations FIRST, then the decode-complete CRC gate refuses
+        // the run — 7zz's own failing `x` leaves every member's file on
+        // disk (the bad member's garbage included) and exits nonzero; the
+        // gate-first order shipped no file for the refused folder's members
+        // at all. Nothing is reported as Ok: the error propagates.
+        fan_spans(plan.members.as_slice(), targets, 0, &decoded)?;
+        verify_substream_crcs(ms, plan.folder_idx, &decoded, password)
     }
 
     /// Single-coder BZip2 folder decoded straight into the member targets:
@@ -3595,6 +3648,59 @@ mod tests {
             "the zero-length member's destination must exist on disk"
         );
         assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    }
+
+    // ── Round 6: per-member `extract(idx)` semantics + failing-run disk
+    //    shape (the re-break #4's T8/T9) ──────────────────────────────────
+
+    /// T8: the re-break's exact attack — a solid folder with digests for
+    /// streams 0..1 only (stream 2 digest-less), m0 corrupted: every
+    /// `extract(i)` of the folder used to error (the whole-folder gate); a
+    /// corrupt member must refuse ONLY itself. 7zz's `x` on the same bytes:
+    /// rc=2 at `r6_m0.bin`, the intact siblings byte-exact on disk.
+    #[test]
+    fn extract_refuses_only_the_corrupt_member() {
+        let pat = |(a, b, n): (u64, u64, usize)| -> Vec<u8> {
+            (0..n as u64).map(|i| ((i * a + b) % 251) as u8).collect()
+        };
+        let (pb, pc) = (pat((13, 7, 2017)), pat((29, 9, 613)));
+        let path = fixture_path("r6_p1.7z");
+        {
+            // Fixture premise on the pristine bytes: digests for streams
+            // 0..1, digest-less stream 2.
+            let bytes = std::fs::read(&path).unwrap();
+            let archive = Archive::from_vec(bytes).unwrap();
+            let ms = archive.header().main_streams.as_ref().unwrap();
+            assert!(
+                ms.unpack_stream_crcs[0].is_some()
+                    && ms.unpack_stream_crcs[1].is_some()
+                    && ms.unpack_stream_crcs[2].is_none(),
+                "fixture premise: digests for streams 0..1, digest-less stream 2"
+            );
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[32 + 40] ^= 0x55; // inside m0's digest'd span
+        let bad = Archive::from_vec(bytes).unwrap();
+        let reader = bad.reader();
+        let err0 = reader.extract(0).unwrap_err();
+        assert!(
+            matches!(err0, SevenZippyError::Crc(ref m) if m.contains("sub-stream 0")),
+            "the corrupt member refuses itself: {err0:?}"
+        );
+        assert_eq!(
+            reader.extract(1).unwrap(),
+            pb,
+            "the intact digest-carrying sibling extracts byte-exact"
+        );
+        assert_eq!(
+            reader.extract(2).unwrap(),
+            pc,
+            "the digest-less sibling extracts byte-exact"
+        );
+        // A memo fill made by m1's call serves m2's hit through the
+        // per-member gate — hits re-verify their own slice (the receipted
+        // T8 exception).
+        assert_eq!(reader.extract(1).unwrap(), pb, "memo hit re-verified");
     }
 
     // ── mmap open-time SIGBUS guard ───────────────────────────────────────

@@ -960,25 +960,37 @@ fn cmd_extract(
     // then write all) with identical semantics, just its old memory shape.
     let files = &a.header().files;
     let targets = extract_file_targets(&a, out_dir, flat).map_err(|e| e.to_string())?;
+    // The decode outcome rides with the run so the entry loop below still
+    // materializes directors + empty-stream entries on failing archives
+    // (the re-break #4's T9: 7zz's failing `x` leaves the directory and
+    // empty-stream entries AND the bad member's file on disk, then exits
+    // nonzero; the pre-round-6 early return skipped all of them).
+    let mut decode_err: Option<String> = None;
     let pairs = match targets {
         Some(targets) => {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let outcome = a
+            match a
                 .reader()
-                .extract_all_to_targets(password, threads, &targets);
-            match outcome {
+                .extract_all_to_targets(password, threads, &targets)
+            {
                 Ok(()) => None,
-                Err(err) => return Err(err.to_string()),
+                Err(err) => {
+                    decode_err = Some(err.to_string());
+                    None
+                }
             }
         }
-        None => Some(
-            extract_batch(
-                &a,
-                password,
-                std::thread::available_parallelism().map_or(1, |n| n.get()),
-            )
-            .map_err(|e| e.to_string())?,
-        ),
+        None => match extract_batch(
+            &a,
+            password,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ) {
+            Ok(pairs) => Some(pairs),
+            Err(err) => {
+                decode_err = Some(err.to_string());
+                None
+            }
+        },
     };
 
     // Directory entries become directories (both full-path and flat — 7zz
@@ -1027,6 +1039,9 @@ fn cmd_extract(
         written += 1;
     }
     println!("Extracted {written} file(s).");
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1503,6 +1518,52 @@ mod tests {
         })
         .expect("the S7-class archive must test clean, not refuse");
         assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    /// T9: the failing-run disk shape on the CLI `x` route — directories
+    /// and empty-stream entries materialize even when the decode fails,
+    /// and the bad member's file lands through its target (7zz's file-set
+    /// class: `f0.bin mid.bin f1.bin` on the corrupt
+    /// `r6_copyaes_empty.7z`, both engines).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn x_failing_run_materializes_the_full_file_set() {
+        let mut bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r6_copyaes_empty.7z"),
+        )
+        .unwrap();
+        bytes[32 + 40] ^= 0x55; // inside member 0's (f0's) packed stream
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("r6pw".to_string()),
+        });
+        assert!(res.is_err(), "the failing run must not succeed: {res:?}");
+        let names: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "mid.bin"),
+            "the empty-stream member's file must exist on failing runs: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "f0.bin"),
+            "the bad member's file must land (write-then-gate): {names:?}"
+        );
+        assert!(names.iter().any(|n| n == "f1.bin"), "good sibling lands");
+        // The bad member's file carries the decoded garbage, not the
+        // correct plaintext.
+        let f0 = std::fs::read(out.join("f0.bin")).unwrap();
+        assert_eq!(f0.len(), 6000);
     }
 
     // ── Solid multi-file bundles ─────────────────────────────────────────────

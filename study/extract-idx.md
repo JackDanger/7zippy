@@ -472,3 +472,64 @@ and_extract`, `r5_multi_bad_folder_kcrc_ignored_like_7zz`,
 measured 7zz parities, receipted as THE alignment decision: our refusal
 surface equals 7zz's, including its acceptance of corrupted headers that
 carry no verifiable digest.
+
+## Disproof round 6 — the re-break #4's T-rows (2026-12-12)
+
+The fourth headless re-break (`/tmp/sonnet-out/round5-rebreak.md`, its
+attack scratch `/tmp/t4` — this round re-crafted what it adopted into the
+committed fixtures) attacked `MemberCrcFolds` itself; T1-T7/T11 survived
+(their rows live in the report). T8, T9 and T10's claim-text row broke.
+Everything below runs 7zz 25.01 arm64 as the oracle.
+
+**T8 — `extract(idx)` whole-folder gate over-refused intact siblings.**
+`verify_substream_crcs` covered the whole folder output before slicing, so
+one corrupt member made every `extract(i)` of the folder error (their
+p1_c1203 errs [0,1,2]). Fix: `extract_substream_slot` is per-member gated
+— the CALL's own sub-stream slice is hashed against ITS digest before
+hand-back, on a miss (before the memo fill — a corrupt fill still caches
+nothing) and, receipted as an exception to #124's no-re-hash shape, on a
+memo hit each served slice re-hashes itself. The batch/collect surfaces
+KEEP the whole-fold gate at their fill (they materialize the folder once;
+library run-level refusal is the receipted shape — partial output is a
+CLI property, not a library one). Wall row: the 400-call memo set
+(`probe extract /tmp/aud3/m2000s.7z 400`, flock + taskset, med-of-3,
+re-crafted same-class fixture — the original m2000s scratch was lost,
+re-crafted this round: 2006 members solid LZMA2 over the same data dir)
+reads pre 0.341/0.340/0.340 s → post 0.342/0.341/0.339 s — inside the
+standing 0.282–0.352 s band, the hit-path re-hash unmeasurable.
+
+**T9 — failing-run disk shape on `x`.** `cmd_extract` returned early on a
+decode failure, skipping the empty/directory entry loop and, on the
+whole-folder target arm, the bad member's file. Fixed both ends: the CLI
+holds the decode error, runs the entry loop to materialize directories +
+empty-stream entries, reports after (rc=1 with the error text — the verb
+text and exit code differ from 7zz's 2, our own standing convention); and
+`run_whole_plan_to_targets` writes the members FIRST then gates
+(write-then-report — 7zz's failing `x` leaves every member's file,
+bad-garbage included, on disk). The class-level measured row: corrupt
+`r6_copyaes_empty.7z` (Copy+7zAES pair + an empty member) — 7zz `x`:
+`f0.bin mid.bin f1.bin` rc=2; ours post-fix: the identical file set, rc=1
+(the pre-fix run shipped none of them).
+
+**T10 — the Wrong-password hint stays (receipt-text amendment only).**
+The hint on corrupted-under-CORRECT-password data matches 7zz's own
+wording — our cross-row on `r5_aes_solid.7z`'s in-test flip (correct
+`r5-pw`): ours `file 0 (streamed decode of folder 0, encrypted file):
+header 1e1a11ab, written 66335154. Wrong password?` vs 7zz `ERROR: CRC
+Failed in encrypted file. Wrong password? : m0.bin` — the same class
+7zz prints for the identical bytes, so the C-claim's literal "hint only
+under wrong passwords" text was wrong, not the behavior. The receipt's
+D19 row is amended by THIS paragraph: the hint wording rides any
+password-run refusal, 7zz-matched.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D23 (T8) | extract(idx) refuses exactly the corrupt member; intact siblings — digest-carrying and digest-less — extract byte-exact, memo hits re-verified in-band | fixture `r6_p1.7z` (3-stream solid, digests 0..1 only): in-test flip inside m0 → `extract(0) = Crc(sub-stream 0 ...)`, `extract(1) = byte-exact B`, `extract(2) = byte-exact C`, `extract(1)` again = hit + re-verify pass; 7zz `x` on the same corrupt bytes rc=2 with r6_m1 byte-exact on disk. Wall: pre 0.341/0.340/0.340 → post 0.342/0.341/0.339 (band 0.282–0.352) (`/tmp/aud3/run/crc-gate/r6-wall-{pre,post}.txt`) | **SURVIVED** |
+| D24 (T9) | failing `x` runs materialize dirs + empties + the bad member, then exit nonzero | corrupt `r6_copyaes_empty.7z` (7zz `-m0=copy -ppw` over f0 6000 B + EMPTY mid + f1 5000 B): ours post-fix `f0.bin mid.bin f1.bin` rc=1 (pre-fix: none of them); 7zz `f0.bin mid.bin f1.bin` rc=2 — file-set class matches (rc 1-vs-2 + "Extracted"/STDERR verb text = our standing convention, noted) | **SURVIVED** |
+| D25 (T10) | the hint wording is 7zz-matched; the CLAIM text amended, no code change | the D19 cross-row quoted above (ours vs 7zz on the same corrupted-under-correct-password bytes) + this round's D23/D24 rows — the round-4receipt's C-F wording is amended by this round's paragraphs: the hint rides password runs, matching 7zz's class | **SURVIVED** (receipt-text amendment) |
+
+Committed rows (battery 306 → 308): `extract_refuses_only_the_corrupt_
+member` (read.rs) and `x_failing_run_materializes_the_full_file_set`
+(cli.rs). Committed fixtures: `r6_p1.7z` (craft_round6_fixtures.py) and
+`r6_copyaes_empty.7z` (7zz `-m0=copy -ppw` + an empty member; the
+failing-run class).
