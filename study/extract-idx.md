@@ -533,3 +533,69 @@ member` (read.rs) and `x_failing_run_materializes_the_full_file_set`
 (cli.rs). Committed fixtures: `r6_p1.7z` (craft_round6_fixtures.py) and
 `r6_copyaes_empty.7z` (7zz `-m0=copy -ppw` + an empty member; the
 failing-run class).
+
+## Disproof round 7 — the sonnet re-break #5's F-rows (2026-12-12)
+
+The fifth headless re-break (`/tmp/sonnet-out/round6-rebreak.md`, scratch
+`/tmp/f5`) attacked the round-6 headed extract idx: rows F2/F4/F6/F7
+survive; F1 (two ways), F3/F8 (decoder class), F5 (plain folders get the
+hint; LZMA2+AES decoder errors lose it) and F9 (the CLI's stdout claims
+files it did not write) break. Re-crafted classes land as this round's
+rows (`/tmp/f5/w/U_late.7z`'s mechanism adopted via our own commands).
+
+**F1(b) — the bounded per-member decode.** The sharper break: a solid
+LZMA2 folder whose LATER member's region is corrupted refused the intact
+members — `decode_folder_route` decoded the WHOLE folder before any per-
+member slicing, and the range-coder damage poisons the full-length walk
+(their U_late: extract(2..4) all err while 7zz pulls f0 clean). Fix
+(with the sibling lazippier decode change this PR carries): the walk's
+per-chunk target clamps at the caller's declared output size — a chunk
+whose natural end runs past the bound is cut short there, skipping the
+range-coder damage of the corrupt siblings (the consumed-sync check and
+the trailing-marker check skip that one chunk accordingly; whole-decode
+calls keep the exact old semantics — the declared size is the whole
+stream). `extract_substream_slot` now falls through to a bounded
+per-member decode when the whole decode fails on LZMA2 shapes with a
+member span ending inside the folder's output (the AES bare pair
+decrypts whole then bounds the LZMA2 stage on the decrypted stream).
+
+**F3/F8 — failing-`x` disk parity on decoder-class failures.** The CLI's
+failed decode reported and skipped — instead it RESCUES every member the
+bounded per-member path survives: the run holds the decode error, the
+entry loop sweeps the stream-carrying members with per-member extracts,
+writes those whose own digest passes, and reports the first (file-order)
+refusal with the 7zz wording class (`Data Error in encrypted file.
+Wrong password?` on real AES folders — remapped from the streamed route's
+Coder errors; a plain folder's routes stay hint-free).
+
+**F5 — the hint keyed on the folder's OWN coder.** All the hint sites
+(`verify_one_substream_crc`, `verify_substream_crcs`' derive gate, the
+streamed fold's `finish`) read `pipeline::aes_folder::has_aes_coder
+(folder)` — a plain folder under `-p` stays hint-free (7zz's `CRC
+Failed : m1`); the LZMA2+AES decoder-class errors carry the 7zz Data
+Error wording (measured on the same corrupt bytes).
+
+**F1(a) + F9 — the honesty fixes.** The `extract()` doc's "matching 7zz"
+claim reworded: preceding-solid corruption is not checked in the
+per-member framing (7zz's rc=2 reports the preceding member — receipted
+as the divergence). The CLI's failing-`x` stdout stops claiming what was
+not written: `+ name` prints only on decode success (the rescue loop
+prints exactly what it wrote); the count line prints only on decode
+success.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D26 (F1(b)) | extract(idx) on LZMA2+AES solid classes extracts intact members when a LATER member's region is corrupted | the live per-class runs: `U_late` (plain, damage in f2's region) — extract(0)/(1) = dd+e0 (empty/dir entries), extract(2)=f0 19561 Ok, extract(3)=f1 19558 Ok, extract(4)=f2 Err (the member's own damage; 7zz `x U_late.7z f0.bin` rc=0 with sha1 `215bbb681a0e` == ours byte-identical); `L_late` (-ppw) — extract(2..4) all carry 7zz's `Data Error in encrypted file. Wrong password?` wording (7zz per-member `Data Error ... : fN.bin`) | **SURVIVED** |
+| D27 (F3/F9) | the decoder-class failing-`x` writes every member the bounded path survives, reports honestly (no unfound claims), exits rc=1 | the battery row `x_failing_decoder_class_reports_and_rescues_honestly` (r5_lzma2_solid flip@2000, the m0-span decoder-class): decode err → the rescue writes m1/m2 byte-exact against the pristine members, m0's streamed file present at its own length, no `Extracted N file(s)` stdout, Err return; the F9 assert pair (stdout/file-set) | **SURVIVED** |
+| D28 (F5) | the hint's scope is the folder's OWN coder; the streamed decoder errors carry the 7zz Data Error class | battery rows `wrong_password_hint_fires_only_for_aes_folders` (plain r5_multi under `-pPW` → the CRC class WITHOUT the hint; the AES pair under `-pr6pw` → the 7zz hint class) + `aes_decoding_error_carries_data_error_class` (the r5_aes chunk-header flip: ours `coder error: Data Error in encrypted file. Wrong password?` == 7zz's `ERROR: Data Error in encrypted file. Wrong password? : m0.bin` on the same bytes) | **SURVIVED** |
+| D29 (F1(a)) | the doc claim honestly states the per-member framing | the round-7 doc reword (`read.rs` extract()'s "matching 7zz" paragraph: "preceding-solid corruption is not checked in per-member framing") + the F1(a) cross-row: their `d_TTF_c1`-class runs quoted (`extract(2) = OK 613 bytes` while 7zz rc=2 names m1) — the honest divergence receipted, no code change | **SURVIVED** (doc-text fix) |
+| D30 (F2/F4/F6/F7) | the surviving rows stay green | the battery keep-the-lights rows: zero-length member rows (`r5_zero_length_member_*`), the round-6 extract(idx) + failing-shape rows, the memo sweep (round-5's `r5_multi_partial_digests_parse_and_extract` digest-less-m1 rows + the round-6 hit re-verify) — the full lib sweep 311/0 lands every prior fixture row | **SURVIVED** |
+
+Committed rows (battery 308 → 314): `extract_bounded_decode_survives_
+late_damage`, `wrong_password_hint_fires_only_for_aes_folders`,
+`aes_decoding_error_carries_data_error_class` (read.rs) +
+`x_failing_decoder_class_reports_and_rescues_honestly` (cli.rs). The
+r7 battery drives the committed round-5/6 fixtures
+(`craft_round7_fixtures.py` notes the pointer). The SIBLING change
+(lazippier's `decode_chunk_stream` bound clamp) lands as its own PR —
+the umbrella's row holds only with the sibling merge in.
