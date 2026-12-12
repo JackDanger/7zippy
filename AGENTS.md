@@ -79,7 +79,7 @@ Pipeline dispatch (src/pipeline/): method-ID -> Box<dyn Coder>
    AES folders / BCJ2 4-stream folders -> dedicated paths
         │
 Codec sub-crates: lazippy (LZMA), xzippy (LZMA2), bzippy2, pippyzippy,
-jumpzippy filters, deltazippy, gzippy 0.8 (deflate/deflate64), aes
+jumpzippy filters, deltazippy, gzippy 1.1 (deflate/deflate64 + declared-size decode), aes
 ```
 
 **Trade-off:** the archive writer emits one folder per file (Phase-1 shape)

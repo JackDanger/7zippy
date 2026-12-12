@@ -39,7 +39,7 @@ jumpzippy   = { version = "0.0.1", path = "../jumpzippy",  optional = true }
 # JackDanger/xzippy); the package keeps the 7z-relevant decode_7z/encode_7z
 # API, so we depend on xzippy under the in-tree alias `lazippier`.
 lazippier   = { version = "0.1",                            optional = true, package = "xzippy", path = "../lazippier" }
-# gzippy 0.8 exposes raw-deflate primitives (deflate_encode/deflate_decode),
+# gzippy 1.1 exposes raw-deflate primitives (deflate_encode/deflate_decode),
 # Deflate64 decode (decompress_deflate64), and Deflate64 encode
 # (compress_deflate64). Both the deflate and deflate64 features activate this
 # single crate; Cargo deduplicates the dependency.
