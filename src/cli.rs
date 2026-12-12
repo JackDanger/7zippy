@@ -1205,11 +1205,10 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let t_start = debug.then(Instant::now);
     let a = read_archive(archive, password)?;
     let t_parse = t_start.map(|t| t.elapsed());
-    let ms = a.header().main_streams.as_ref();
     // Zero-stream archives (only empty-file/directory entries — 7zz builds
     // them with `a` on a zero-byte member): `x`/`l` accept them, and `t`'s
     // "Everything is Ok" answer is the same success without any decode work.
-    if ms.is_none() {
+    if a.header().main_streams.is_none() {
         if !debug {
             println!("Everything is Ok");
             println!("File(s): {}", a.file_count());
@@ -1217,13 +1216,71 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
         let _t = t_start.map(|t| t.elapsed());
         return Ok(ExitCode::SUCCESS);
     }
+    let t_extract = t_start.map(|t| t.elapsed());
+    let crc_start = debug.then(Instant::now);
+    let (report, failed, decode_result) = run_test_probe_report(archive, password)?;
+    let crc_t = crc_start.map(|t| t.elapsed());
+    for line in &report {
+        println!("{line}");
+    }
+    // Round-8 (the re-break #6's W7): the per-member report tail always
+    // restores — the CRC count prints and the decode error keeps its place
+    // as the run's refusal AFTER the report (7zz prints its full per-member
+    // report, then the decode error), so a decode failure can neither eat
+    // the count line nor print "Everything is Ok".
+    if let Some(crc_t) = crc_t {
+        eprintln!(
+            "[test] read+parse {:.2} ms, extract {:.2} ms, crc {:.2} ms ({} MB)",
+            t_parse.unwrap().as_secs_f64() * 1e3,
+            (t_extract.unwrap() - t_parse.unwrap()).as_secs_f64() * 1e3,
+            crc_t.as_secs_f64() * 1e3,
+            a.header()
+                .files
+                .iter()
+                .map(|f| f.size.unwrap_or(0))
+                .sum::<u64>()
+                / (1 << 20),
+        );
+    }
+    let decode_err = decode_result.err();
+    if decode_err.is_none() && failed == 0 {
+        println!("\nEverything is Ok ({} file(s)).", a.file_count());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if failed > 0 {
+        println!(
+            "\n{failed} of {} file(s) failed CRC verification.",
+            a.file_count()
+        );
+    }
+    match decode_err {
+        Some(err) => Err(err.to_string()),
+        None => Ok(ExitCode::FAILURE),
+    }
+}
+
+/// The `t` route's whole probe run: the streamed decode into per-member
+/// digest targets, then the per-member report lines (the count of
+/// digest-carrying failures rides with it). The craft rows assert the
+/// returned lines directly (the re-break #6's W7: the flags mirror 7zz's
+/// per-member report on the LZMA2 damage classes, and the `N of M failed`
+/// tail survives decode errors).
+fn run_test_probe_report(
+    archive_path: &Path,
+    password: Option<&str>,
+) -> Result<(Vec<String>, usize, SevenZippyResult<()>), String> {
+    let a = read_archive(archive_path, password)?;
+    let ms = a
+        .header()
+        .main_streams
+        .as_ref()
+        .ok_or_else(|| "archive has no main-streams info".to_string())?;
     // CRCs are per sub-stream (solid bundles share folders between files).
-    let slot_crcs = ms.map(|m| &m.unpack_stream_crcs);
+    let slot_crcs = Some(&ms.unpack_stream_crcs);
     let slots = a
         .header()
         .file_substream_slots()
         .map_err(|e| e.to_string())?;
-
     let count = a.file_count();
 
     // Streamed decode route (same folder fan-out `x`/`e` use) with per-
@@ -1233,8 +1290,7 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let mut targets: Vec<Option<crate::read::ExtractTarget>> = (0..count).map(|_| None).collect();
     for (i, slot) in slots.iter().enumerate() {
         let Some(_slot) = slot else { continue };
-        let files_meta = &a.header().files;
-        if files_meta[i].is_dir {
+        if a.header().files[i].is_dir {
             continue;
         }
         targets[i] = Some(crate::read::ExtractTarget::Digest(std::sync::Arc::new(
@@ -1246,10 +1302,9 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let decode_result = a
         .reader()
         .extract_all_to_targets(password, threads, &targets);
-    let t_extract = t_start.map(|t| t.elapsed());
 
-    let crc_start = debug.then(Instant::now);
     let mut failed = 0;
+    let mut report: Vec<String> = Vec::with_capacity(count);
     for (i, file) in a.header().files.iter().enumerate() {
         let name = file.name.as_str();
         let expected = slots
@@ -1275,40 +1330,18 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
                     _ => None,
                 };
                 match observed {
-                    Some(c_obs) if c_obs == c => println!("  Ok: {name}"),
+                    Some(c_obs) if c_obs == c => report.push(format!("  Ok: {name}")),
                     _ => {
-                        println!("  CRC FAILED: {name}");
+                        report.push(format!("  CRC FAILED: {name}"));
                         failed += 1;
                     }
                 }
             }
-            None => println!("  Ok: {name}"),
+            None => report.push(format!("  Ok: {name}")),
         }
     }
-    decode_result.map_err(|e| e.to_string())?;
-    if let Some(crc_t) = crc_start.map(|t| t.elapsed()) {
-        eprintln!(
-            "[test] read+parse {:.2} ms, extract {:.2} ms, crc {:.2} ms ({} MB)",
-            t_parse.unwrap().as_secs_f64() * 1e3,
-            (t_extract.unwrap() - t_parse.unwrap()).as_secs_f64() * 1e3,
-            crc_t.as_secs_f64() * 1e3,
-            a.header()
-                .files
-                .iter()
-                .map(|f| f.size.unwrap_or(0))
-                .sum::<u64>()
-                / (1 << 20),
-        );
-    }
-    if failed > 0 {
-        println!("\n{failed} of {count} file(s) failed CRC verification.");
-        Ok(ExitCode::FAILURE)
-    } else {
-        println!("\nEverything is Ok ({count} file(s)).");
-        Ok(ExitCode::SUCCESS)
-    }
+    Ok((report, failed, decode_result))
 }
-
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1641,6 +1674,227 @@ mod tests {
             dir.path().join("out").join("m0.bin").exists(),
             "the refused member's streamed file still exists"
         );
+    }
+
+    /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
+    ///    r7_l2plain.7z / r7_l2aes.7z pristines (the craft script carries
+    /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
+    ///    r7_l2plain.7z / r7_l2aes.7z pristines (the craft script carries
+    ///    the flip-offset rationale) ──────────────────────────────────────
+    ///
+    /// W7 (the plain LZMA2 decoder class): `t` on the U_late-class flip
+    /// flags ONLY the corrupt member — the intact members verify through
+    /// their delivered spans (the sibling flush hands the staged tail), the
+    /// `N of M failed` tail survives the decode error. 7zz on the same
+    /// bytes: `ERROR: Data Error : f2.bin`, Sub items Errors: 1.
+    #[test]
+    fn r7_u_late() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r7_l2plain.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[36_661] ^= 0x55; // the U_late class (the craft script's rationale)
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let (report, failed, decode_result) =
+            run_test_probe_report(&corrupt, None).expect("probe run parses");
+        assert!(decode_result.is_err(), "the decoder-class flip must fail");
+        let flagged: Vec<&String> = report.iter().filter(|l| l.contains("CRC FAILED")).collect();
+        assert_eq!(
+            flagged.len(),
+            1,
+            "only the corrupt member flags: {report:?}"
+        );
+        assert!(
+            flagged[0].contains("f2.bin"),
+            "the flip's own member is the flagged one: {flagged:?}"
+        );
+        assert_eq!(failed, 1);
+        assert!(
+            report
+                .iter()
+                .any(|l| l.contains("  Ok: f0.bin")
+                    && report.iter().any(|l| l.contains("  Ok: f1.bin"))),
+            "the intact members verify through their delivered spans: {report:?}"
+        );
+    }
+
+    /// W7 on the LZMA2+AES class: `t` under the right password flags only
+    /// the corrupt member (7zz on the same bytes: `Data Error in encrypted
+    /// file. Wrong password? : f2.bin`, Sub items Errors: 1); the decode
+    /// error keeps the 7zz Data Error wording class (round-7's W28 row).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r7_l_late() {
+        let src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives/r7_l2aes.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[36_690] ^= 0x55; // the L_late class
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let (report, failed, decode_result) =
+            run_test_probe_report(&corrupt, Some("r7pw")).expect("probe run parses");
+        assert!(decode_result.is_err(), "the class flip must fail the run");
+        assert_eq!(failed, 1, "only the corrupt member flags: {report:?}");
+        assert!(
+            report.iter().any(|l| l.contains("  CRC FAILED: f2.bin")),
+            "the flagged member is the corrupt one: {report:?}"
+        );
+        assert!(report.iter().any(|l| l.contains("  Ok: f0.bin")));
+        assert!(report.iter().any(|l| l.contains("  Ok: f1.bin")));
+    }
+
+    /// W2 (the plain class): the failing `x` lands the delivered bytes —
+    /// the intact f0 full, the partial f1's streamed prefix at its own
+    /// length (ours: 10,641 delivered — 7zz's same run byte-identical on
+    /// the console receipt; the delivered TAIL apart from the pre-flip
+    /// input is range-state garbage, so the member asserts size, not
+    /// plaintext), f2 never reached so no file — plus the F9 honesty (no
+    /// `Extracted N` over-report, the run refuses).
+    #[test]
+    fn r7_l2plain() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r7_l2plain.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[18_744] ^= 0x55; // the ~51% class
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let pristine = Archive::from_file(&src).unwrap();
+        let good: Vec<(String, Vec<u8>)> = pristine.reader().extract_all().unwrap();
+        let f0 = good.iter().find(|(n, _)| n == "f0.bin").unwrap();
+        let f1 = good.iter().find(|(n, _)| n == "f1.bin").unwrap();
+
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+        });
+        assert!(res.is_err(), "the failing run must stay failing: {res:?}");
+
+        assert_eq!(
+            std::fs::read(out.join("f0.bin")).unwrap(),
+            f0.1,
+            "the intact f0 lands byte-exact"
+        );
+        let f1_got = std::fs::read(out.join("f1.bin")).unwrap();
+        assert!(
+            !f1_got.is_empty() && f1_got.len() < f1.1.len(),
+            "the partial f1 lands its delivered prefix ({} of {})",
+            f1_got.len(),
+            f1.1.len()
+        );
+        assert!(
+            !out.join("f2.bin").exists(),
+            "a member the walk never reached writes no file (7zz parity)"
+        );
+    }
+
+    /// W3 (the LZMA2+AES class): the failing `x -p…` lands the delivered
+    /// bytes through the streamed pair route — f0 full, f1's partial
+    /// prefix (ours: 10,672), f2 never reached — and the run's refusal
+    /// carries the 7zz Data Error wording class. 7zz's console row wrote
+    /// f0 19,561 / f1 10,672 / no f2 — byte-identical on this class.
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r7_l2aes() {
+        let src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives/r7_l2aes.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[18_744] ^= 0x55; // the ~51% class
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let pristine = Archive::from_file_with_password(&src, "r7pw").unwrap();
+        let good: Vec<(String, Vec<u8>)> =
+            pristine.reader().extract_all_with_password("r7pw").unwrap();
+        let f0 = good.iter().find(|(n, _)| n == "f0.bin").unwrap();
+        let f1 = good.iter().find(|(n, _)| n == "f1.bin").unwrap();
+
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("r7pw".to_string()),
+        });
+        assert!(res.is_err(), "the failing run must stay failing: {res:?}");
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("Data Error in encrypted file. Wrong password?"),
+            "the paired route's refusal keeps 7zz's Data Error class: {err}"
+        );
+
+        assert_eq!(
+            std::fs::read(out.join("f0.bin")).unwrap(),
+            f0.1,
+            "the intact f0 lands byte-exact through the streamed pair"
+        );
+        let f1_got = std::fs::read(out.join("f1.bin")).unwrap();
+        assert!(
+            !f1_got.is_empty() && f1_got.len() < f1.1.len(),
+            "the partial f1 lands its delivered prefix ({} of {})",
+            f1_got.len(),
+            f1.1.len()
+        );
+        assert!(
+            !out.join("f2.bin").exists(),
+            "a member the walk never reached writes no file"
+        );
+    }
+
+    /// W4: the very-late LZMA2+AES flip delivers the whole folder and the
+    /// fold's digest refuses the corrupt member FIRST — 7zz's own wording
+    /// order on the same bytes: `CRC Failed in encrypted file. Wrong
+    /// password?` then `Data Error : #0`. Our error composition mirrors it
+    /// (both tools write the same full member set). The flip sits in the
+    /// chunk's last packed bytes so the walk's own error trails.
+    #[cfg(feature = "aes")]
+    #[test]
+    fn aes_lzma2_crc_class_precedes_data_error() {
+        let src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives/r7_l2aes.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[36_682] ^= 0x55; // the very-late class
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: dir.path().join("out"),
+            flat: false,
+            password: Some("r7pw".to_string()),
+        });
+        assert!(res.is_err(), "the corrupted run must refuse: {res:?}");
+        let err = res.unwrap_err();
+        let crc_pos = err
+            .find("CRC failed")
+            .expect("the delivered fold's CRC class must lead: {err}");
+        let crc_hint = err
+            .find("Wrong password?")
+            .expect("the hint rides real encryption");
+        let data_pos = err
+            .find("Data Error in encrypted file. Wrong password?")
+            .expect("the decoder error trails the CRC class: {err}");
+        assert!(
+            crc_pos < data_pos && crc_hint < data_pos,
+            "7zz's ordering: the CRC class first, the decoder error second: {err}"
+        );
+        // The delivered member set: f0/f1 full on disk, the fully-delivered
+        // bad member's span lands at its full length (the round-8 W3 class;
+        // 7zz's console row writes the identical set).
+        let out = dir.path().join("out");
+        assert_eq!(std::fs::read(out.join("f0.bin")).unwrap().len(), 19_561);
+        assert_eq!(std::fs::read(out.join("f1.bin")).unwrap().len(), 19_558);
+        assert_eq!(std::fs::read(out.join("f2.bin")).unwrap().len(), 20_073);
     }
 
     // ── Solid multi-file bundles ─────────────────────────────────────────────

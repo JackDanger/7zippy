@@ -1883,24 +1883,69 @@ impl MemberCrcFolds {
                 .expect("a digest-carrying member carries its hasher");
             let observed = hasher.finalize();
             if observed != expected && first_err.is_none() {
-                let msg = if hint {
-                    format!(
-                        "file {idx} (streamed decode of folder {folder_idx}, encrypted file): \
-                         header {expected:08x}, written {observed:08x}. Wrong password?"
-                    )
-                } else {
-                    format!(
-                        "file {idx} (streamed decode of folder {folder_idx}): header \
-                         {expected:08x}, written {observed:08x}"
-                    )
-                };
-                first_err = Some(SevenZippyError::crc(msg));
+                first_err = Some(Self::crc_refusal(idx, folder_idx, expected, observed, hint));
             }
         }
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// The streamed routes' per-member CRC refusal message (7zz's failing
+    /// report names the bad member; the Wrong-password hint rides the same
+    /// gate `finish` documents).
+    fn crc_refusal(
+        idx: usize,
+        folder_idx: usize,
+        expected: u32,
+        observed: u32,
+        hint: bool,
+    ) -> SevenZippyError {
+        let msg = if hint {
+            format!(
+                "file {idx} (streamed decode of folder {folder_idx}, encrypted file): \
+                 header {expected:08x}, written {observed:08x}. Wrong password?"
+            )
+        } else {
+            format!(
+                "file {idx} (streamed decode of folder {folder_idx}): header \
+                 {expected:08x}, written {observed:08x}"
+            )
+        };
+        SevenZippyError::crc(msg)
+    }
+
+    /// The walk errored mid-stream: verify ONLY the members whose spans the
+    /// delivered prefix covered whole (their fragments fed the full hash —
+    /// the same figures `finish` would compare), a mismatch returning the
+    /// first (file-order) CRC refusal and a match staying silent (7zz flags
+    /// only the corrupt member). Members the delivered prefix never reached
+    /// keep incomplete hashes and are never claimed here — their own refusal
+    /// is the decode error the walk surfaces.
+    fn verify_delivered(
+        &mut self,
+        delivered_end: u64,
+        folder_idx: usize,
+        hint: bool,
+    ) -> Option<SevenZippyError> {
+        let mut first: Option<SevenZippyError> = None;
+        for (mi, &(idx, offset, size)) in self.members.iter().enumerate() {
+            if offset + size > delivered_end {
+                continue;
+            }
+            let Some(expected) = self.expected[mi] else {
+                continue;
+            };
+            let Some(hasher) = self.hashers[mi].take() else {
+                continue;
+            };
+            let observed = hasher.finalize();
+            if observed != expected && first.is_none() {
+                first = Some(Self::crc_refusal(idx, folder_idx, expected, observed, hint));
+            }
+        }
+        first
     }
 }
 
@@ -2636,7 +2681,25 @@ impl<'a> ArchiveReader<'a> {
                 decode.as_secs_f64() * 1e3,
             );
         }
-        let written = written?;
+        let written = match written {
+            Ok(written) => written,
+            Err(walk_err) => {
+                // The round-8 delivered-prefix parity (the re-break #6's W7 +
+                // W4): the sibling's flush-on-error handed the walk's staged
+                // tail to the closure, so what the walk decoded before the
+                // error already fanned into the member targets and fed the
+                // CRC folds. Verify the members the delivered prefix covers
+                // whole: a mismatch refuses with the CRC class FIRST (7zz
+                // starts its failing report with `CRC Failed`, the decoder
+                // error surfaces second) and the matchers stay silent (7zz
+                // flags only the corrupt member). Members the prefix never
+                // reached keep the walk error as the run's refusal.
+                return match folds.verify_delivered(stream_end, plan.folder_idx, false) {
+                    Some(crc_err) => Err(crc_err),
+                    None => Err(walk_err),
+                };
+            }
+        };
         mem_probe::sample(branch);
         for &(idx, offset, size) in members {
             let end = offset
@@ -2697,7 +2760,7 @@ impl<'a> ArchiveReader<'a> {
         let members = plan.members.as_slice();
         let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
-        let written = pipeline::lzma2::decode_lzma2_fragments(
+        let lzma2_walk = pipeline::lzma2::decode_lzma2_fragments(
             &lzma2_stream,
             folder.coders[1].properties[0],
             folder.unpack_sizes.get(1).copied().unwrap_or(0),
@@ -2707,8 +2770,28 @@ impl<'a> ArchiveReader<'a> {
                 folds.feed(pos, frag);
                 fan_spans(members, targets, pos, frag)
             },
-        )
-        .map_err(|_| data_err());
+        );
+        let written = match lzma2_walk {
+            Ok(written) => written,
+            Err(_) => {
+                // The round-8 delivered-prefix parity on the pair too: the
+                // walk's staged tail landed already, so the covered members
+                // verify first — a mismatch refuses with the CRC class FIRST
+                // (7zz's L_tail starts with `CRC Failed in encrypted file.
+                // Wrong password?` and surfaces the decoder error second)
+                // and the matchers stay silent. No covered refusal keeps
+                // the 7zz Data Error class (the round-7 W4 digest).
+                let hint = pipeline::aes_folder::has_aes_coder(folder);
+                let data_tail = "; then: Data Error in encrypted file. Wrong password?".to_string();
+                return match folds.verify_delivered(stream_end, plan.folder_idx, hint) {
+                    Some(SevenZippyError::Crc(msg)) => {
+                        Err(SevenZippyError::Crc(format!("{msg}{data_tail}")))
+                    }
+                    Some(err) => Err(err),
+                    None => Err(data_err()),
+                };
+            }
+        };
         let t_decode = t_job.map(|t| t.elapsed());
         if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
             eprintln!(
@@ -2718,7 +2801,6 @@ impl<'a> ArchiveReader<'a> {
                 decode.as_secs_f64() * 1e3,
             );
         }
-        let written = written?;
         mem_probe::sample(branch);
         for &(idx, offset, size) in members {
             let end = offset
