@@ -2419,14 +2419,145 @@ impl<'a> ArchiveReader<'a> {
                 };
             return self.salvage_lzma1_stream_over(plan, &plain, folder, targets);
         }
-        SalvageOutcome::Ineligible
+        // The filter-head chains (b2's AES+BCJ+LZMA2; the head decodes are
+        // linear transforms — a corrupt member's rc state does not break
+        // them): stream the LZMA2 stage's fragments into the member
+        // targets with the digest folds, the r8/r9 streamed shapes.
+        let members = plan.members.as_slice();
+        let mut folds = MemberCrcFolds::new(members, &plan.crcs);
+        let mut fragc = 0usize;
+        let mut bytes_c = 0usize;
+        let walk =
+            self.streamed_folder_prefix(folder, packed, password, &mut |pos: u64, frag: &[u8]| {
+                fragc += 1;
+                bytes_c += frag.len();
+                folds.feed(pos, frag);
+                fan_spans(members, targets, pos, frag)
+            });
+        match walk {
+            Some(e) => SalvageOutcome::Linkage(Some(e)),
+            None => match folds.finish(plan.folder_idx, false) {
+                Ok(()) => SalvageOutcome::Linkage(None),
+                Err(e) => SalvageOutcome::Linkage(Some(e)),
+            },
+        }
     }
 
-    /// The LZMA1 salvage's shared tail: stream the plaintext (the coder's
-    /// own props blob) through the fragment walk, folding per-member digests
-    /// and fanning into the member targets as the walk decodes. The walk's
-    /// own refusal (or the digest gate's) lands the run's failure the way
-    /// the streamed routes have done since round-8.
+    fn streamed_folder_prefix(
+        &self,
+        folder: &container::Folder,
+        packed: &[u8],
+        password: Option<&str>,
+        sink: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+    ) -> Option<SevenZippyError> {
+        let unpack_total = folder.main_output_size().unwrap_or(1 << 26);
+        // The LZ-final stage: LZMA2 streams fragments; LZMA1 rides the
+        // streamed entry (a raw LZMA1 rc run carries a single range stream —
+        // the LZMA2 grammar's packed cap cannot frame it, so the streamed
+        // LZMA1 entry keeps its own buffer and delivers through the sink on
+        // the flush).
+        let lz_stage = folder.coders.iter().rposition(|c| {
+            c.method_id == container::MethodId::lzma2()
+                || c.method_id == container::MethodId::lzma()
+        })?;
+        // Head coders: everything up to the LZ stage (the head decode is a
+        // linear transform of the whole stream — a corrupt member's rc
+        // state does not break it).
+        let mut buffer: Vec<u8> = packed.to_vec();
+        for c in &folder.coders[..lz_stage] {
+            let decoded_head = {
+                if password.is_some() && pipeline::aes_folder::is_aes_coder(c) {
+                    let pw = password.unwrap_or_default();
+                    let decrypt = pipeline::aes_folder::AesDecryptCoder::new(c, pw);
+                    crate::pipeline::Coder::decode_owned(
+                        &decrypt,
+                        buffer.clone(),
+                        buffer.len() as u64,
+                    )
+                } else {
+                    match pipeline::coder_for(c) {
+                        Ok(c) => crate::pipeline::Coder::decode_owned(
+                            &*c,
+                            buffer.clone(),
+                            buffer.len() as u64,
+                        ),
+                        Err(e) => return Some(e),
+                    }
+                }
+            };
+            buffer = match decoded_head {
+                Ok(b) => b,
+                Err(e) => return Some(e),
+            };
+        }
+        let lz_err = if folder.coders[lz_stage].method_id == container::MethodId::lzma2() {
+            let props_byte = folder.coders[lz_stage]
+                .properties
+                .first()
+                .copied()
+                .unwrap_or(0);
+            pipeline::lzma2::decode_lzma2_fragments(
+                &buffer,
+                props_byte,
+                unpack_total,
+                &mut |pos: u64, frag: &[u8]| sink(pos, frag),
+            )
+            .err()
+            .map(|e| SevenZippyError::Coder(Box::new(e)))
+        } else {
+            // The LZMA1 stage: the streamed entry holds its own buffer and
+            // delivers through the shared flush-before-refusal ordering; the
+            // fragments land up to the last decoded byte either way.
+            let props = folder.coders[lz_stage].properties.clone();
+            let dict_len = props
+                .get(1..5)
+                .and_then(|d| {
+                    let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
+                    (raw > 0 && raw <= (1 << 30)).then_some(raw)
+                })
+                .unwrap_or(1 << 24);
+            let pb = props.first().copied().unwrap_or(0);
+            let mut stage_sink: Vec<u8> = Vec::new();
+            let walk = lazippier::decode::decode_lzma1_streaming(
+                &buffer,
+                pb,
+                dict_len,
+                unpack_total,
+                &mut stage_sink,
+            );
+            let lz_err = walk.err().map(|e| SevenZippyError::Coder(Box::new(e)));
+            if !stage_sink.is_empty() {
+                let data = stage_sink.clone();
+                if let Err(io_e) = sink(0, &data) {
+                    return Some(io_e);
+                }
+            }
+            return lz_err;
+        };
+        // The tail coders (b2's BCJ = the main-output filter): whole-decode
+        // the delivered LZ prefix (a linear transform of whatever the rc
+        // stream produced), then stream the filtered prefix through the
+        // sink as one fragment.
+        let mut stage_out: Vec<u8> = Vec::new();
+        for c in &folder.coders[lz_stage + 1..] {
+            let coder = match pipeline::coder_for(c) {
+                Ok(c) => c,
+                Err(e) => return Some(e),
+            };
+            stage_out = match crate::pipeline::Coder::decode_owned(&*coder, stage_out, 0) {
+                Ok(b) => b,
+                Err(e) => return Some(e),
+            };
+        }
+        if !stage_out.is_empty() {
+            let copy = stage_out.clone();
+            if let Err(io_e) = sink(0, &copy) {
+                return Some(io_e);
+            }
+        }
+        lz_err
+    }
+
     fn salvage_lzma1_stream_over(
         &self,
         plan: &FolderPlan,
