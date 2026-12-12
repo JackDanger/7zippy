@@ -262,3 +262,72 @@ cache already pays); the plain 400-call memo set re-ran 0.285 / 0.283 /
 0.284 s (hits=398 misses=1, bytes 6,537,216) — inside the receipt's
 0.282–0.352 s row band (`/tmp/aud3/run/d8-attack.txt`; taskset). Gates:
 the ship run on this branch is in the Gates section.
+
+## Disproof round 3 — the sonnet re-break's Copy+AES adjacent finding (2026-12-12)
+
+The re-break report (`/tmp/sonnet-out/extract-idx-rebreak.md`, its closing
+"Adjacent finding, not a break of any claim") named one live gap outside the
+D-rows: on a Copy+7zAES archive `extract_with_password(WRONG)` returns `Ok`
+with garbage (200,000 B on their fixture) because no CRC check runs on that
+route — the archive layer's CRC lived behind the `t` route's digest path —
+and only the LZMA2 inner's own decoder error rejects wrong-password garbage
+(the Copy inner accepts anything). 7zz refuses the same shape honestly:
+`7zz t -pWRONG copy_aes.7z` → `ERROR: CRC Failed in encrypted file. Wrong
+password?`, rc=2. This round lands the decode-complete CRC gate.
+
+**Fix** (`src/read.rs` + a `SevenZippyError::Crc` class): `verify_substream_crcs`
+hashes every sub-stream of a decoded folder that the header carries a CRC
+for and compares it against the SubStreamsInfo CRC. The gate rides every
+route that materializes the folder output whole — the per-member fill
+(`extract`/`extract_with_password`), the batch collect route's `run_job`,
+the block-schedule collect route's assembly, and the target routes'
+whole-folder arm (CLI `x`/`e`/`t`) — so wrong-password garbage fails the
+extract with 7zz's wording class (`CRC failed: sub-stream {slot} of folder
+{folder} (encrypted file): header {expected:08x}, decoded
+{observed:08x}. Wrong password?) instead of passing as `Ok`. On the memo
+route the gate runs at FILL time, immediately after the decode and before
+the slot is stored: a CRC-mismatching decode errors out and caches nothing
+(so a wrong password can neither fill the memo nor reach a caller), and a
+memo_HIT serves that fully-verified fill **without re-hashing anything**
+(the extracted bytes were verified at their fill; the 400-call wall row
+D12 below shows the band held — no hit-path re-hash exists to time). The
+Copy-identity fast path and the fragment-streaming target branches keep the
+memory-axis shape (nothing there holds the folder output whole); their
+on-disk CRC parity already rides the `t` route's Digest targets, and a
+counted streamed-CRC x-route follow-up row is receipted, not snuck in.
+
+Fixture: `corpora/fixtures/archives/copy_aes_200k.7z` — 7zz-built
+(`7zz a -t7z -m0=copy -ms=off -mmt=1 -p"copy-gate-2026" copy_aes_200k.7z
+copy_aes_payload.bin`; payload = the deterministic `(i*31+17) % 251`
+arithmetic pattern × 200,000, byte-exact across regens; sub-stream CRC
+`7FCF95D7`; fixture sha256 `76a0b13e…`; the README carries the row).
+Reference behavior on it: `7zz t -pWRONG` → `ERROR: CRC Failed in encrypted
+file. Wrong password? : copy_aes_payload.bin` (rc=2); with the right
+password rc=0.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D10 | a wrong password can no longer pass as `Ok` on the per-member route family (the plain and the AES call surface), and the right password is untouched | `fix-probe crc copy_aes_200k.7z copy-gate-2026 WRONG-password` — the same command against the **before** build (main 5a914bc probe `/tmp/aud3/run/crc-gate/fix-probe-before`) and the fixed build (`fix-probe-after`), plus the 7zz reference above | **SURVIVED** — before: `good: Ok(len 200000, fnv 1a90ffe747c89d82)`, `wrong-after-good: Ok(len 200000, fnv 8ee535ad2457954c)` (garbage ≠ right bytes, `Ok` — the finding reproduced live), `wrong-fresh: Ok(...)` identical, `counters: (0, 3)` (not memo-served); after: `wrong-after-good: Err(CRC failed: sub-stream 0 of folder 0 (encrypted file): header 7fcf95d7, decoded 209f8fe3. Wrong password?)`, `wrong-fresh: Err(...)`, `good-again: Ok(len 200000), matches: true`, `counters: (1, 2)` (the wrong calls are plain misses; the right fingerprint hits). Our CLI mirrors it: `t`/`x -pWRONG` → rc=1 `7zippy: CRC failed: sub-stream 0 ... Wrong password?`; right password rc=0, and `x`-extracted bytes sha256 == the payload's own (`86be7355…`) |
+| D11 | the gate is route-family wide and password-hinted only where a password ran; the committed rows pin both surfaces | battery rows `copy_aes_wrong_password_rejected_at_the_crc_gate` (right→wrong counters `(0,1) → (0,2) Err → (1,2) Ok`, fresh-reader attack, plain-route `EncryptedContent` non-hit), `plain_route_corrupted_copy_rejected_at_the_crc_gate` (corrupted Copy member, plain refusal — no wrong-password hint), `copy_aes_batch_route_rejects_wrong_password` (batch surface) + the full workspace release battery | **SURVIVED** — all three new rows green, full battery green (see the Gates row below) |
+| D12 | the 400-call memo wall stays in the receipt's band — the gate costs one CRC pass per FILL and the hit path re-hashes nothing | `fix-probe memo /tmp/aud3/m2000s.7z 400` ×3 per side, flock `/tmp/jz-fleet/bench.lock`, `taskset -c 0,1`; before = `fix-probe-before`, after = `fix-probe-after` | **SURVIVED** — before 0.283 / 0.284 / 0.282 s; after 0.283 / 0.283 / 0.283 s — identical to 1 ms and inside the 0.282–0.352 s row band, `memo hits=398 misses=1`, bytes 6,537,216 both sides (raw `/tmp/aud3/run/crc-gate/{ship-and-after.txt}`) |
+| D13 | the gate breaks no honest decode — every fixture whose header CRC agrees with its content decodes exactly as before | the full workspace release battery, twice: the **first pass REFUTED the claim as written** — `layer8_shapes::bcj_start_offset_props_are_applied` failed with `Crc("sub-stream 0 of folder 0: header 00000000, decoded 5c3ba410")` — and reading the row found a **crafted-fixture bug, not a decode regression**: that test's hand-rolled `chain_archive` builder passed `add_encoded_file(…, 0)`, a placeholder sub-stream CRC that disagrees with the very payload the test asserts byte-exactly (the layer5 convention is the true `crc32(payload)`; a placeholder passed pre-gate only because nothing ever checked it). Fix: all three layer8 builder sites write the content-true CRC
+(`chain_archive`, `bcj2_option_tail…`, `aes_kdf_cycles…`) — test purposes
+and assertions untouched, no gate weakening. Fresh battery pass on the fixed
+fixtures below. | **SURVIVED (after the refutation was fixed)** — battery
+green on the fixed tree, the exact count in the Gates row below; the one
+refutation row became a fixture fix in this same PR |
+
+Gates: `make ship` on the slice branch — `cargo fmt --check` clean ·
+`cargo clippy --workspace --all-targets -- -D warnings` clean ·
+workspace release battery **292 passed / 0 failed** (582.72 s; the standing
+289 grows by the three D11 CRC-gate rows) · `make oracle-check` with vendor
+7zz on PATH — **"✓ ship ready"** (take 1 caught the `cargo fmt` formatting
+pass — applied; take 2 single-handedly surfaced D13's crafted-fixture row
+and failed on it; take 3 on the fixed fixtures is the green one — raw
+`/tmp/aud3/run/crc-gate/{ship-and-after.txt,ship2.txt,ship3.txt}`). Lock
+discipline note: every timed window above sat under the standing
+`flock /tmp/jz-fleet/bench.lock` + `taskset -c 0,1` + med-of-3; the
+holder-stamp rule (CLAUDE.md, landed on main mid-slice with #123) postdates
+these windows — the receipt quotes the two live holders the wait sat behind
+(the `enc9` encode lane and the audit lane) from the box's own flock queue,
+not stamps.

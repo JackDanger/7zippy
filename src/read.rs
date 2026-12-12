@@ -96,6 +96,10 @@ impl Archive {
     /// # Errors
     ///
     /// Propagates the header-decode errors (wrong password → coder error).
+    /// A wrong password at extraction itself is rejected at the decode-
+    /// complete CRC gate (`verify_substream_crcs`, crate-internal) wherever
+    /// the inner coder accepts garbage (Copy above 7zAES), and by the coder
+    /// elsewhere.
     #[cfg(feature = "aes")]
     pub fn parse_with_password(bytes: &[u8], password: &str) -> SevenZippyResult<Archive> {
         Self::parse_bytes_with(ArchiveBytes::Owned(bytes.to_vec()), Some(password), None)
@@ -132,7 +136,11 @@ impl Archive {
     /// # Errors
     ///
     /// Propagates the header-decode errors (wrong password → coder error);
-    /// file/mmap errors surface as [`SevenZippyError::Io`].
+    /// file/mmap errors surface as [`SevenZippyError::Io`]. A wrong
+    /// password at extraction is rejected at the decode-complete CRC gate
+    /// (`verify_substream_crcs`, crate-internal) wherever the inner coder
+    /// accepts garbage ([`ArchiveReader::extract_with_password`] names the
+    /// two rejection classes).
     #[cfg(feature = "aes")]
     pub fn from_file_with_password(
         path: &std::path::Path,
@@ -260,6 +268,10 @@ impl Archive {
     /// # Errors
     ///
     /// Propagates the header-decode errors (wrong password → coder error).
+    /// A wrong password at extraction is rejected at the decode-complete
+    /// CRC gate (`verify_substream_crcs`, crate-internal) wherever the
+    /// inner coder accepts garbage (Copy above 7zAES), and by the coder
+    /// elsewhere.
     #[cfg(feature = "aes")]
     pub fn from_vec_with_password(bytes: Vec<u8>, password: &str) -> SevenZippyResult<Archive> {
         Self::parse_bytes_with(ArchiveBytes::Owned(bytes), Some(password), None)
@@ -335,10 +347,14 @@ struct MemoSlot {
     /// The password fingerprint the slot was decoded with: `None` for the
     /// plain route, `Some(SHA-256(password))` for a password run. The
     /// plaintext never lands here. The fingerprint is part of the key —
-    /// a wrong password's digest cannot match, so its call decodes (and the
-    /// AES route rejects it) instead of being served another password's
-    /// decrypted output (the round-3 break D1: the bool route tag let
-    /// `right`-then-`wrong` hand the plaintext over).
+    /// a wrong password's digest cannot match, so its call misses, decodes,
+    /// and dies at the decode-complete CRC gate ([`verify_substream_crcs`]:
+    /// a route whose inner coder accepts garbage — Copy above 7zAES — still
+    /// "decodes", and the header's sub-stream CRC disagrees) instead of being
+    /// served another password's decrypted output (the round-3 break D1: the
+    /// bool route tag let `right`-then-`wrong` hand the plaintext over).
+    /// The gate runs before the slot is stored, so no fill ever caches
+    /// garbage, and the hit path re-hashes nothing.
     password: Option<[u8; 32]>,
     output: std::sync::Arc<Vec<u8>>,
 }
@@ -383,8 +399,13 @@ impl<'a> ArchiveReader<'a> {
     /// Password runs fingerprint their password into the memo key (a
     /// SHA-256; the plaintext is never kept), so a wrong password can
     /// neither hit another password's slot nor be served decrypted bytes —
-    /// it misses, decodes, and the AES route rejects it. See
-    /// [`memo_counters`](Self::memo_counters) for the telemetry.
+    /// it misses, decodes, and is rejected at the decode-complete CRC gate:
+    /// the folder's sub-stream CRCs are verified the moment the fill
+    /// decodes, so a folder whose inner coder accepts garbage (Copy above
+    /// 7zAES) still fails the extract with 7zz's wording class instead of
+    /// returning `Ok` garbage, and nothing lands in the memo. The hit path
+    /// re-hashes nothing. See [`memo_counters`](Self::memo_counters) for
+    /// the telemetry.
     ///
     /// # Errors
     ///
@@ -415,9 +436,12 @@ impl<'a> ArchiveReader<'a> {
     /// For non-encrypted folders, this is identical to [`extract`](Self::extract).
     /// For AES folders, the password is used to derive the decryption key.
     /// The memo keys password runs by that password's fingerprint: the same
-    /// password string hits the cached folder output, a different one misses
-    /// and is rejected by the decryption itself — never served the cached
-    /// plaintext.
+    /// password string hits the cached folder output, a different one
+    /// misses, decodes, and is rejected — by the coder's own error where the
+    /// route rejects garbage (LZMA2), by the decode-complete CRC gate
+    /// (`verify_substream_crcs`, crate-internal) where the route keeps
+    /// decoding (Copy above 7zAES; 7zz's wording: `CRC Failed in encrypted
+    /// file. Wrong password?`) — never served the cached plaintext.
     #[cfg(feature = "aes")]
     pub fn extract_with_password(&self, idx: usize, password: &str) -> SevenZippyResult<Vec<u8>> {
         let file_count = self.archive.file_count();
@@ -468,12 +492,16 @@ impl<'a> ArchiveReader<'a> {
     /// circuits the decode when this call lands on the same folder the last
     /// call decoded (same folder index, same password fingerprint): the
     /// sub-stream is then a plain slice copy out of the cached output. A
-    /// miss decodes the folder, keeps the output in the slot (validated
-    /// bounds first), and slices from the copy — which is what the pre-memo
-    /// code returned. The fingerprint is `None` for the plain route and
-    /// `Some(SHA-256(password))` otherwise, so a wrong password can never be
-    /// served the cached plaintext — its digest diffs, the call decodes,
-    /// and the AES route rejects it.
+    /// miss decodes the folder, verifies the folder's header-stored sub-
+    /// stream CRCs at decode-complete (fill time; see
+    /// [`verify_substream_crcs`] — a wrong password's garbage dies before
+    /// the slot is stored), keeps the output in the slot, and slices from
+    /// the copy — which is what the pre-memo code returned. The fingerprint
+    /// is `None` for the plain route and `Some(SHA-256(password))`
+    /// otherwise, so a wrong password can never be served the cached
+    /// plaintext: its digest misses, the call decodes, and the CRC gate
+    /// rejects the garbage. The hit path re-hashes nothing — it serves a
+    /// fill that was verified whole.
     fn extract_substream_slot(
         &self,
         slot: Option<usize>,
@@ -524,6 +552,11 @@ impl<'a> ArchiveReader<'a> {
                 folder_out.len()
             )));
         }
+        // Decode-complete CRC gate, at fill time: a wrong password's garbage
+        // is rejected here and the memo stores nothing (see
+        // [`verify_substream_crcs`]). The memo-hit path above returns the
+        // verified slot's slice without a CRC pass.
+        verify_substream_crcs(ms, folder_idx, &folder_out, password)?;
         let output = std::sync::Arc::new(folder_out);
         *self
             .memo
@@ -665,6 +698,10 @@ impl<'a> ArchiveReader<'a> {
             let packed_refs = self.packed_slices_for_folder(folder, ms).map_err(&fail)?;
             let t_refs = t_job.map(|t| t.elapsed());
             let decoded = decode_folder_route(folder, &packed_refs, password).map_err(&fail)?;
+            // Decode-complete CRC gate (see [`verify_substream_crcs`]): the
+            // wrong-password garbage the AES route lets through the Copy
+            // inner dies here, before any member slice moves.
+            verify_substream_crcs(ms, job.folder_idx, &decoded, password).map_err(&fail)?;
             let t_decode = t_job.map(|t| t.elapsed());
             if let (Some(refs), Some(decode)) = (t_refs, t_decode) {
                 eprintln!(
@@ -1092,6 +1129,10 @@ impl<'a> ArchiveReader<'a> {
         let mut slots: Vec<Option<(String, Vec<u8>)>> = (0..file_count).map(|_| None).collect();
         for (pi, plan) in plans.iter().enumerate() {
             let decoded = &folder_out[pi];
+            // Decode-complete CRC gate (see [`verify_substream_crcs`]) — the
+            // assembled (block-concat or whole) folder output is verified
+            // before any member slice moves.
+            verify_substream_crcs(ms, plan.folder_idx, decoded, password)?;
             if plan.members.len() == 1 {
                 let &(idx, offset, size) = &plan.members[0];
                 let end = offset.checked_add(size).map_or(usize::MAX, |v| v as usize);
@@ -1958,7 +1999,8 @@ impl<'a> ArchiveReader<'a> {
         if plan.copy {
             return self.write_copy_plan_to_targets(plan, targets);
         }
-        let folder = &self.ms()?.folders[plan.folder_idx];
+        let ms = self.ms()?;
+        let folder = &ms.folders[plan.folder_idx];
         // The engine-streaming axis (the memory-axis audit's open row): a
         // single-coder BZip2 folder decodes block-by-block straight into the
         // member targets — the folder output never exists whole (the sink
@@ -2038,6 +2080,13 @@ impl<'a> ArchiveReader<'a> {
             );
         }
         let decoded = decoded?;
+        // Decode-complete CRC gate (see [`verify_substream_crcs`]): a
+        // wrong password on a folder whose inner coder accepts garbage
+        // (Copy above 7zAES) dies here instead of landing garbage in the
+        // destinations. The fragment-streaming branches above never hold
+        // the folder output whole; their on-disk CRC parity rides the `t`
+        // route's Digest targets / the streamed-CRC follow-up row.
+        verify_substream_crcs(ms, plan.folder_idx, &decoded, password)?;
         // Sub-stream accounting: the collect route validates every member's
         // span against the decoded output; the target route does too — a
         // member outside the folder's stream is a header lie, not a gap.
@@ -2370,6 +2419,65 @@ fn decode_folder_route(
     }
 }
 
+/// Decode-complete sub-stream CRC gate: every sub-stream of folder
+/// `folder_idx`'s decoded output that the header carries a CRC for is
+/// hashed and compared. This is what refuses a wrong password's garbage on
+/// routes where the inner coder keeps decoding — Copy pass-through above
+/// 7zAES does not error the way LZMA2 does — so a wrong-password extract
+/// fails with 7zz's wording class ("CRC Failed in encrypted file. Wrong
+/// password?") instead of returning `Ok` garbage (the sonnet re-break's
+/// adjacent finding, 2026-12-12).
+///
+/// Contact point with the per-Reader decode memo ([`MemoSlot`]): the gate
+/// runs at FILL time, immediately after the decode and before the slot is
+/// stored — a CRC-mismatching decode errors out and caches nothing, so a
+/// wrong password can neither fill the memo nor be served its garbage. A
+/// memo hit serves a fully-verified fill without re-hashing anything (the
+/// 400-call memo wall stays hash-free on the hit path); every sub-stream of
+/// the folder the fill decodes is verified at that fill, blacklist-free.
+pub(crate) fn verify_substream_crcs(
+    ms: &container::UnpackedStreams,
+    folder_idx: usize,
+    decoded: &[u8],
+    password: Option<&str>,
+) -> SevenZippyResult<()> {
+    let (first, last) = ms.folder_slot_range(folder_idx)?;
+    for slot in first..last {
+        let Some(expected) = ms.unpack_stream_crcs.get(slot).copied().flatten() else {
+            // The writer stored no CRC for this sub-stream: nothing to gate.
+            continue;
+        };
+        let (_, offset) = ms.folder_offset_for_substream(slot)?;
+        let size = ms.substream_size(slot)?;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
+        if end > decoded.len() as u64 {
+            return Err(SevenZippyError::truncated(format!(
+                "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs bytes \
+                 {offset}..{end}",
+                decoded.len()
+            )));
+        }
+        let observed = crc32(&decoded[offset as usize..end as usize]);
+        if observed != expected {
+            let hinted = if password.is_some() {
+                format!(
+                    "sub-stream {slot} of folder {folder_idx} (encrypted file): header \
+                     {expected:08x}, decoded {observed:08x}. Wrong password?"
+                )
+            } else {
+                format!(
+                    "sub-stream {slot} of folder {folder_idx}: header {expected:08x}, \
+                     decoded {observed:08x}"
+                )
+            };
+            return Err(SevenZippyError::crc(hinted));
+        }
+    }
+    Ok(())
+}
+
 /// Decode an `0x17 EncodedHeader`'s embedded folder — the callback the
 /// container parser invokes through [`Archive::parse`]/[`Archive::from_vec`].
 ///
@@ -2635,6 +2743,156 @@ mod tests {
         assert_eq!(
             good, batch[0].1,
             "byte-identical to the batch route's slice"
+        );
+    }
+
+    // ── The decode-complete CRC gate (the sonnet re-break's Copy+AES
+    //    adjacent finding, 2026-12-12) ─────────────────────────────────────
+
+    /// The re-break's adjacent finding: on a Copy+7zAES archive a wrong
+    /// password returned `Ok` with garbage — the AES route "decodes"
+    /// because the Copy inner accepts any bytes (no error, unlike LZMA2),
+    /// and the per-member route ran no CRC check. The gate now runs at
+    /// decode-complete on every route that materializes the folder output,
+    /// so the wrong password dies with 7zz's wording class ("CRC Failed in
+    /// encrypted file. Wrong password?") and nothing lands in the memo.
+    /// Both call surfaces are exercised: the AES route
+    /// ([`extract_with_password`](ArchiveReader::extract_with_password),
+    /// this test) and the plain route (the corrupted-Copy member below).
+    /// Fixture: 7zz-built, `corpora/fixtures/archives/README.md` carries
+    /// the regen command; the 200,000 B payload is the fixed arithmetic
+    /// pattern `(i*31+17) % 251` (byte-exact across regen runs).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn copy_aes_wrong_password_rejected_at_the_crc_gate() {
+        let path = fixture_path("copy_aes_200k.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes.clone()).unwrap();
+        assert_eq!(archive.file_count(), 1);
+        archive
+            .header()
+            .main_streams
+            .as_ref()
+            .unwrap()
+            .unpack_stream_crcs[0]
+            .expect("the fixture stores its sub-stream CRC — the gate's premise");
+
+        let payload: Vec<u8> = (0..200_000u64)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+
+        let reader = archive.reader();
+        let good = reader
+            .extract_with_password(0, "copy-gate-2026")
+            .expect("the right password extracts");
+        assert_eq!(
+            good, payload,
+            "the right password is byte-identical to the archived input"
+        );
+        assert_eq!(
+            reader.memo_counters(),
+            (0, 1),
+            "first call decodes (and CRC-verifies)"
+        );
+
+        let wrong = reader.extract_with_password(0, "WRONG-password");
+        assert!(
+            matches!(
+                wrong.as_ref().map_err(ToString::to_string),
+                Err(msg) if msg.contains("Wrong password?")
+            ),
+            "the wrong password must not pass as Ok on the Copy+AES route: {wrong:?}"
+        );
+        assert_eq!(
+            reader.memo_counters(),
+            (0, 2),
+            "the wrong fingerprint missed, decoded, and the CRC gate rejected — nothing cached"
+        );
+
+        // The same attack on a fresh reader: the finding was route-wide,
+        // not memo-bound, so the rejection is too.
+        let wrong_fresh = Archive::from_vec(bytes.clone())
+            .unwrap()
+            .reader()
+            .extract_with_password(0, "WRONG-password");
+        assert!(
+            matches!(wrong_fresh, Err(SevenZippyError::Crc(_))),
+            "the wrong password must not pass as Ok on a fresh reader: {wrong_fresh:?}"
+        );
+
+        // The right password still extracts, from the memo — no re-hash on
+        // hits (the counters move without a decode-tap bump).
+        let again = reader
+            .extract_with_password(0, "copy-gate-2026")
+            .expect("the right password extracts again");
+        assert_eq!(again, good, "byte-identical to the first decode");
+        assert_eq!(reader.memo_counters(), (1, 2), "the right fingerprint hits");
+
+        // The plain route on the encrypted archive stays the clean
+        // no-password error (no decrypt attempt, no hit, no bytes).
+        let plain = reader.extract(0);
+        assert!(
+            matches!(plain, Err(SevenZippyError::EncryptedContent(_))),
+            "a plain-route call must not reach the AES folder's bytes: {plain:?}"
+        );
+        assert_eq!(reader.memo_counters(), (1, 3));
+    }
+
+    /// The same gate on the plain call surface: a corrupted Copy member
+    /// (packed bytes ARE the unpacked bytes) no longer extracts as `Ok`
+    /// garbage — the header CRC disagrees at decode-complete. The gate is
+    /// password-agnostic: the wrong-password hint rides only when a
+    /// password ran, plain corruption reports the plain refusal.
+    #[test]
+    fn plain_route_corrupted_copy_rejected_at_the_crc_gate() {
+        let mut bytes = std::fs::read(fixture_path("copy_only.7z")).unwrap();
+        let pristine = Archive::from_vec(bytes.clone()).unwrap();
+        pristine
+            .header()
+            .main_streams
+            .as_ref()
+            .unwrap()
+            .unpack_stream_crcs[0]
+            .expect("copy_only.7z stores its sub-stream CRC — the gate's premise");
+        assert!(
+            bytes.len() > 32 + 11,
+            "fixture carries packed bytes past the signature header"
+        );
+        // The packed stream sits directly behind the 32-byte signature
+        // header in this single-file archive; flip a byte inside it.
+        bytes[32 + 10] ^= 0xff;
+        let archive = Archive::from_vec(bytes).unwrap();
+        let err = archive.reader().extract(0).unwrap_err();
+        assert!(
+            matches!(err, SevenZippyError::Crc(ref m) if !m.contains("Wrong password?")),
+            "plain corruption must fail the CRC gate without the password hint: {err:?}"
+        );
+    }
+
+    /// The batch call surface's gate: `extract_all_with_password` rejects
+    /// the wrong password on Copy+AES instead of returning its garbage,
+    /// and the right password stays byte-identical.
+    #[cfg(feature = "aes")]
+    #[test]
+    fn copy_aes_batch_route_rejects_wrong_password() {
+        let path = fixture_path("copy_aes_200k.7z");
+        let archive = Archive::from_vec(std::fs::read(&path).unwrap()).unwrap();
+        let wrong = archive.reader().extract_all_with_password("WRONG-password");
+        assert!(
+            matches!(wrong, Err(SevenZippyError::Crc(_))),
+            "the batch route must not hand back the wrong password's garbage: {wrong:?}"
+        );
+        let out = archive
+            .reader()
+            .extract_all_with_password("copy-gate-2026")
+            .unwrap();
+        let payload: Vec<u8> = (0..200_000u64)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        assert_eq!(out[0].0, "copy_aes_payload.bin");
+        assert_eq!(
+            out[0].1, payload,
+            "right-password batch output is byte-identical"
         );
     }
 
