@@ -392,7 +392,13 @@ in-memory), the 7zz reference verdicts above come from the corrupted
 copies in `/tmp/goals/rb2cross` (rebuilt by the same craft command + a
 packed-byte flip; not committed — the fixtures + expected rows are).
 
-Gates: on this branch, `make ship` — fmt/clippy `-D` clean, release
-battery green (296), oracle-check green — exact numbers in the run log
-(`/tmp/aud3/run/crc-gate/q10-*ips*.txt`, appended below when the run
-landed).
+Gates: on this branch, `make ship` — fmt/clippy `-D` clean · release
+battery **296 passed / 0 failed** (580.72–593.25 s; the standing 292 grows
+by the four committed CRC rows) · oracle-check green — **"✓ ship ready"**
+(take 1 caught clippy nits in the new test rows; take 2 surfaced a
+battery-row reconciliation — `cli::tests::test_detects_corrupted_crc`
+expected the digest loop's `Ok(FAILURE)` path, the copy-plan gate now
+refuses first with the same corruption verdicts, matched to #124's
+wrong-password dual-acceptance shape; take 3 on the aligned row is the
+green one — raw `/tmp/aud3/run/crc-gate/{q10-ship.txt,q10-ship2.txt,q10-ship3.txt}`).
+PR: #126 (CI green: docs, bench, macos / aarch64 / x86_64 ubuntu, test).
