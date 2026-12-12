@@ -4,15 +4,21 @@
 # Usage: tmux-msg.sh [--no-ctrl-s] SESSION "message text"
 #
 #   default  — kimi agent panes: C-u (clear residue) -> C-s (immediate-steer
-#              trigger; also consumes on idle panes) -> literal text -> Enter
+#              trigger) -> literal text -> Enter -> verify
 #   --no-ctrl-s — plain-shell panes: readline binds C-s to forward-search, so
 #              the steer trigger MUST be skipped; keep C-u + literal + Enter
-# Why: `tmux send-keys -t S -l "text" Enter` types the WORD "Enter" literally
-# (inside -l everything is literal), which leaves the message sitting in the
-# composer unsubmitted. This script does the sequence correctly every time
-# and verifies consumption:
-#   4. verify — the composer tail must no longer contain the message tail;
-#               retry C-s / Enter alternately until consumed
+# Key failure modes this script exists for:
+#   - `send-keys -l "text" Enter` types the WORD "Enter" literally — the
+#     message sticks in the composer unsubmitted. Enter must go as a KEY NAME
+#     in a separate send-keys call.
+#   - After submission the message may land in the harness's QUEUED state
+#     (shown above the composer; drain point = the next turn boundary unless
+#     a second C-s flushes it immediately). Dispatching without the flush can
+#     leave the steer unread for whole ambient think-loops.
+#   - Consumption is verified by the pane's context% moving (or a Working
+#     marker) on kimi panes; on plain panes by the message being IN HISTORY
+#     but no longer on the live prompt line (the echo keeps the fingerprint
+#     visible forever, so pane-absence is the wrong test there).
 set -euo pipefail
 
 usage() { echo "usage: tmux-msg.sh [--no-ctrl-s] SESSION \"message text\"" >&2; exit 2; }
@@ -26,11 +32,12 @@ MSG="$*"
 # Collapse line breaks: every literal newline would be read as Enter.
 MSG=${MSG//$'\n'/ }
 MSG=${MSG//$'\r'/ }
-# Composer-tail fingerprint: last 51 chars of the message.
-TAIL="${MSG: -51}"
+FP="${MSG:0:31}"            # fingerprint: the message's first 31 chars
 
-peek() { tmux capture-pane -t "$T" -p 2>&1 | sed 's/^[[:space:]]*//' | grep -v '^$' | tail -3; }
-composer_has() { peek | grep -qF -- "$1"; }
+gesture() { tmux capture-pane -t "$T" -p 2>&1; }
+baseline_ctx() { gesture | grep -oE "context: [0-9]+" | tail -1; }
+has_ctx() { gesture | grep -qE "context: [0-9]+%"; }
+working() { gesture | grep -qE "Working|working for|thinking for"; }
 
 tmux send-keys -t "$T" C-u
 sleep 0.3
@@ -38,16 +45,47 @@ sleep 0.3
 tmux send-keys -t "$T" -l -- "$MSG"
 sleep 0.2
 tmux send-keys -t "$T" Enter   # KEY NAME — never inside -l
+sleep 2
 
-for i in 1 2 3 4 5 6; do
-  sleep 2
-  if ! composer_has "$TAIL"; then
-    echo "consumed: $T"
-    exit 0
+# Flush: on a kimi pane, if the message is visible (typed in the composer or
+# queued above it), flush state-dependently — C-s drains a queued steer
+# mid-turn; plain Enter submits a draft sitting in an IDLE composer.
+if [[ $NOCS -eq 0 ]] && gesture | grep -qF -- "$FP"; then
+  if working; then tmux send-keys -t "$T" C-s; else tmux send-keys -t "$T" Enter; fi
+  sleep 3
+fi
+
+consumed=0
+if [[ $NOCS -eq 0 ]]; then CTX0=$(baseline_ctx || true); fi
+# Flush rule is state-dependent: C-s drains a queued steer mid-turn;
+# plain Enter submits a draft sitting in an IDLE composer (the idle-agent
+# case — jz-idx showed C-s flushes are a no-op there).
+for _ in 1 2 3 4; do
+  if working; then consumed=1; break; fi
+  if [[ $NOCS -eq 1 ]]; then
+    # plain pane: consumed when the FP is in history but not the live line
+    last_line=$(gesture | sed 's/^[[:space:]]*//' | grep -v '^$' | tail -1 || true)
+    if gesture | grep -qF -- "$FP"; then
+      if ! grep -qF -- "$FP" <<<"$last_line"; then consumed=1; break; fi
+    else
+      # typing and echo both absent: vanished (e.g. clear) — treat as consumed
+      consumed=1; break
+    fi
+  else
+    # kimi pane: context movement is the reliable signal
+    CTX=$(baseline_ctx || true)
+    if [[ -n "$CTX" && -n "$CTX0" && "$CTX" != "$CTX0" ]]; then consumed=1; break; fi
+    if working; then consumed=1; break; fi
+    # fingerprint gone entirely (composer + queue cleared) = consumed
+    gesture | grep -qF -- "$FP" || { consumed=1; break; }
+    if working; then tmux send-keys -t "$T" C-s; else tmux send-keys -t "$T" Enter; fi
   fi
-  # Still sitting in the composer: alternate C-s and Enter.
-  if [[ $((i % 2)) == 1 ]]; then tmux send-keys -t "$T" C-s; else tmux send-keys -t "$T" Enter; fi
-  sleep 1
+  sleep 2
 done
-echo "UNVERIFIED: could not confirm consumption in $T" >&2
+
+if [[ $consumed -eq 1 ]]; then
+  echo "consumed: $T"
+  exit 0
+fi
+echo "UNVERIFIED: $T (fingerprint stuck, no progress signal)" >&2
 exit 1
