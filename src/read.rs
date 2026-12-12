@@ -97,8 +97,9 @@ impl Archive {
     ///
     /// Propagates the header-decode errors (wrong password → coder error).
     /// A wrong password at extraction itself is rejected at the decode-
-    /// complete CRC gate ([`verify_substream_crcs`]) wherever the inner
-    /// coder accepts garbage (Copy above 7zAES), and by the coder elsewhere.
+    /// complete CRC gate (`verify_substream_crcs`, crate-internal) wherever
+    /// the inner coder accepts garbage (Copy above 7zAES), and by the coder
+    /// elsewhere.
     #[cfg(feature = "aes")]
     pub fn parse_with_password(bytes: &[u8], password: &str) -> SevenZippyResult<Archive> {
         Self::parse_bytes_with(ArchiveBytes::Owned(bytes.to_vec()), Some(password), None)
@@ -137,9 +138,9 @@ impl Archive {
     /// Propagates the header-decode errors (wrong password → coder error);
     /// file/mmap errors surface as [`SevenZippyError::Io`]. A wrong
     /// password at extraction is rejected at the decode-complete CRC gate
-    /// ([`verify_substream_crcs`]) wherever the inner coder accepts garbage
-    /// ([`ArchiveReader::extract_with_password`] names the two rejection
-    /// classes).
+    /// (`verify_substream_crcs`, crate-internal) wherever the inner coder
+    /// accepts garbage ([`ArchiveReader::extract_with_password`] names the
+    /// two rejection classes).
     #[cfg(feature = "aes")]
     pub fn from_file_with_password(
         path: &std::path::Path,
@@ -268,8 +269,9 @@ impl Archive {
     ///
     /// Propagates the header-decode errors (wrong password → coder error).
     /// A wrong password at extraction is rejected at the decode-complete
-    /// CRC gate ([`verify_substream_crcs`]) wherever the inner coder
-    /// accepts garbage (Copy above 7zAES), and by the coder elsewhere.
+    /// CRC gate (`verify_substream_crcs`, crate-internal) wherever the
+    /// inner coder accepts garbage (Copy above 7zAES), and by the coder
+    /// elsewhere.
     #[cfg(feature = "aes")]
     pub fn from_vec_with_password(bytes: Vec<u8>, password: &str) -> SevenZippyResult<Archive> {
         Self::parse_bytes_with(ArchiveBytes::Owned(bytes), Some(password), None)
@@ -437,9 +439,9 @@ impl<'a> ArchiveReader<'a> {
     /// password string hits the cached folder output, a different one
     /// misses, decodes, and is rejected — by the coder's own error where the
     /// route rejects garbage (LZMA2), by the decode-complete CRC gate
-    /// ([`verify_substream_crcs`]) where the route keeps decoding (Copy
-    /// above 7zAES; 7zz's wording: `CRC Failed in encrypted file. Wrong
-    /// password?`) — never served the cached plaintext.
+    /// (`verify_substream_crcs`, crate-internal) where the route keeps
+    /// decoding (Copy above 7zAES; 7zz's wording: `CRC Failed in encrypted
+    /// file. Wrong password?`) — never served the cached plaintext.
     #[cfg(feature = "aes")]
     pub fn extract_with_password(&self, idx: usize, password: &str) -> SevenZippyResult<Vec<u8>> {
         let file_count = self.archive.file_count();
