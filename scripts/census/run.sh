@@ -84,6 +84,23 @@ MAX_MB="${CENSUS_MAX_MB:-64}"
 LEVELS="${CENSUS_LEVELS:-5}"
 REPEAT="${CENSUS_REPEAT:-1}"
 CODECS="${CENSUS_CODECS:-lzma2}"
+
+# Validate the lane names up front: an unknown codec used to land a clean
+# FAIL row per member plus a receipt Failure section entry (60 rows when the
+# xz lane name slipped into the list — round-9's receipt). Warn once, drop.
+# Supported lanes: the main-table lzma2 + both writers' grammars + the
+# decode-only riders. Streaming containers like .xz are NOT 7z coder lanes —
+# the external-format speed is the sibling crate's own benchmark.
+for c in $CODECS; do
+  case "$c" in
+    lzma2|lzma|ppmd|bzip2|deflate|deflate64|chain_arm|chain_bcj|chain_delta|aes_lzma2|delta|bcj_x86) ;;
+    *)
+      echo "  [skip] CENSUS_CODECS entry [$c] is not a 7z coder lane — nothing like it in -m grammar; dropped"
+      CODECS=$(echo " $CODECS " | tr ' ' '\n' | grep -vx "$c" | tr '\n' ' ' | sed 's/^ //;s/ $//')
+      ;;
+  esac
+done
+[ -n "$CODECS" ] || CODECS=lzma2
 LARGE_MB="${CENSUS_LARGE_MB:-0}"
 CHAIN_MULTI="${CENSUS_CHAIN_MULTI:-0}"
 Z7ZIPPY="${Z7ZIPPY:-$REPO/target/release/7zippy}"
