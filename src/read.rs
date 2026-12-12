@@ -1975,6 +1975,18 @@ struct FolderPlan<'b> {
     copy: bool,
 }
 
+/// The streamed salvage families (the round-10 C3 fix): which folder
+/// shapes can re-walk their final coder into fragments on failure.
+enum SalvageOutcome {
+    /// The streamed walk ran: the delivered fragments are in the member
+    /// targets; the Err carries the walk's own refusal (None = the walk
+    /// finished clean and the run is refused at the digest gate).
+    Linkage(Option<SevenZippyError>),
+    /// The folder's shape has no streamed walk wired: the whole-route's
+    /// error keeps the run's outcome (the pre-round-10 shape).
+    Ineligible,
+}
+
 impl<'a> ArchiveReader<'a> {
     /// [`extract_all_parallel_with_threads`](Self::extract_all_parallel_with_threads)
     /// with destinations instead of returned buffers: every member's bytes
@@ -2326,6 +2338,148 @@ impl<'a> ArchiveReader<'a> {
     /// The `t`` route's folder plan aim: a Copy folder writes its packed
     /// slices per member span (zero decode, zero big buffer); everything
     /// else decodes once and fans out.
+    /// The streamed salvage (the round-10 C3 fix): on a whole-decode
+    /// decoder-class failure, re-walk the folder's own LZ stage as
+    /// fragments fanned into the member targets (the exact shapes the
+    /// streamed routes run since round-8), so a failing run's delivered
+    /// prefix lands the way 7zz's failing `x` leaves the files. The walk's
+    /// own refusal propagates; the fragments already landed.
+    fn run_whole_plan_salvage(
+        &self,
+        plan: &FolderPlan,
+        targets: &[Option<ExtractTarget>],
+        password: Option<&str>,
+    ) -> SalvageOutcome {
+        let ms = match self.ms() {
+            Ok(ms) => ms,
+            Err(_) => return SalvageOutcome::Ineligible,
+        };
+        let folder = &ms.folders[plan.folder_idx];
+        let packed = match plan.packed.first().copied() {
+            Some(p) => p,
+            None => return SalvageOutcome::Ineligible,
+        };
+        // Single-coder LZMA1 (the sonnet's LZMA1-solid class): stream the
+        // raw rc run (the coder's own 5-byte props blob rides intact).
+        if folder.coders.len() == 1
+            && folder.bonds.is_empty()
+            && folder.coders[0].method_id == container::MethodId::lzma()
+            && password.is_none()
+            && folder.coders[0].num_in_streams == 1
+            && folder.coders[0].num_out_streams == 1
+        {
+            return self.salvage_lzma1(plan, folder, packed, targets);
+        }
+        #[cfg(feature = "aes")]
+        // The AES front + LZMA1 stage (the sonnet's b3 seed): the decrypt
+        // owns the cipher-text buffer (the r8 pair route's memory shape),
+        // then the LZMA1 stream walks fragments.
+        if password.is_some()
+            && folder.coders.len() == 2
+            && folder.bonds.len() == 1
+            && folder.bonds[0].in_index == 1
+            && folder.bonds[0].out_index == 0
+            && folder.coders[0].method_id == container::MethodId::aes_sha256()
+            && folder.coders[1].method_id == container::MethodId::lzma()
+            && folder.coders[1].num_in_streams == 1
+            && folder.coders[1].num_out_streams == 1
+        {
+            let decrypt = match password {
+                Some(pw) => pipeline::aes_folder::AesDecryptCoder::new(&folder.coders[0], pw),
+                None => return SalvageOutcome::Ineligible,
+            };
+            let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
+            let plain =
+                match crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared) {
+                    Ok(p) => p,
+                    Err(e) => return SalvageOutcome::Linkage(Some(e)),
+                };
+            return self.salvage_lzma1_stream_over(plan, &plain, folder, targets);
+        }
+        #[cfg(feature = "aes")]
+        if password.is_some()
+            && folder.coders.len() == 2
+            && folder.bonds.len() == 1
+            && folder.bonds[0].in_index == 1
+            && folder.bonds[0].out_index == 0
+            && folder.coders[0].method_id == container::MethodId::aes_sha256()
+            && folder.coders[1].method_id == container::MethodId::lzma()
+            && folder.coders[1].num_in_streams == 1
+            && folder.coders[1].num_out_streams == 1
+        {
+            let decrypt = match password {
+                Some(pw) => pipeline::aes_folder::AesDecryptCoder::new(&folder.coders[0], pw),
+                None => return SalvageOutcome::Ineligible,
+            };
+            let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
+            let plain =
+                match crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared) {
+                    Ok(d) => d,
+                    Err(e) => return SalvageOutcome::Linkage(Some(e)),
+                };
+            return self.salvage_lzma1_stream_over(plan, &plain, folder, targets);
+        }
+        SalvageOutcome::Ineligible
+    }
+
+    /// The LZMA1 salvage's shared tail: stream the plaintext (the coder's
+    /// own props blob) through the fragment walk, folding per-member digests
+    /// and fanning into the member targets as the walk decodes. The walk's
+    /// own refusal (or the digest gate's) lands the run's failure the way
+    /// the streamed routes have done since round-8.
+    fn salvage_lzma1_stream_over(
+        &self,
+        plan: &FolderPlan,
+        plain: &[u8],
+        folder: &container::Folder,
+        targets: &[Option<ExtractTarget>],
+    ) -> SalvageOutcome {
+        let unpack_total = folder.main_output_size().unwrap_or_else(|| {
+            plan.members
+                .iter()
+                .map(|(_, o, s)| o + s)
+                .max()
+                .unwrap_or(0)
+        });
+        let inner = match folder
+            .coders
+            .iter()
+            .find(|c| c.method_id == container::MethodId::lzma())
+        {
+            Some(c) => c,
+            None => return SalvageOutcome::Ineligible,
+        };
+        let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
+        let mut stream_end = 0u64;
+        let walk = pipeline::lzma::decode_lzma1_fragments(
+            plain,
+            &inner.properties,
+            unpack_total,
+            &mut |pos: u64, frag: &[u8]| {
+                stream_end = pos + frag.len() as u64;
+                folds.feed(pos, frag);
+                fan_spans(plan.members.as_slice(), targets, pos, frag)
+            },
+        );
+        match walk {
+            Ok(_written) => match folds.finish(plan.folder_idx, false) {
+                Ok(()) => SalvageOutcome::Linkage(None),
+                Err(e) => SalvageOutcome::Linkage(Some(e)),
+            },
+            Err(e) => SalvageOutcome::Linkage(Some(e)),
+        }
+    }
+
+    fn salvage_lzma1(
+        &self,
+        plan: &FolderPlan,
+        folder: &container::Folder,
+        packed: &[u8],
+        targets: &[Option<ExtractTarget>],
+    ) -> SalvageOutcome {
+        self.salvage_lzma1_stream_over(plan, packed, folder, targets)
+    }
+
     fn run_whole_plan_to_targets(
         &self,
         plan: &FolderPlan,
@@ -2416,7 +2570,31 @@ impl<'a> ArchiveReader<'a> {
                 decode.as_secs_f64() * 1e3,
             );
         }
-        let decoded = decoded?;
+        // The round-10 C3 salvage (the sonnet round-9 re-break's beyond-claim
+        // wave): the whole-folder route delivers NOTHING on decoder-class
+        // failure where 7zz delivers the prefix files (LZMA1 solid 104/114
+        // rows, LZMA1-with-AES 105/107). When the whole decode errors, a
+        // streamed rewrite — the exact shape the streamed routes have run
+        // since round-8 — re-walks the folder's own stage into the member
+        // targets as fragments; the delivered bytes land and the walk's own
+        // refusal propagates. The decode outcome stays an Err either way
+        // (the run never reports Ok on a failing folder).
+        let whole_err: SevenZippyResult<Vec<u8>> = match decoded {
+            Ok(d) => Ok(d),
+            Err(e) => {
+                let salvaged = self.run_whole_plan_salvage(plan, targets, password);
+                match salvaged {
+                    // The streamed walk delivered: its own error (or a clean
+                    // run with the digest refusal after) wins the run's
+                    // outcome — the fragments already landed.
+                    SalvageOutcome::Linkage(err) => return Err(err.unwrap_or(e)),
+                    // The shape isn't salvageable: keep the whole-decode
+                    // error (the pre-round-10 shape for those families).
+                    SalvageOutcome::Ineligible => return Err(e),
+                }
+            }
+        };
+        let decoded = whole_err?;
         // Sub-stream accounting: the collect route validates every member's
         // span against the decoded output; the target route does too — a
         // member outside the folder's stream is a header lie, not a gap.

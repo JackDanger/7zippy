@@ -53,8 +53,24 @@ impl Default for LzmaCoder {
 
 impl Coder for LzmaCoder {
     fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        // The round-10 C2 fix routes the flat LZMA1 decode through the
+        // streamed walk: the streamed entry enforces the stream's own end
+        // rule (7zz's finish check) which the whole-slice API accepted the
+        // late-tail corruption with rc=0. The fragments fold back into one
+        // buffer — the flat routes' whole-Vec shape is intact; only the
+        // strictness moves to the walk that enforces it.
         let props = self.props.as_deref().unwrap_or(&[]);
-        lazippy::decode::decode_7z(packed, props, unpacked_size).map_err(SevenZippyError::from)
+        let mut sink: Vec<u8> = Vec::with_capacity(unpacked_size.min(1 << 28) as usize);
+        decode_lzma1_fragments(
+            packed,
+            props,
+            unpacked_size,
+            &mut |_pos: u64, frag: &[u8]| {
+                sink.extend_from_slice(frag);
+                Ok(())
+            },
+        )?;
+        Ok(sink)
     }
 
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
@@ -80,5 +96,76 @@ impl Coder for LzmaCoder {
         props.push(PROPS_BYTE);
         props.extend_from_slice(&self.dict_size.to_le_bytes());
         props
+    }
+}
+
+/// ── The streamed LZMA1 fragment walk (the round-10 C3 salvage) ────────────
+///
+/// The 7z LZMA coder's decode entry on the whole-folder routes materialises
+/// the folder in full (lzma-rust2's own whole-slice API). A failing-solid
+/// LZMA1 folder under it delivers nothing where the banked failing-run
+/// shapes land 7zz's prefix files. The streamed walk reuses the streamed
+/// LZMA2 machinery's shape: one fragment per dictionary-window chunk, fanned
+/// into the member targets as the walk decodes — the corrupt run stops at
+/// the same strict tail the round-9 guards fire at, with 7zz's delivered
+/// bytes already in the member targets, and the flat/collect routes keep
+/// their whole-Vec `decode` API.
+pub(crate) fn decode_lzma1_fragments(
+    packed: &[u8],
+    props: &[u8],
+    unpack_size: u64,
+    fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+) -> SevenZippyResult<usize> {
+    struct Fan<'f> {
+        fragment: &'f mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+        pos: u64,
+        abort: Option<SevenZippyError>,
+    }
+
+    impl std::io::Write for Fan<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match (self.fragment)(self.pos, buf) {
+                Ok(()) => {
+                    self.pos += buf.len() as u64;
+                    Ok(buf.len())
+                }
+                Err(e) => {
+                    self.abort = Some(e);
+                    Err(std::io::Error::other("extract target write failed"))
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut fan = Fan {
+        fragment,
+        pos: 0,
+        abort: None,
+    };
+    let props_byte = props.first().copied().unwrap_or(0);
+    let dict_len = props
+        .get(1..5)
+        .and_then(|d| {
+            let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
+            (raw > 0 && raw <= (1 << 30)).then_some(raw)
+        })
+        .unwrap_or(1 << 24);
+    let res = lazippier::decode::decode_lzma1_streaming(
+        packed,
+        props_byte,
+        dict_len,
+        unpack_size,
+        &mut fan,
+    );
+    match fan.abort.take() {
+        Some(e) => Err(e),
+        None => {
+            res.map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
+            Ok(fan.pos as usize)
+        }
     }
 }
