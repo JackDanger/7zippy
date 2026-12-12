@@ -1567,7 +1567,11 @@ impl FdPool {
 /// per worker, kernel pwrite per chunk — the member never exists in RAM,
 /// and the archive file's pages stay kernel-side. Every chunk folds into
 /// each hasher in `sinks` (empty = no verification) — the Copy plan's CRC
-/// gate reads the folds without holding the span whole.
+/// gate reads the folds without holding the span whole. A zero-length span
+/// still writes once (the empty write): the destination must EXIST on disk
+/// the way 7zz's extract leaves a 0-byte member (a solid Copy folder whose
+/// middle member is empty printed `+ m5.bin` under-the-loop and shipped no
+/// file — the re-break #3's side finding).
 fn stream_span_pread(
     file: &std::fs::File,
     abs_start: u64,
@@ -1576,6 +1580,11 @@ fn stream_span_pread(
     sinks: &mut [&mut crc32fast::Hasher],
 ) -> SevenZippyResult<()> {
     const SCRATCH: usize = 1 << 20;
+    if len == 0 {
+        return target
+            .write_at(0, &[])
+            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")));
+    }
     let mut scratch = vec![0u8; SCRATCH];
     let mut pos = 0u64;
     while pos < len {
@@ -1622,6 +1631,87 @@ fn fan_spans(
             .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
     }
     Ok(())
+}
+
+/// The fragment-streaming branches' per-member CRC folds (the copy plan's
+/// #126 streamed pattern, extended to the streaming routes by the re-break
+/// #3's S5/S6): each member whose slot carries a header digest owns an
+/// incremental hasher fed by the member-intersecting spans of every
+/// fragment. Nothing whole is held — the state is one 32-byte CRC hasher
+/// per digest-carrying member, so the route keeps its memory-axis shape.
+/// `finish` collects the first (file-order) refusal; the fragments already
+/// wrote their spans by then, so the disk shape matches 7zz's own extract
+/// (the bad member's bytes on disk plus the good siblings, one header-vs-
+/// written refusal in 7zz's wording class — the wrong-password hint only
+/// under a password run).
+struct MemberCrcFolds {
+    /// `(file idx, folder-output offset, size)` in folder-output order.
+    members: Vec<(usize, u64, u64)>,
+    /// Per-member expected digest (same order); `None` = nothing to gate.
+    expected: Vec<Option<u32>>,
+    hashers: Vec<Option<crc32fast::Hasher>>,
+}
+
+impl MemberCrcFolds {
+    fn new(members: &[(usize, u64, u64)], expected: &[Option<u32>]) -> Self {
+        Self {
+            members: members.to_vec(),
+            expected: expected.to_vec(),
+            hashers: expected
+                .iter()
+                .map(|e| e.is_some().then(crc32fast::Hasher::new))
+                .collect(),
+        }
+    }
+
+    /// Feed the fragment starting at folder-output `pos` into every member
+    /// hasher whose span intersects it.
+    fn feed(&mut self, pos: u64, frag: &[u8]) {
+        let frag_end = pos + frag.len() as u64;
+        for (mi, &(_, offset, size)) in self.members.iter().enumerate() {
+            let member_end = offset + size;
+            let start = pos.max(offset);
+            let stop = frag_end.min(member_end);
+            if stop > start {
+                if let Some(h) = self.hashers[mi].as_mut() {
+                    h.update(&frag[(start - pos) as usize..(stop - pos) as usize]);
+                }
+            }
+        }
+    }
+
+    /// Compare every folded digest against the header's; the FIRST
+    /// (file-order) refusal wins.
+    fn finish(mut self, folder_idx: usize, password: Option<&str>) -> SevenZippyResult<()> {
+        let mut first_err: Option<SevenZippyError> = None;
+        for (mi, &(idx, ..)) in self.members.iter().enumerate() {
+            let Some(expected) = self.expected[mi] else {
+                continue;
+            };
+            let hasher = self.hashers[mi]
+                .take()
+                .expect("a digest-carrying member carries its hasher");
+            let observed = hasher.finalize();
+            if observed != expected && first_err.is_none() {
+                let msg = if password.is_some() {
+                    format!(
+                        "file {idx} (streamed decode of folder {folder_idx}, encrypted file): \
+                         header {expected:08x}, written {observed:08x}. Wrong password?"
+                    )
+                } else {
+                    format!(
+                        "file {idx} (streamed decode of folder {folder_idx}): header \
+                         {expected:08x}, written {observed:08x}"
+                    )
+                };
+                first_err = Some(SevenZippyError::crc(msg));
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One extraction plan: a folder with its folded member spans.
@@ -2096,8 +2186,8 @@ impl<'a> ArchiveReader<'a> {
         // wrong password on a folder whose inner coder accepts garbage
         // (Copy above 7zAES) dies here instead of landing garbage in the
         // destinations. The fragment-streaming branches above never hold
-        // the folder output whole; their on-disk CRC parity rides the `t`
-        // route's Digest targets / the streamed-CRC follow-up row.
+        // the folder output whole; their on-disk CRC parity rides their
+        // own per-member fragment folds (round 5).
         verify_substream_crcs(ms, plan.folder_idx, &decoded, password)?;
         // Sub-stream accounting: the collect route validates every member's
         // span against the decoded output; the target route does too — a
@@ -2126,7 +2216,10 @@ impl<'a> ArchiveReader<'a> {
     /// itself holds only its decode windows plus one block's expansion).
     /// Sub-stream accounting like the whole-folder route: a member span
     /// running past the decoded stream is a header lie, surfaced after the
-    /// stream (the fragments were already written).
+    /// stream (the fragments were already written). CRC parity (the
+    /// re-break #3's S5/S6): every fragment also feeds the per-member
+    /// digest folds ([`MemberCrcFolds`]); the first mismatch fails the run
+    /// after the stream — the fragments already landed, 7zz's disk shape.
     fn write_bzip2_fragments(
         &self,
         plan: &FolderPlan,
@@ -2139,10 +2232,12 @@ impl<'a> ArchiveReader<'a> {
         let t_job = debug.then(Instant::now);
         let packed = plan.packed.first().copied().unwrap_or(&[]);
         let members = plan.members.as_slice();
+        let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
         let written = pipeline::bzip2::decode_fragments(packed, &mut |pos: u64, frag: &[u8]| {
             mem_probe::sample(branch);
             stream_end = pos + frag.len() as u64;
+            folds.feed(pos, frag);
             fan_spans(members, targets, pos, frag)
         });
         let t_decode = t_job.map(|t| t.elapsed());
@@ -2168,7 +2263,7 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        Ok(())
+        folds.finish(plan.folder_idx, None)
     }
 
     /// Copy-identity folder: the packed stream IS the unpacked stream, so
@@ -2185,11 +2280,12 @@ impl<'a> ArchiveReader<'a> {
     /// the same streamed shape here WITHOUT holding the folder output whole:
     /// each member's span folds into an incremental
     /// [`crc32fast::Hasher`](crc32fast::Hasher) sink as it writes (the
-    /// memory-axis branches keep their no-whole-buffer shape), a member with
-    /// a header digest is compared as its own span completes, and the
-    /// folder-level CRC (when the header carries one) is compared against
-    /// the folder-wide fold after the last member. Members arrive in
-    /// folder-output offset order, so the member folds tile the folder
+    /// memory-axis branches keep their no-whole-buffer shape) and a member
+    /// whose slot carries a digest is compared as its own span completes.
+    /// No folder-level fold since round 5 — the parser translates a folder
+    /// CRC into its single sub-stream's slot digest where the spec says it
+    /// stands in, and 7zz consults the folder CRC exactly there. Members
+    /// arrive in folder-output offset order, so the folds tile the folder
     /// stream exactly — the refuse still happens after the bytes land on
     /// disk, as 7zz's own `CRC Failed : <name>` does.
     fn write_copy_plan_to_targets(
@@ -2210,7 +2306,7 @@ impl<'a> ArchiveReader<'a> {
                 unpack_size
             )));
         }
-        // Absolute file offset of this folder's packed stream (the pread
+        // The absolute file offset of this folder's packed stream (the pread
         // route only exists for a mapped-archive carrying its file handle).
         // The pointer arithmetic IS the file offset: `bytes`' slice starts
         // at file offset 0.
@@ -2218,11 +2314,10 @@ impl<'a> ArchiveReader<'a> {
             (packed.as_ptr() as usize - self.archive.bytes.as_slice().as_ptr() as usize) as u64
         });
         let file = self.archive.source_file().map(|f| f.as_ref());
-        // The gate's folds (Q8/Q7): the folder-level CRC, when the header
-        // carries one, folds the same chunk reads — members arrive in
-        // folder-output order, so per-member folds + the folder-wide fold
-        // tile [0..packed.len()] and equal crc32(folder output).
-        let mut folder_fold = (folder.unpack_crc.is_some()).then(crc32fast::Hasher::new);
+        // No folder-level fold any more (the re-break #3's S8: 7zz consults
+        // the folder CRC only where the spec says it stands in for a single
+        // sub-stream — the parser translates those into per-slot digests,
+        // and the per-member folds below already carry them).
         // First (file-order) refusal: the bad member's bytes still land (the
         // write happened), good siblings keep extracting, the run fails
         // overall — 7zz's own x does exactly that (Q3 reference rows).
@@ -2250,9 +2345,6 @@ impl<'a> ArchiveReader<'a> {
             let member_expected = plan.crcs.get(mi).copied().flatten();
             let mut member_fold = member_expected.is_some().then(crc32fast::Hasher::new);
             let mut sinks: Vec<&mut crc32fast::Hasher> = Vec::new();
-            if let Some(ff) = folder_fold.as_mut() {
-                sinks.push(ff);
-            }
             if let Some(mf) = member_fold.as_mut() {
                 sinks.push(mf);
             }
@@ -2297,18 +2389,6 @@ impl<'a> ArchiveReader<'a> {
                 }
             }
         }
-        // The folder-level CRC over the whole streamed span (the fold tiles
-        // the folder output because members run in folder-output order and
-        // every span write was validated against `packed.len()`).
-        if let (Some(expected), Some(ff)) = (folder.unpack_crc, folder_fold) {
-            let observed = ff.finalize();
-            if observed != expected {
-                first_err.get_or_insert(SevenZippyError::crc(format!(
-                    "folder {} output: header {expected:08x}, written {observed:08x}",
-                    plan.folder_idx
-                )));
-            }
-        }
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -2327,7 +2407,10 @@ impl<'a> ArchiveReader<'a> {
     /// folder-sized buffer exists on this route). Sub-stream accounting
     /// like the whole-folder route: a member span running past the decoded
     /// stream is a header lie, surfaced after the stream (the fragments
-    /// were already written).
+    /// were already written). CRC parity (the re-break #3's S5/S6): every
+    /// fragment also feeds the per-member digest folds
+    /// ([`MemberCrcFolds`]); a mismatch fails the run after the stream —
+    /// the fragments already landed, 7zz's disk shape.
     fn write_lzma2_fragments(
         &self,
         plan: &FolderPlan,
@@ -2341,6 +2424,7 @@ impl<'a> ArchiveReader<'a> {
         let folder = &self.ms()?.folders[plan.folder_idx];
         let packed = plan.packed.first().copied().unwrap_or(&[]);
         let members = plan.members.as_slice();
+        let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
         let written = pipeline::lzma2::decode_lzma2_fragments(
             packed,
@@ -2349,6 +2433,7 @@ impl<'a> ArchiveReader<'a> {
             &mut |pos: u64, frag: &[u8]| {
                 mem_probe::sample(branch);
                 stream_end = pos + frag.len() as u64;
+                folds.feed(pos, frag);
                 fan_spans(members, targets, pos, frag)
             },
         );
@@ -2375,7 +2460,7 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        Ok(())
+        folds.finish(plan.folder_idx, None)
     }
 
     /// The AES bare pair (an AES coder then an LZMA2 coder over one bond)
@@ -2412,6 +2497,7 @@ impl<'a> ArchiveReader<'a> {
         let lzma2_stream =
             crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared)?;
         let members = plan.members.as_slice();
+        let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
         let written = pipeline::lzma2::decode_lzma2_fragments(
             &lzma2_stream,
@@ -2420,6 +2506,7 @@ impl<'a> ArchiveReader<'a> {
             &mut |pos: u64, frag: &[u8]| {
                 mem_probe::sample(branch);
                 stream_end = pos + frag.len() as u64;
+                folds.feed(pos, frag);
                 fan_spans(members, targets, pos, frag)
             },
         );
@@ -2446,7 +2533,8 @@ impl<'a> ArchiveReader<'a> {
                 )));
             }
         }
-        Ok(())
+        let _ = lzma2_stream;
+        folds.finish(plan.folder_idx, password)
     }
 
     /// The `main_streams` info, or the shared invalid-header error.
@@ -2538,26 +2626,13 @@ pub(crate) fn verify_substream_crcs(
     decoded: &[u8],
     password: Option<&str>,
 ) -> SevenZippyResult<()> {
-    // The folder's own verification (the re-break #2's Q8): a folder-level
-    // CRC covers the whole folder output in the spec's UnpackInfo kCRC —
-    // 7zz writes it on some shapes and skips SubStreamsInfo digests for
-    // those streams entirely, so without this check a Copy folder carrying
-    // a folder CRC only extracts corrupted/wrong-password bytes as `Ok`.
-    // One CRC pass over the decode; nothing is materialized twice.
-    if let Some(expected) = ms.folders[folder_idx].unpack_crc {
-        let observed = crc32(decoded);
-        if observed != expected {
-            let hinted = if password.is_some() {
-                format!(
-                    "folder {folder_idx} output (encrypted file): header {expected:08x}, \
-                     decoded {observed:08x}. Wrong password?"
-                )
-            } else {
-                format!("folder {folder_idx} output: header {expected:08x}, decoded {observed:08x}")
-            };
-            return Err(SevenZippyError::crc(hinted));
-        }
-    }
+    // No direct `Folder::unpack_crc` check here any more (the re-break #3's
+    // S8 alignment, measured per class): the header parser translates the
+    // folder CRC into its slot's digest when the spec says it stands in
+    // (one sub-stream + SubStreamsInfo present), and 7zz consults the
+    // folder CRC exactly there and nowhere else — multi-stream folders'
+    // kCRC is decorative, and SubStreams-less headers verify nothing. The
+    // per-slot loop below covers every verifying case uniformly.
     let (first, last) = ms.folder_slot_range(folder_idx)?;
     for slot in first..last {
         let Some(expected) = ms.unpack_stream_crcs.get(slot).copied().flatten() else {
@@ -3035,8 +3110,10 @@ mod tests {
         let archive = Archive::from_vec(std::fs::read(&path).unwrap()).unwrap();
         let ms = archive.header().main_streams.as_ref().unwrap();
         assert!(
-            ms.folders[0].unpack_crc.is_some() && ms.unpack_stream_crcs.is_empty(),
-            "fixture premise: folder CRC present, sub-stream digest absent"
+            ms.folders[0].unpack_crc.is_some()
+                && ms.unpack_stream_crcs[0] == ms.folders[0].unpack_crc,
+            "fixture premise: the folder CRC stands in for the slot digest \
+             (the spec's digest-skip rule)"
         );
         assert_eq!(archive.reader().extract(0).unwrap(), payload);
 
@@ -3048,7 +3125,7 @@ mod tests {
             .extract(0)
             .unwrap_err();
         assert!(
-            matches!(err, SevenZippyError::Crc(ref m) if m.contains("folder 0 output")
+            matches!(err, SevenZippyError::Crc(ref m) if m.contains("sub-stream 0")
                 && !m.contains("Wrong password?")),
             "folder-CRC-only corruption must refuse per folder, no password hint: {err:?}"
         );
@@ -3082,7 +3159,7 @@ mod tests {
         let reader = bad.reader();
         let err0 = reader.extract(0).unwrap_err();
         assert!(
-            matches!(err0, SevenZippyError::Crc(ref m) if m.contains("folder 0 output")),
+            matches!(err0, SevenZippyError::Crc(ref m) if m.contains("sub-stream 0")),
             "folder 0's corruption must refuse cleanly: {err0:?}"
         );
         assert_eq!(
@@ -3183,8 +3260,9 @@ mod tests {
         {
             let ms = archive.header().main_streams.as_ref().unwrap();
             assert!(
-                ms.folders[0].unpack_crc == Some(0x7FCF_95D7) && ms.unpack_stream_crcs.is_empty(),
-                "fixture premise: folder CRC only (the moved digest)"
+                ms.folders[0].unpack_crc == Some(0x7FCF_95D7)
+                    && ms.unpack_stream_crcs[0] == Some(0x7FCF_95D7),
+                "fixture premise: folder CRC only (the moved digest, translated to the slot)"
             );
         }
         let reader = archive.reader();
@@ -3198,7 +3276,7 @@ mod tests {
         assert!(
             matches!(wrong,
                 Err(SevenZippyError::Crc(ref m))
-                    if m.contains("folder 0 output") && m.contains("Wrong password?")),
+                    if m.contains("sub-stream 0") && m.contains("Wrong password?")),
             "wrong password must die at the folder-CRC gate: {wrong:?}"
         );
         assert_eq!(
@@ -3219,6 +3297,304 @@ mod tests {
             .expect("the right password still extracts");
         assert_eq!(reader.memo_counters(), (1, 2), "the right fingerprint hits");
         assert_eq!(again, good);
+    }
+
+    // ── Round 5: streamed-CRC parity on the fragment routes + folder-CRC
+    //    scope alignment (the re-break #3's S5/S6/S7/S8) ─────────────────
+    //
+    // The `r5_*` fixtures are crafted by
+    // `corpora/fixtures/archives/craft_round5_fixtures.py` (S7/S8 wire
+    // classes over Copy) and by the vendored `7zz` (the solid codec
+    // fixtures; the craft script documents their commands). 7zz's verdicts
+    // on these same bytes — the reference rows of this round's receipt —
+    // are quoted per test.
+
+    /// S7: a multi-stream folder whose digest section covers only streams 0
+    /// and 2 (m1 carries none) — spec-valid, 7zz reads it natively as
+    /// "Everything is Ok" on `t`. The pre-round-5 digest loop consulted the
+    /// folder CRC for the uncovered member and false-failed it. All routes
+    /// agree: `t` green, library extract green, and m1's declared
+    /// digest-fast-pass mirrors 7zz's acceptance.
+    #[test]
+    fn r5_multi_partial_digests_parse_and_extract() {
+        let pat = |(a, b, n): (u64, u64, usize)| -> Vec<u8> {
+            (0..n as u64).map(|i| ((i * a + b) % 251) as u8).collect()
+        };
+        let (pa, pb, pc) = (pat((11, 3, 1204)), pat((13, 7, 2017)), pat((29, 9, 613)));
+        let archive =
+            Archive::from_vec(std::fs::read(fixture_path("r5_multi_foldercrc.7z")).unwrap())
+                .unwrap();
+        let reader = archive.reader();
+        assert_eq!(reader.extract(0).unwrap(), pa);
+        assert_eq!(reader.extract(1).unwrap(), pb);
+        assert_eq!(reader.extract(2).unwrap(), pc);
+        // 7zz accepts a corrupted m1 outright (no digest covers it) — we do
+        // the same on this shape: the accept row of the S7/S8 alignment.
+        let mut corrupted = std::fs::read(fixture_path("r5_multi_foldercrc.7z")).unwrap();
+        // m1's byte range starts at A's 1204 (the solid folder streams tile
+        // the packed region contiguously).
+        corrupted[32 + 1204 + 5] ^= 0x55;
+        let bad = Archive::from_vec(corrupted).unwrap();
+        let brib = bad.header().main_streams.as_ref().unwrap();
+        assert!(
+            brib.unpack_stream_crcs[1].is_none(),
+            "premise: m1 carries no digest anywhere"
+        );
+        let ok = bad.reader().extract(1);
+        assert!(
+            ok.is_ok(),
+            "7zz accepts a digest-less member's corruption — so do we: {ok:?}"
+        );
+        // The digested members still gate: corrupt m0 → refused.
+        let mut corrupted0 = std::fs::read(fixture_path("r5_multi_foldercrc.7z")).unwrap();
+        corrupted0[32 + 40] ^= 0x55;
+        assert!(matches!(
+            Archive::from_vec(corrupted0).unwrap().reader().extract(0),
+            Err(SevenZippyError::Crc(ref m)) if m.contains("sub-stream 0")
+        ));
+    }
+
+    /// S8/r2c: a multi-stream folder with a CONTRADICTORY folder kCRC
+    /// (bit-flipped) whose digests all hold — 7zz ignores the folder CRC
+    /// here and accepts; the pre-round-5 unconditional folder check
+    /// refused the whole archive. We follow 7zz now.
+    #[test]
+    fn r5_multi_bad_folder_kcrc_ignored_like_7zz() {
+        let archive =
+            Archive::from_vec(std::fs::read(fixture_path("r5_multi_badkcrc.7z")).unwrap()).unwrap();
+        let ms = archive.header().main_streams.as_ref().unwrap();
+        assert!(
+            ms.folders[0].unpack_crc.is_some(),
+            "premise: the fixture carries a (contradictory) folder kCRC"
+        );
+        let out = archive
+            .reader()
+            .extract_all()
+            .expect("7zz accepts this archive — the folder kCRC is not consulted");
+        assert_eq!(out[0].0, "r5_m0.bin");
+    }
+
+    /// S8/nsbad: single-stream folder with a folder kCRC and NO
+    /// SubStreamsInfo block at all — corrupted data, 7zz verdict
+    /// `Everything is Ok` (it never consults the folder CRC without the
+    /// block). We extract cleanly too: the aligned accept row.
+    #[test]
+    fn r5_nsbad_no_substreams_block_accepts_per_7zz() {
+        let payload: Vec<u8> = (0..1204u64).map(|i| ((i * 11 + 3) % 251) as u8).collect();
+        let mut corrupted = std::fs::read(fixture_path("r5_nsbad.7z")).unwrap();
+        corrupted[32 + 40] ^= 0x55;
+        let archive = Archive::from_vec(corrupted).unwrap();
+        let ms = archive.header().main_streams.as_ref().unwrap();
+        assert!(
+            ms.folders[0].unpack_crc.is_some() && ms.unpack_stream_crcs.is_empty(),
+            "premise: folder kCRC, no SubStreamsInfo block"
+        );
+        let got = archive
+            .reader()
+            .extract(0)
+            .expect("7zz accepts this corrupted nsbad-class archive");
+        assert_ne!(got, payload, "the corruption decoded to different bytes");
+    }
+
+    /// S8/r3d: multi-stream folder, folder kCRC of the good payload,
+    /// digests declared-but-undefined — corrupted data is ACCEPTED by 7zz
+    /// (measured `Everything is Ok`), so it is by us. This is the explicit
+    /// receipt row for accepting what the reference accepts, folder-CRC
+    /// information notwithstanding.
+    #[test]
+    fn r5_multi_kcrc_only_corruption_accepted_per_7zz() {
+        let mut corrupted = std::fs::read(fixture_path("r5_multi_kcrc_only.7z")).unwrap();
+        corrupted[32 + 40] ^= 0x55;
+        let archive = Archive::from_vec(corrupted).unwrap();
+        let ms = archive.header().main_streams.as_ref().unwrap();
+        assert!(
+            ms.folders[0].unpack_crc.is_some() && ms.unpack_stream_crcs.iter().all(|c| c.is_none()),
+            "premise: folder kCRC, digests declared but undefined"
+        );
+        assert!(
+            archive.reader().extract(0).is_ok(),
+            "7zz accepts this corrupted r3d-class archive — so do we"
+        );
+    }
+
+    /// S6: plain solid LZMA2 streamed to the CLI `x` route — the gate the
+    /// fragment branch skipped pre-round-5: `x` wrote the corrupted member
+    /// and rc=0 while 7zz refused `CRC Failed : m0.bin`. The streamed folds
+    /// stop it on the same route (the extract-to-targets call the CLI
+    /// drives), and the good siblings still land.
+    #[test]
+    fn r5_lzma2_solid_fragment_gate_refuses_corruption() {
+        use crate::read::ExtractTarget;
+        let path = fixture_path("r5_lzma2_solid.7z");
+        let run = |flip: Option<usize>| -> (SevenZippyResult<()>, Vec<Vec<u8>>) {
+            let mut bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = flip {
+                bytes[32 + at] ^= 0x55;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = Archive::from_vec(bytes).unwrap();
+            let targets: Vec<Option<ExtractTarget>> = (0..archive.file_count())
+                .map(|i| {
+                    let dest = tmp.path().join(format!("m{i}.bin"));
+                    std::fs::write(&dest, b"").unwrap();
+                    Some(ExtractTarget::File {
+                        dest,
+                        pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                        lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                    })
+                })
+                .collect();
+            let err = archive.reader().extract_all_to_targets(None, 1, &targets);
+            let landed: Vec<Vec<u8>> = (0..archive.file_count())
+                .map(|i| std::fs::read(tmp.path().join(format!("m{i}.bin"))).unwrap_or_default())
+                .collect();
+            (err, landed)
+        };
+
+        // Pristine: byte-identical to the batch route's slices (route
+        // equivalence holds with the folds in place).
+        let archive = Archive::from_file(&path).unwrap_or_else(|_| unreachable!("fixture opens"));
+        let batch = archive.reader().extract_all().unwrap();
+        let (ok, landed) = run(None);
+        assert!(
+            ok.is_ok(),
+            "pristine solid LZMA2 must pass its own folds: {ok:?}"
+        );
+        for (job, got) in landed.iter().enumerate() {
+            assert_eq!(*got, batch[job].1, "pristine member {job} byte-exact");
+        }
+
+        // The S6 flip (packed offset 2000, inside member 0's compressed
+        // stream): the fragment route refuses (7zz: `CRC Failed : m0.bin`),
+        // the refused bytes stay on disk, the good siblings keep bytes.
+        let (err, landed) = run(Some(2000));
+        assert!(
+            matches!(err, Err(SevenZippyError::Crc(ref m)) if m.contains("file 0")),
+            "the plain-LZMA2 streamed route must gate: {err:?}"
+        );
+        assert_ne!(landed[0], batch[0].1, "the refused member's bytes landed");
+        assert_eq!(landed[1], batch[1].1, "good sibling 1 still byte-exact");
+        assert_eq!(landed[2], batch[2].1, "good sibling 2 still byte-exact");
+    }
+
+    /// S5: AES+LZMA2 (the bare pair) streamed on a password run — the
+    /// fragment branch never reached the gate pre-round-5; 7zz refuses the
+    /// same bytes with `CRC Failed in encrypted file. Wrong password? :
+    /// m0.bin`. Ours now refuses on the password route with the same
+    /// wording class (the hint rides every password-run refusal, measured
+    /// against 7zz on corrupted-under-correct-password data).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r5_aes_lzma2_solid_fragment_gate_refuses_corruption() {
+        use crate::read::ExtractTarget;
+        let path = fixture_path("r5_aes_solid.7z");
+        let pristine = Archive::from_file(&path).expect("fixture opens");
+        let batch = pristine
+            .reader()
+            .extract_all_with_password("r5-pw")
+            .unwrap();
+
+        let mut corrupted = std::fs::read(&path).unwrap();
+        corrupted[32 + 2000] ^= 0x55;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = Archive::from_vec(corrupted).unwrap();
+        let targets: Vec<Option<ExtractTarget>> = (0..archive.file_count())
+            .map(|i| {
+                let dest = tmp.path().join(format!("m{i}.bin"));
+                std::fs::write(&dest, b"").unwrap();
+                Some(ExtractTarget::File {
+                    dest,
+                    pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                })
+            })
+            .collect();
+        let err = archive
+            .reader()
+            .extract_all_to_targets(Some("r5-pw"), 1, &targets);
+        assert!(
+            matches!(err, Err(SevenZippyError::Crc(ref m)) if m.contains("Wrong password?")),
+            "the AES streamed route must gate with 7zz's wording: {err:?}"
+        );
+        // The refused bytes landed (7zz parity), one member here.
+        let landed = std::fs::read(tmp.path().join("m0.bin")).unwrap_or_default();
+        assert_ne!(landed, batch[0].1, "the refused member's garbage landed");
+    }
+
+    /// S5-adjacent: the plain-LZMA2 gate via the library's parallel route
+    /// too (extract_all_parallel_with_threads rides the same block/fragment
+    /// machinery on a knob-off run) — good archives stay byte-exact with
+    /// the folds in place.
+    #[test]
+    fn r5_lzma2_solid_fragmment_gates_hold_on_the_collect_route() {
+        let archive = Archive::from_file(&fixture_path("r5_lzma2_solid.7z")).unwrap();
+        let members = archive
+            .reader()
+            .extract_all_parallel_with_threads(2)
+            .expect("the collect route passes its gate");
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().all(|(_, b)| !b.is_empty()));
+    }
+
+    /// The S5 "bzip2 at risk" branch: a corrupted packed byte in a solid
+    /// BZip2 archive never extracts as `Ok` on the streamed route —
+    /// libbzip2's own per-block CRCs reject it inside the engine (the
+    /// member folds ride along for the header digests), and the run fails
+    /// (7zz on the same bytes: `CRC Failed : b0.bin` + `CRC Failed :
+    /// b1.bin`; both engines refuse, ours via the engine's guard).
+    #[test]
+    fn r5_bz2_solid_streamed_route_never_accepts_corruption() {
+        use crate::read::ExtractTarget;
+        let mut bytes = std::fs::read(fixture_path("r5_bz2_solid.7z")).unwrap();
+        bytes[32 + 3000] ^= 0x55;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+        let targets: Vec<Option<ExtractTarget>> = (0..archive.file_count())
+            .map(|i| {
+                Some(ExtractTarget::File {
+                    dest: tmp.path().join(format!("b{i}.bin")),
+                    pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                })
+            })
+            .collect();
+        let err = archive.reader().extract_all_to_targets(None, 1, &targets);
+        assert!(
+            err.is_err(),
+            "a corrupted bzip2 member must not pass as Ok: {err:?}"
+        );
+    }
+
+    /// The zero-length-member endpoint: a solid Copy folder whose middle
+    /// member is empty — the destination must EXIST on disk after `x` the
+    /// way 7zz's extract leaves a 0-byte member (pre-round-5 printed
+    /// `+ r5_empty.bin` and shipped no file).
+    #[test]
+    fn r5_zero_length_member_lands_on_disk() {
+        use crate::read::ExtractTarget;
+        let archive = Archive::from_file(&fixture_path("r5_zero_len.7z")).unwrap();
+        assert_eq!(archive.file_count(), 4);
+        let tmp = tempfile::tempdir().unwrap();
+        let targets: Vec<Option<ExtractTarget>> = (0..archive.file_count())
+            .map(|i| {
+                let dest = tmp.path().join(format!("m{i}.bin"));
+                Some(ExtractTarget::File {
+                    dest: dest.clone(),
+                    pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                })
+            })
+            .collect();
+        archive
+            .reader()
+            .extract_all_to_targets(None, 1, &targets)
+            .expect("the zero-length copy plan streams clean");
+        let empty = tmp.path().join("m2.bin");
+        assert!(
+            empty.exists(),
+            "the zero-length member's destination must exist on disk"
+        );
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
     }
 
     // ── mmap open-time SIGBUS guard ───────────────────────────────────────

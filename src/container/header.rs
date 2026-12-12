@@ -410,6 +410,28 @@ fn parse_sub_streams_info(
         ));
     }
 
+    // The digest-skip rule's other half (the re-break #3's S8 alignment,
+    // measured per class): a folder's kCRC stands in for its ONE sub-stream
+    // when a SubStreamsInfo block exists and no stored digest covers the
+    // slot — 7zz consults the folder CRC exactly there and nowhere else
+    // (multi-stream folders' kCRC is decorative; a header with no
+    // SubStreamsInfo at all verifies nothing). After this, every route
+    // reads `unpack_stream_crcs` the same way; nothing verifies
+    // `Folder::unpack_crc` directly.
+    let mut base = 0usize;
+    let total_slots: usize = us.num_unpack_streams.iter().map(|&n| n as usize).sum();
+    if us.unpack_stream_crcs.is_empty() {
+        us.unpack_stream_crcs = vec![None; total_slots];
+    }
+    for (fi, folder) in us.folders.iter().enumerate() {
+        if us.num_unpack_streams[fi] == 1
+            && us.unpack_stream_crcs.get(base).copied().flatten().is_none()
+        {
+            us.unpack_stream_crcs[base] = folder.unpack_crc;
+        }
+        base += us.num_unpack_streams[fi] as usize;
+    }
+
     Ok(us)
 }
 

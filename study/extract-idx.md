@@ -403,3 +403,72 @@ wrong-password dual-acceptance shape; take 3 on the aligned row is the
 green one — raw `/tmp/aud3/run/crc-gate/{q10-ship.txt,q10-ship2.txt,q10-ship3.txt}`).
 PR: #126, MERGED (CI green: docs, bench, macos / aarch64 / x86_64 ubuntu,
 test); this row's numbers ride that merge.
+
+## Disproof round 5 — the sonnet re-break #3's S-rows (2026-12-12)
+
+The third headless re-break (`/tmp/sonnet-out/round4-rebreak.md`) zeroed in
+on the streamed routes #126's follow-up row had named and measured the
+folder-CRC scope against the oracle. All S-rows re-referenced here with
+today's own runs (7zz 25.01 arm64; the re-break's scratch was `/tmp/s3*`,
+all fixtures re-crafted under `/tmp/goals/r5` this round).
+
+**S5/S6 — the fragment-streaming branch gate.**
+`write_lzma2_fragments` / `write_aes_lzma2_pair_fragments` /
+`write_bzip2_fragments` stream to targets — CLI `x`/`e` of a corrupted
+solid LZMA2 (or the bare-pair AES+LZMA2) member ended rc=0 with garbage
+while `t` and the library routes refused; 7zz refuses the identical files
+per member (`CRC Failed : m0.bin` plain / `CRC Failed in encrypted file.
+Wrong password? : m0.bin` pair). Fix: the #126 copy-plan folding pattern
+extended to the three branches — [`MemberCrcFolds`] holds one 32-byte
+incremental `crc32fast::Hasher` per digest-carrying member, every fragment
+feeds the member-intersecting spans, and the first mismatch fails the run
+after the stream (fragments already landed — 7zz's disk shape). No whole
+output held: the 48 MB pre/post `/usr/bin/time -v` rows below read flat.
+
+**S7 — the `t` route's folder-CRC fall-through false-failed valid
+archives.** The `cli.rs` digest loop applied `Folder::unpack_crc` to every
+digest-less member, so `r1`/`r3`-class archives (multi-stream, folder
+kCRC + partial digests) printed `CRC FAILED` on `t` while `x` and the
+library accepted. Fixed in the parser instead: `header.rs`
+`parse_sub_streams_info` now translates the folder CRC into its slot's
+digest exactly where the spec's digest-count rule says it stands in (one
+sub-stream + SubStreamsInfo present, no stored digest) — the fall-through
+is deleted, and every route reads `unpack_stream_crcs` the same way.
+
+**S8 — stricter-than-7zz folder-kCRC checks.** The measured 7zz rule
+(taken from this round's own reference rows below): the folder kCRC is
+consulted ONLY for a single-stream folder that has a SubStreamsInfo block
+carrying no stored digest for the slot; multi-stream folder kCRCs
+(r2c/r3d) and SubStreams-less headers (nsbad) are decorative. The
+unconditional `unpack_crc` check at the top of `verify_substream_crcs`
+and the copy plan's folder-wide fold are removed; `aesfcbad`-class
+headers stop carrying a misleading `Wrong password?` because their folder
+CRC no longer gates (valid digests cover the slots). One measured
+deviation row remains below (D21's accept-on-alignment rows are the point
+of the round).
+
+**Side — the zero-length member.** `stream_span_pread` skipped `write_at`
+for `len == 0`, so a solid Copy folder whose middle member is empty
+printed `+ m5.bin` without creating the file; 7zz creates it. The empty
+span writes once now.
+
+| D | claim | attack that verifies it | verdict |
+|---|---|---|---|
+| D19 (S5/S6) | the three fragment routes gate per member with 7zz's wording class, no whole-output holds | fixtures `r5_lzma2_solid.7z` / `r5_aes_solid.7z` / `r5_bz2_solid.7z` (7zz-built, seeded-random payloads): in-test flips (`32+2000`) — plain: `Err(Crc("file 0 (streamed decode of folder 0): header 1e1a11ab, written 6946a901"))` with the refused bytes + good siblings on disk; pair: the same class + `. Wrong password?` (7zz hints identically on corrupted-under-correct-password data, measured `ERROR: CRC Failed in encrypted file. Wrong password? : m0.bin`); bzip2 refuses via the engine's own block CRCs (7zz `CRC Failed : b0.bin`/`b1.bin`) — never `Ok`. Pristine runs byte-identical to the batch route's slices. Memory: 48 MB solid LZMA2+AES `x` maxrss pre (round-5-pre tree) **149,760 KB** == post **149,760 KB**; plain 100,480 → 100,608 (+0.1%); Copy-48 keeps its 3328 KB streamed shape — nothing whole held | **SURVIVED** |
+| D20 (S7) | spec-valid partial-digest archives test clean on `t` and all routes agree | fixture `r5_multi_foldercrc.7z` (3-stream solid, folder kCRC, digests for streams 0/2): `t` → `Everything is Ok (3 file(s))` rc=0 (was `CRC FAILED: r5_m1.bin` + 1 of 3), library extract per member byte-exact, corrupt-m0 still gates (`sub-stream 0 ...`) while corrupt-m1 accepts exactly like 7zz (both engines: untouched-M1 accepted, corrupted-M0 refused) | **SURVIVED** |
+| D21 (S8) | ours refuses exactly what 7zz refuses on every crafted class | measured reference rows, today, on the fixtures: `r5_multi_badkcrc` (r2c, contradictory folder kCRC) — 7zz `Everything is Ok`, ours extracts all members; `r5_nsbad` corrupt — 7zz `Everything is Ok` (accepts corrupted data), ours extracts different bytes `Ok`; `r5_multi_kcrc_only` corrupt (r3d) — 7zz `Everything is Ok` (accepts garbage), ours `Ok`; the raw `Folder::unpack_crc` never gates any route directly any more — the parser translated it into the spec-valid slots only | **SURVIVED** |
+| D22 (side) | a zero-length member's destination exists on disk | fixture `r5_zero_len.7z` (folder-CRC'd singles around an empty member): `extract_all_to_targets` → `m2.bin` exists, 0 bytes (`r5_zero_length_member_lands_on_disk`); 7zz likewise creates it | **SURVIVED** |
+
+Committed rows (battery grows 296 → 306): `r5_multi_partial_digests_parse_
+and_extract`, `r5_multi_bad_folder_kcrc_ignored_like_7zz`,
+`r5_nsbad_no_substreams_block_accepts_per_7zz`,
+`r5_multi_kcrc_only_corruption_accepted_per_7zz`,
+`r5_lzma2_solid_fragment_gate_refuses_corruption`,
+`r5_aes_lzma2_solid_fragment_gate_refuses_corruption`,
+`r5_bz2_solid_streamed_route_never_accepts_corruption`,
+`r5_lzma2_solid_fragmment_gates_hold_on_the_collect_route`,
+`r5_zero_length_member_lands_on_disk`, plus the CLI `t` row
+`test_r5_multi_partial_digests_tests_clean`. The accept-rows (D21) are
+measured 7zz parities, receipted as THE alignment decision: our refusal
+surface equals 7zz's, including its acceptance of corrupted headers that
+carry no verifiable digest.
