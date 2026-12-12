@@ -111,9 +111,17 @@ impl Archive {
     /// # Errors
     ///
     /// Propagates all errors from [`container::Archive::parse`]; file/mmap
-    /// errors surface as [`SevenZippyError::Io`]. (The archive file must not
+    /// errors surface as [`SevenZippyError::Io`]. The archive file must not
     /// be truncated or rewritten by another process while this `Archive`
-    /// reads it — the same contract any mapped reader carries.)
+    /// reads it — the same contract any mapped reader carries, and this
+    /// type's guards cannot replace it: the open-time region check and the
+    /// slice-time span check divide the truncation window (they cannot close
+    /// it), so a shrink landing **during a decode** — the check runs once,
+    /// the codec reads mapped pages for the whole decode — still faults
+    /// (SIGBUS; there is no fault handler). A [`Reader`](ArchiveReader) whose
+    /// decode memo outlives such a rewrite keeps serving its cached snapshot
+    /// (old-but-consistent bytes); the `Archive`'s parse-time metadata is
+    /// likewise a snapshot.
     pub fn from_file(path: &std::path::Path) -> SevenZippyResult<Archive> {
         Self::open_file_bytes(path, None)
     }
@@ -309,7 +317,7 @@ pub struct ArchiveReader<'a> {
     archive: &'a Archive,
     /// Per-Reader decode memo (see [`ArchiveReader::memo_counters`]): one
     /// slot holding the most recent folder decode, keyed by its folder index
-    /// and the route that produced it.
+    /// and the password fingerprint that produced it.
     memo: std::sync::Mutex<Option<MemoSlot>>,
     /// Telemetry: extract calls served from the memo (a slice copy, no
     /// re-decode) vs calls that had to decode their folder.
@@ -324,11 +332,34 @@ pub struct ArchiveReader<'a> {
 /// on the reader's own drop).
 struct MemoSlot {
     folder_idx: usize,
-    /// Whether a password route decoded this folder (plain `extract` and
-    /// `extract_with_password` stay separate: a plain lookup must never
-    /// serve an AES folder's decrypted output).
-    password_route: bool,
+    /// The password fingerprint the slot was decoded with: `None` for the
+    /// plain route, `Some(SHA-256(password))` for a password run. The
+    /// plaintext never lands here. The fingerprint is part of the key —
+    /// a wrong password's digest cannot match, so its call decodes (and the
+    /// AES route rejects it) instead of being served another password's
+    /// decrypted output (the round-3 break D1: the bool route tag let
+    /// `right`-then-`wrong` hand the plaintext over).
+    password: Option<[u8; 32]>,
     output: std::sync::Arc<Vec<u8>>,
+}
+
+/// The decode memo's password fingerprint: a SHA-256 over the bytes for
+/// password runs, `None` for the plain route (the memo key holds no
+/// password text). Same digest family the KDF cache runs in aes_folder.
+#[cfg(feature = "aes")]
+fn memo_password_fingerprint(password: Option<&str>) -> Option<[u8; 32]> {
+    password.map(|password| {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(password.as_bytes());
+        hasher.finalize().into()
+    })
+}
+
+#[cfg(not(feature = "aes"))]
+fn memo_password_fingerprint(password: Option<&str>) -> Option<[u8; 32]> {
+    debug_assert!(password.is_none(), "password routes need the aes feature");
+    None
 }
 
 impl<'a> ArchiveReader<'a> {
@@ -349,7 +380,11 @@ impl<'a> ArchiveReader<'a> {
     /// memo is the per-member-API equivalent. The memo lives with the
     /// reader: it holds at most one folder's output, it is replaced when a
     /// call lands on a different folder, and no Archive keeps a reference.
-    /// See [`memo_counters`](Self::memo_counters) for the telemetry.
+    /// Password runs fingerprint their password into the memo key (a
+    /// SHA-256; the plaintext is never kept), so a wrong password can
+    /// neither hit another password's slot nor be served decrypted bytes —
+    /// it misses, decodes, and the AES route rejects it. See
+    /// [`memo_counters`](Self::memo_counters) for the telemetry.
     ///
     /// # Errors
     ///
@@ -372,13 +407,17 @@ impl<'a> ArchiveReader<'a> {
         // Entries without packed data extract to the empty byte string.
         let slot = self.substream_slot(idx, ms)?;
 
-        self.extract_substream_slot(slot, ms, false, None)
+        self.extract_substream_slot(slot, ms, None)
     }
 
     /// Extract file `idx` from an AES-encrypted archive using the given password.
     ///
     /// For non-encrypted folders, this is identical to [`extract`](Self::extract).
     /// For AES folders, the password is used to derive the decryption key.
+    /// The memo keys password runs by that password's fingerprint: the same
+    /// password string hits the cached folder output, a different one misses
+    /// and is rejected by the decryption itself — never served the cached
+    /// plaintext.
     #[cfg(feature = "aes")]
     pub fn extract_with_password(&self, idx: usize, password: &str) -> SevenZippyResult<Vec<u8>> {
         let file_count = self.archive.file_count();
@@ -394,7 +433,7 @@ impl<'a> ArchiveReader<'a> {
             })?;
 
         let slot = self.substream_slot(idx, ms)?;
-        self.extract_substream_slot(slot, ms, true, Some(password))
+        self.extract_substream_slot(slot, ms, Some(password))
     }
 
     /// The flat sub-stream slot feeding file `idx`; `None` for entries with no
@@ -427,15 +466,18 @@ impl<'a> ArchiveReader<'a> {
     ///
     /// The reader's one-slot memo ([`ArchiveReader::memo_counters`]) short-
     /// circuits the decode when this call lands on the same folder the last
-    /// call decoded (same folder index, same route): the sub-stream is then
-    /// a plain slice copy out of the cached output. A miss decodes the
-    /// folder, keeps the output in the slot (validated bounds first), and
-    /// slices from the copy — which is what the pre-memo code returned.
+    /// call decoded (same folder index, same password fingerprint): the
+    /// sub-stream is then a plain slice copy out of the cached output. A
+    /// miss decodes the folder, keeps the output in the slot (validated
+    /// bounds first), and slices from the copy — which is what the pre-memo
+    /// code returned. The fingerprint is `None` for the plain route and
+    /// `Some(SHA-256(password))` otherwise, so a wrong password can never be
+    /// served the cached plaintext — its digest diffs, the call decodes,
+    /// and the AES route rejects it.
     fn extract_substream_slot(
         &self,
         slot: Option<usize>,
         ms: &container::UnpackedStreams,
-        password_route: bool,
         password: Option<&str>,
     ) -> SevenZippyResult<Vec<u8>> {
         let Some(slot) = slot else {
@@ -447,6 +489,7 @@ impl<'a> ArchiveReader<'a> {
             .checked_add(size)
             .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?
             as usize;
+        let password_fp = memo_password_fingerprint(password);
 
         {
             let memo = self
@@ -454,7 +497,7 @@ impl<'a> ArchiveReader<'a> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(cached) = memo.as_ref() {
-                if cached.folder_idx == folder_idx && cached.password_route == password_route {
+                if cached.folder_idx == folder_idx && cached.password == password_fp {
                     self.memo_hits
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if cached.output.len() < end {
@@ -487,7 +530,7 @@ impl<'a> ArchiveReader<'a> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(MemoSlot {
             folder_idx,
-            password_route,
+            password: password_fp,
             output: std::sync::Arc::clone(&output),
         });
         Ok(output[offset as usize..end].to_vec())
@@ -2499,6 +2542,100 @@ mod tests {
             assert_eq!(pipeline::decode_tap::count_scoped(), before + 1);
             assert_eq!(replayed, first0);
         });
+    }
+
+    // ── The memo's password fingerprint (round-3 break D1) ────────────────
+
+    /// A wrong password must never receive the memo-cached plaintext: the
+    /// slot keys password runs by the password's SHA-256 fingerprint, so
+    /// right-then-wrong misses (unknown fingerprint), decodes, and the AES
+    /// route rejects — while the plain `extract()` route is equally unable
+    /// to hit a password-decoded slot. Reproduces the break report's attack
+    /// (right password, then `WRONG-password`, same reader).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn wrong_password_never_serves_the_memo() {
+        let path = fixture_path("bcj_lzma2_aes.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+        assert_eq!(archive.file_count(), 1);
+
+        let reader = archive.reader();
+        let good = reader
+            .extract_with_password(0, "bcj-chain-2026")
+            .expect("right password extracts");
+        assert_eq!(reader.memo_counters(), (0, 1), "first call decodes");
+
+        let wrong = reader.extract_with_password(0, "WRONG-password");
+        assert!(
+            wrong.is_err(),
+            "a wrong password must never be served the memo's decrypted bytes"
+        );
+        assert_eq!(
+            reader.memo_counters(),
+            (0, 2),
+            "the wrong fingerprint missed (nothing was served), the decode rejected"
+        );
+
+        let again = reader
+            .extract_with_password(0, "bcj-chain-2026")
+            .expect("the right password extracts again");
+        assert_eq!(
+            reader.memo_counters(),
+            (1, 2),
+            "the matching fingerprint hits"
+        );
+        assert_eq!(again, good, "byte-identical to the first decode");
+
+        let plain = reader.extract(0);
+        assert!(
+            plain.is_err(),
+            "a plain route must not hit a password-decoded slot"
+        );
+        assert_eq!(reader.memo_counters(), (1, 3));
+    }
+
+    /// The reverse order: the wrong password first (nothing cached — errors
+    /// are never cached), then the right one decodes normally.
+    #[cfg(feature = "aes")]
+    #[test]
+    fn wrong_first_then_right_decodes_fresh() {
+        let path = fixture_path("bcj_lzma2_aes.7z");
+        let bytes = std::fs::read(&path).unwrap();
+        let archive = Archive::from_vec(bytes).unwrap();
+
+        let reader = archive.reader();
+        assert!(
+            reader.extract_with_password(0, "WRONG-password").is_err(),
+            "the fresh wrong password is rejected"
+        );
+        assert_eq!(
+            reader.memo_counters(),
+            (0, 1),
+            "the error cached nothing — no slot was inserted"
+        );
+        let good = reader
+            .extract_with_password(0, "bcj-chain-2026")
+            .expect("the right password decodes");
+        assert_eq!(
+            reader.memo_counters(),
+            (0, 2),
+            "the right password missed (slot was empty) and decoded"
+        );
+
+        let batch = archive
+            .reader()
+            .extract_all_with_password("bcj-chain-2026")
+            .unwrap();
+        assert_eq!(
+            good.len(),
+            batch[0].1.len(),
+            "same output size as the batch route"
+        );
+        assert_eq!(
+            good, batch[0].1,
+            "byte-identical to the batch route's slice"
+        );
     }
 
     // ── mmap open-time SIGBUS guard ───────────────────────────────────────

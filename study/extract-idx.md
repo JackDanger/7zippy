@@ -146,9 +146,21 @@ per folder by construction.
    | `solid_multi_lzma2.7z` (782 B — one page maps the whole file) | `Coder(Backend("range coder error: ..."))` — clean garbage decode (the one-page mapping keeps page-cache residency; no fault is reachable at this size) | `InvalidArgument("packed stream 0 [0..548] lies beyond the archive file's current 512 bytes (file truncated?)")` |
    | `m2000s.7z` (8.2 MB → 512 B) | **SIGBUS** — `Bus error (core dumped)`, exit 135, `extract` never returns: the O5 window the audit named, reproduced live | `InvalidArgument("packed stream 0 [0..8197386] lies beyond the archive file's current 512 bytes (file truncated?)")`, exit 0 — the fresh-length span check fires before any mapped-page read |
 
-   A truncation landing after the span check but before the codec's page
-   read (a much narrower race) remains the documented mid-read contract on
-   `from_file` — the guard divides it, it cannot close it.
+   A truncation or rewrite landing **during a decode** still faults
+   (SIGBUS): the span check runs once before the decode, and the codec
+   reads mapped pages for the whole decode's duration — the headless
+   break attempt measured `Bus error (core dumped)` on all six runs
+   (truncations 20/100/200 ms into one `extract(2)` and `extract_all`
+   decodes of the 8.2 MB archive, `/tmp/sonnet-out/extract-idx-break.md`
+   D2). There is no fault handler; the guard divides the window from open
+   to the span check and cannot close it — this is `from_file`'s
+   documented mid-read contract, stated as "must not be rewritten while
+   this `Archive` reads it" (the row below receipted the round-3
+   correction after the break: a code fix — owned copies or a SIGBUS
+   handler — would be a wall/memory trade measured on its own slice). A
+   Reader whose decode memo outlives a truncation keeps serving its
+   cached snapshot (old-but-consistent bytes; no staleness re-check, by
+   design).
 3. Committed battery rows (`make ship`, full workspace release battery):
    `truncated_archive_from_file_errors_cleanly` — the committed fixture opens
    as `InvalidArgument`; runtime 31/32/length−1-byte cuts and the empty file
@@ -187,6 +199,11 @@ vendor 7zz on PATH, layer7's informational walls skipped per the standing
 rule) — **"✓ ship ready"**. The battery is green; nothing skipped or
 weakened for this slice.
 
+Round-2 (the fingerprint fix branch, 2026-12-12): the same gate re-run —
+fmt + clippy `-D` clean, release battery **289 passed / 0 failed**
+(583.26 s; the two D8 regression tests included), oracle-check 289/0 →
+**"✓ ship ready"** (`/tmp/aud3/run/ship-d2.log`).
+
 Probe sources and raw run files stay in /tmp/aud3 (probe sources, runset
 scripts, per-row files); the receipt quotes their paths per row.
 
@@ -221,3 +238,27 @@ sets under `flock /tmp/jz-fleet/bench.lock`, `taskset -c 0,1`):
 code on current main today (D-row runs: 2026-12-12, raw files
 `/tmp/aud3/run/{disproof-log.txt,perf-d1.txt,timev-d*.txt,battery-d.log}`).
 No follow-up PR needed.
+
+## Disproof round 2 — fixes after the headless break attempt (2026-12-12)
+
+The headless Sonnet break report (`/tmp/sonnet-out/extract-idx-break.md`,
+tested at a later main) **dishonored two claims and verified the rest**:
+D1 (memo password identity) broke — right-then-`WRONG-password` through one
+reader served the memo's decrypted bytes to the wrong password (the bool
+route tag held no password identity); D2 broke as a **wording defect** —
+this receipt had claimed truncation-during-a-decode as "a much narrower
+race", and the break's measurements (all six truncations during decodes →
+`Bus error`) show the race is the whole decode. D3-D6 survived, D5 got the
+snapshot note. Both are fixed in this slice; the D-ledger rows:
+
+| D | fix | attack that verifies it | verdict |
+|---|---|---|---|
+| D8 | **D1 fixed** (`src/read.rs`): `MemoSlot.password_route: bool` → `password: Option<[u8;32]>` — a SHA-256 fingerprint of the password (the same digest family the KDF cache runs in `aes_folder.rs`; the plaintext never lands in the slot), folded into the hit test `cached.password == password_fp` and the insert. Committed regression tests: `wrong_password_never_serves_the_memo` (right → wrong → right, counters `(0,1) → (0,2) Err → (1,2) Ok`, plus the plain-route non-hit) and `wrong_first_then_right_decodes_fresh` (wrong first caches nothing `(0,1) Err`, the right password decodes `(0,2)` and lands byte-identical to the batch route's slice). | the break's own attack re-run against the fixed tree: `probe d1 corpora/fixtures/archives/bcj_lzma2_aes.7z` (flock + taskset) → `good: Ok(len 51200)`, `wrong-after-good: Err(...)`, `wrong-fresh: Err(...)`, `good-again: Ok(len 51200) matches: true`, `counters: (1, 2)` — the wrong password is rejected, symmetric with a fresh reader, and the right one still hits (raw `/tmp/aud3/run/d8-attack.txt`) | **SURVIVED** — the bypass is closed; the two committed tests pin it in the battery |
+| D9 | **D2 corrected the honest way (reword, no code change)**: the receipt's row-2 closing paragraph and `from_file`'s docs now state the contract **at its true width**: a truncation or rewrite landing during a decode still faults (SIGBUS, no handler); the guard divides the window from open to the span check only; a memo reader outlives a rewrite with old-but-consistent snapshot bytes. | the break's truncation-during-decode runs (6/6 Bus error at 20/100/200 ms) are the measured evidence the reworded statements now describe correctly; no further code attack — the claim changed to match the measured behavior | **SURVIVED** — the receipt no longer overstates; the SIGBUS guard's *clean-error* claims (truncation before open / before the span check) are unchanged and remain verified (D3/D5/D6 in round 1) |
+
+Wall/memory: the fingerprint cost rides the password path only (one
+SHA-256 over a short string per password call — the same class the KDF
+cache already pays); the plain 400-call memo set re-ran 0.285 / 0.283 /
+0.284 s (hits=398 misses=1, bytes 6,537,216) — inside the receipt's
+0.282–0.352 s row band (`/tmp/aud3/run/d8-attack.txt`; taskset). Gates:
+the ship run on this branch is in the Gates section.
