@@ -1,8 +1,8 @@
 ---
 project: 7zippy
 status: in-progress
-status_description: "Fix round complete: four slice PRs merged (lazippy raw-decode tie band, ppmd zeros/seq ours-under, container-chunk fan-out NO-GO receipted, CBC-encrypt tie band via HotCbc256); round-2 Claude-audit rows land on main (extract-idx per-Reader memo + mmap SIGBUS guard, study/extract-idx.md); v28 codec battery is the standing receipt; LANE_AGREEMENT.md is the lane reconciliation table."
-last_updated: 2026-12-09
+status_description: "Encode campaign slices 1-2 landed (lazippy#39 f1da0d0 + #40 54775bc5): priced-tier per-segment attribution with instrument artifacts corrected — walker at cross-engine parity (no lever), corrected walls mixed 2.49x / text 1.18x / fp 1.28x, remaining segments P2a price-table maintenance 14.9/20.3% vs C ~2% + mixed init amortization 23.5 ns/B (probes H4/H5, jz-enc3 running). Completion-disproof protocol standing across the fleet (CLAUDE.md 2026-12-12); extract-idx disproof 7/7 on post-merge main."
+last_updated: 2026-12-12
 last_updated_by:
   - human:termag
 wiki_schema_version: 1
