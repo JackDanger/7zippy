@@ -47,15 +47,19 @@ sleep 0.2
 tmux send-keys -t "$T" Enter   # KEY NAME — never inside -l
 sleep 2
 
-# Flush: on a kimi pane, if the message is visible (queued state above the
-# composer), a second C-s is what the harness honors as immediate-steer.
+# Flush: on a kimi pane, if the message is visible (typed in the composer or
+# queued above it), flush state-dependently — C-s drains a queued steer
+# mid-turn; plain Enter submits a draft sitting in an IDLE composer.
 if [[ $NOCS -eq 0 ]] && gesture | grep -qF -- "$FP"; then
-  tmux send-keys -t "$T" C-s
+  if working; then tmux send-keys -t "$T" C-s; else tmux send-keys -t "$T" Enter; fi
   sleep 3
 fi
 
 consumed=0
 if [[ $NOCS -eq 0 ]]; then CTX0=$(baseline_ctx || true); fi
+# Flush rule is state-dependent: C-s drains a queued steer mid-turn;
+# plain Enter submits a draft sitting in an IDLE composer (the idle-agent
+# case — jz-idx showed C-s flushes are a no-op there).
 for _ in 1 2 3 4; do
   if working; then consumed=1; break; fi
   if [[ $NOCS -eq 1 ]]; then
@@ -70,12 +74,11 @@ for _ in 1 2 3 4; do
   else
     # kimi pane: context movement is the reliable signal
     CTX=$(baseline_ctx || true)
-    CTX0=${CTX0:-}
     if [[ -n "$CTX" && -n "$CTX0" && "$CTX" != "$CTX0" ]]; then consumed=1; break; fi
     if working; then consumed=1; break; fi
     # fingerprint gone entirely (composer + queue cleared) = consumed
     gesture | grep -qF -- "$FP" || { consumed=1; break; }
-    tmux send-keys -t "$T" C-s   # flush again and re-check
+    if working; then tmux send-keys -t "$T" C-s; else tmux send-keys -t "$T" Enter; fi
   fi
   sleep 2
 done
