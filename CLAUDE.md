@@ -93,3 +93,44 @@ If you're implementing a new coder:
 - [ ] Oracle round-trip test passing (compress with `7zz`, decompress with our code, assert equal; then vice versa)
 - [ ] Integration test added to `src/tests/layer3_per_coder.rs` or `layer4_pipeline.rs`
 - [ ] STATUS.md row promoted from ⬜ to ✅
+
+## Encode-Campaign Discipline (standing rule, 2026-12-12)
+
+Every encoding-optimization slice — any agent or session driving a compressor
+toward the standing encode walls — follows this without exception:
+
+1. **No judgment call survives unmeasured.** Every assumption an agent makes
+   (which phase is slow, which hash chain length matters, whether a branch
+   predicts) must be followed by a measurement that confirms or refutes it.
+   The campaign receipt carries an **assumption ledger**: claim → measuring
+   command → confirmed/refuted.
+2. **Segment timing, not wall timing.** Overall ms is the scoreboard, not the
+   diagnosis. The decode/encode engine is split into phases (match finder,
+   price-table maintenance, range coding, dictionary copy, header/emit) and
+   each phase is timed separately via `perf record`/`perf stat` windows or
+   in-engine counters gate behind an attribution feature.
+3. **The competitor is profiled the same way.** The strongest third-party
+   implementation is bound via FFI (the vendored C SDK already behind
+   `ffi-anchor`) and profiled through the identical harness, same inputs,
+   same pinning — so per-segment cycle attribution is apples-to-apples, not
+   guessed from paper.
+4. **Wall wins are byte-gated.** Any landed improvement must keep output
+   byte-identical at the standing settings (settings changes are separate
+   receipted rows), and the standing census/lane walls must hold within
+   noise (med-of-5, fleet lock, two windows, when contested).
+
+## Completion-Disproof Protocol (standing rule, 2026-12-12)
+
+No agent — encode campaign, memory campaign, container, sibling audit, or
+otherwise — reports a slice done until it has tried to disprove its own
+done-claim, with commands:
+
+1. Attack every load-bearing row of the receipt as if a rival agent had
+   written it: re-derive at least one number by re-parsing the raw log,
+   re-run one gate independently (battery, byte-identity, oracle), and check
+   successor commits for changes to any path the claim depends on.
+2. Append disproof rows to the receipt: claim → attack command →
+   survived/refuted. A refuted row means follow-up commits (same PR or a
+   follow-up PR) and a fresh pass — never a narrative hand-wave.
+3. Only after every D-row survives may the agent state completion in chat;
+   the statement then quotes the surviving D-rows.
