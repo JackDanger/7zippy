@@ -76,3 +76,4 @@ sit at 56,163/56,165/56,168 (XOR 0x55 in-test).
 300,000 (`-m0=lzma:d=1m -ms=on`), pack [32, 151,685). The C2-LZMA1 class:
 every in-tail flip refuses through the streamed LZMA1 frame walk (160
 byte-stride sweep, zero rc divergences vs 7zz).
+| `r13_lzma1_solid.7z` | the round-9 hunt lane's pristine LZMA1-solid baseline (`/tmp/hunt/r9/a6.7z`; solid `LZMA:20` 1 MB-dict folder over the `src/p0.bin`..`src/p5.bin` members, pack = 646,364 B; sha256 `945407d3…`); pack==clean vs 7zz at the banking time and re-verified every round on this base | — | round-13 E2 close: the tail-zone fork rows are runtime-crafted from THIS base (`extract-idx.md` D61): flip archive byte 646,211 XOR=0x55 ⇒ delivered `src/p5.bin` = **4,932 B** (the reference's write line), flip 646,150 ⇒ **4,938 B**; pristine ⇒ p5 = 5,000 B; probe parity pinned in `src/tests/layer8_shapes.rs` (`r13_lzma1_solid_*`) |

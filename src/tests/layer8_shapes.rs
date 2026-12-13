@@ -374,3 +374,96 @@ fn we_read_seven_zips_solid_aes_chain_archive() {
         "wrong password must fail cleanly"
     );
 }
+
+// ── round-13 E2 close: the solid-LZMA1 tail-zone fork rows (receipt D61) ─────
+//
+// `r13_lzma1_solid.7z` = the round-9 hunt lane's pristine LZMA1-solid
+// baseline (provenance in `corpora/fixtures/archives/README.md`). The
+// tail-zone fork symbols are runtime-crafted flips on this base: at the
+// flip the reference decoder's `TryDummy` projection refuses at the pack
+// end (the `DUMMY_INPUT_EOF` boundary) while the pre-round-13 engine
+// accepted and over-delivered. These rows pin the delivery to the
+// reference's write line (the round-10 streamed salvage's flush-all
+// semantics afterwards — no extract-layer change).
+
+fn delivered_p5(offset: usize, xor: u8) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpora/fixtures/archives/r13_lzma1_solid.7z");
+    let mut bytes = std::fs::read(&path).expect("committed r13_lzma1_solid.7z must be present");
+    if offset > 0 {
+        bytes[offset] ^= xor;
+    }
+    let archive = crate::Archive::parse(&bytes).expect("fixture parses");
+    let reader = archive.reader();
+    // p5 = the solid folder's sixth (last) member.
+    let file_count = archive.file_count();
+    let idx = (0..file_count)
+        .find(|i| {
+            archive
+                .header()
+                .files
+                .get(*i)
+                .map(|f| f.name.ends_with("p5.bin"))
+                .unwrap_or(false)
+        })
+        .expect("the fixture carries src/p5.bin");
+    let (_result, delivered) = reader.extract_delivered(idx);
+    delivered
+}
+
+/// The committed solid-LZMA1 baseline decodes pristine: p5 lands complete
+/// (5,000 B) — its legit tail normalizations never cross the packed end.
+#[test]
+fn r13_lzma1_solid_baseline_unpacks_complete() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpora/fixtures/archives/r13_lzma1_solid.7z");
+    let bytes = std::fs::read(&path).expect("committed r13_lzma1_solid.7z must be present");
+    let archive = crate::Archive::parse(&bytes).expect("fixture parses");
+    let file_count = archive.file_count();
+    let idx = (0..file_count)
+        .find(|i| {
+            archive
+                .header()
+                .files
+                .get(*i)
+                .map(|f| f.name.ends_with("p5.bin"))
+                .unwrap_or(false)
+        })
+        .expect("the fixture carries src/p5.bin");
+    let (result, delivered) = archive.reader().extract_delivered(idx);
+    // The pristine decode lands its member whole through the successful
+    // path; the delivered-prefix companion stays empty on the success.
+    assert!(
+        delivered.is_empty(),
+        "a clean decode must not need the delivered-prefix route"
+    );
+    assert_eq!(
+        result.expect("the pristine tail decodes").len(),
+        5_000,
+        "the pristine solid LZMA1 tail must land its last member"
+    );
+}
+
+/// The fork row @646,211 (XOR=0x55): the reference's `TryDummy` refuses the
+/// boundary's fork symbol at the pack end; our tail-zone projection must
+/// too, so the delivered p5 = the reference's write line (4,932 B — the
+/// round-13 pre-fix engine over-delivered 4,947).
+#[test]
+fn r13_lzma1_solid_fork_646211_delivers_reference_line() {
+    assert_eq!(
+        delivered_p5(646_211, 0x55).len(),
+        4_932,
+        "the fork symbol's unverified write must not reach p5"
+    );
+}
+
+/// The E3 flagship row @646,150 (XOR=0x55): the post-symbol normalize-edge
+/// stop stays — delivered p5 = 4,938 B (the round-12 landed 4,938 == 7zz).
+#[test]
+fn r13_lzma1_solid_fork_646150_delivers_reference_line() {
+    assert_eq!(
+        delivered_p5(646_150, 0x55).len(),
+        4_938,
+        "the 646,150 fork must keep its round-12 parity line"
+    );
+}
