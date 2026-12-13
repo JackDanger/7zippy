@@ -6,8 +6,6 @@
 //! at the census distance (the lane's archives are `-m0=delta:4 -m1=lzma2`,
 //! so distance 4):
 //!
-//! - `to_vec` — one full-stream memory copy, the hop
-//!   `deltazippy::decode` folds into itself
 //! - `walk_before` — `deltazippy::decode` = that copy + the transform, the
 //!   shape the round-9 census measured the lane through
 //! - `walk_after` — `deltazippy::decode_in_place` on the buffer the patched
@@ -59,7 +57,6 @@ mod seg {
         // Pre-packing runs once; the in-place arms alternate two pre-packed
         // slots so no refresh copy rides any timed arm.
         let mut slot = 0usize;
-        let mut cnt = 0usize;
         let mut hops = [deltazippy::encode(&src, d), deltazippy::encode(&src, d)];
         let packed_still = hops[0].clone(); // never mutated; feeds walk_before
 
@@ -80,22 +77,6 @@ mod seg {
                 deltazippy::decode_in_place(hop, d);
                 black_box(&*hop);
                 slot ^= 1;
-            })
-        });
-        group.bench_function(format!("{tag}/to_vec"), |b| {
-            b.iter(|| {
-                let mut out = black_box(&packed_still).to_vec();
-                // The copy's destination IS the work; a sum read keeps the
-                // clone from being elided (a read-only black_box left this
-                // arm at allocation-free no-op times).
-                let mut sum = 0u8;
-                for &b in out.iter() {
-                    sum ^= b;
-                }
-                let cell = cnt % out.len().max(1);
-                out[cell] = sum;
-                black_box(&out);
-                cnt = cnt.wrapping_add(1);
             })
         });
         group.bench_function(format!("{tag}/scalar_ref"), |b| {
