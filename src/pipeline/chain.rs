@@ -442,8 +442,18 @@ impl Coder for ChainCoder {
     /// stream, then the head filter inverts it. BCJ/Delta filters are
     /// length-preserving, so the LZMA2 stage's output size is the folder's
     /// own unpacked size.
+    ///
+    /// The delta head transforms LZMA2's own output buffer in place
+    /// (`deltazippy::decode_in_place`) — the whole-file hop carries no
+    /// full-stream copy beyond the LZMA2 stage's one allocation.
     fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
         let filtered = self.lzma2.decode(packed, unpacked_size)?;
+        #[cfg(feature = "delta")]
+        if let PreStage::Delta(distance) = self.pre {
+            let mut filtered = filtered;
+            deltazippy::decode_in_place(&mut filtered, distance);
+            return Ok(filtered);
+        }
         Ok(self.pre.apply_decode(&filtered, 0))
     }
 

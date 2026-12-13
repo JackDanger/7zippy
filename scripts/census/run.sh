@@ -84,6 +84,23 @@ MAX_MB="${CENSUS_MAX_MB:-64}"
 LEVELS="${CENSUS_LEVELS:-5}"
 REPEAT="${CENSUS_REPEAT:-1}"
 CODECS="${CENSUS_CODECS:-lzma2}"
+
+# Validate the lane names up front: an unknown codec used to land a clean
+# FAIL row per member plus a receipt Failure section entry (60 rows when the
+# xz lane name slipped into the list — round-9's receipt). Warn once, drop.
+# Supported lanes: the main-table lzma2 + both writers' grammars + the
+# decode-only riders. Streaming containers like .xz are NOT 7z coder lanes —
+# the external-format speed is the sibling crate's own benchmark.
+for c in $CODECS; do
+  case "$c" in
+    lzma2|lzma|ppmd|bzip2|deflate|deflate64|chain_arm|chain_bcj|chain_delta|aes_lzma2|delta|bcj_x86) ;;
+    *)
+      echo "  [skip] CENSUS_CODECS entry [$c] is not a 7z coder lane — nothing like it in -m grammar; dropped"
+      CODECS=$(echo " $CODECS " | tr ' ' '\n' | grep -vx "$c" | tr '\n' ' ' | sed 's/^ //;s/ $//')
+      ;;
+  esac
+done
+[ -n "$CODECS" ] || CODECS=lzma2
 LARGE_MB="${CENSUS_LARGE_MB:-0}"
 CHAIN_MULTI="${CENSUS_CHAIN_MULTI:-0}"
 Z7ZIPPY="${Z7ZIPPY:-$REPO/target/release/7zippy}"
@@ -237,8 +254,15 @@ collect() {
 #   lzma       ours -mlzma:1m (lc=3/lp=0/pb=2, dict 1 MiB)  ↔ -m0=lzma -md=1m
 #   ppmd       ours -mppmd (order 6, mem 16 MiB)            ↔ -m0=ppmd:mem=16m:o=6
 #   bzip2      ours -mbzip2 (level 6 = 600k block)          ↔ -m0=bzip2 -md=600k
-#   deflate    ours -mdeflate (fixed level 6, DEFLATE_LEVEL in
-#              src/pipeline/deflate.rs)                     ↔ -m0=deflate -mx=6 (pinned)
+#   deflate    ours -mdeflate (level 12, DEFLATE_LEVEL in
+#              src/pipeline/deflate.rs)                     ↔ -m0=deflate -mx=9 (pinned).
+#              The 2026-12-12 matched-settings audit re-measured the old
+#              6↔6 pin as an unfair pair: 7zz 23.01's deflate ladder
+#              saturates at -mx=5 (-mx=5..9 outputs sit in a 0.1% band)
+#              and its "6" is heavier than gzippy's 6 (round-9 read
+#              ratio 1.032 at encode 0.17). Pinned at both engines'
+#              strongest honest spec (-mx=9 ↔ ours 12): the measured row
+#              is ratio 1.001 at encode 0.18x, decode unchanged.
 #   deflate64  ours -mdeflate64                             ↔ -m0=deflate64
 #   delta      decode-only: -m0=delta:4 -m1=lzma2 (no CLI chain-encode route; -md is
 #              E_INVALIDARG on 7-Zip 25.x for filter-chain writes, so 7zz's level
@@ -285,7 +309,7 @@ codec_7zz_args() {   # $1 codec, $2 level
         lzma)      printf '%s' "-m0=lzma -md=$DICT -mmt=1 -mx=$2" ;;
         ppmd)      printf '%s' "-m0=ppmd:mem=16m:o=6 -mmt=1 -mx=$2" ;;
         bzip2)     printf '%s' "-m0=bzip2 -md=600k -mmt=1 -mx=$2" ;;
-        deflate)   printf '%s' "-m0=deflate -mx=6 -mmt=1" ;;          # level pinned to ours' fixed 6
+        deflate)   printf '%s' "-m0=deflate -mx=9 -mmt=1" ;;          # pinned to 7zz's own strongest honest deflate (the 2026-12-12 matched-settings audit)
         deflate64) printf '%s' "-m0=deflate64 -mmt=1 -mx=$2" ;;
         delta)     printf '%s' "-m0=delta:4 -m1=lzma2 -mmt=1 -mx=$2" ;;
         bcj_x86)   printf '%s' "-m0=bcj -m1=lzma2 -mmt=1 -mx=$2" ;;
@@ -301,10 +325,13 @@ codec_7zz_args() {   # $1 codec, $2 level
 # name gets the same treatment: both engines Err, receipt keeps going).
 run_codec_cell() {   # $1 codec, $2 mem, $3 src, $4 level
     local codec=$1 mem=$2 src=$3 level=$4
-    # Rows carry the level actually applied: the deflate lane pins 7zz to
-    # -mx=6 (ours' fixed DEFLATE_LEVEL) regardless of the sweep's level.
+    # Rows carry the level 7zz actually ran: the deflate lane pins 7zz to
+    # -mx=9 (its own strongest honest deflate — the 2026-12-12 matched-
+    # settings audit) regardless of the sweep's level; ours rides the
+    # wrapper's DEFLATE_LEVEL=12 (see src/pipeline/deflate.rs for the pair's
+    # measured row: ratio 1.001, encode 0.18).
     local lvl=$level
-    [ "$codec" = "deflate" ] && lvl=6
+    [ "$codec" = "deflate" ] && lvl=9
     local arc7="$WORK/i-$codec.7z" arcu="$WORK/u-$codec.7z"
     local arc_own="$arc7"
     local t st st2 s7 sus verdict xc

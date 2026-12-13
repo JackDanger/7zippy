@@ -29,10 +29,13 @@ crc32fast = "1"
 # Codec sub-crates (feature-gated).
 lazippy    = { version = "0.0.1", path = "../lazippy",    optional = true }
 pippyzippy = { version = "0.0.1", path = "../pippyzippy", optional = true }
-# The engine-streaming PR (JackDanger/bzippy2 engine-streaming) carries the
+# The decode-parity landing (bzippy2 #7, merged: pipelined streaming
+# decode; census decode 0.719 / x 0.670, receipt rows in bzippy2
+# study/bz2-decode-parity.md) moves the pin onto bzippy2 main. The
+# engine-streaming PR (bzippy2#5) went to main first.
 # additive decode_streaming API this route consumes; on its merge this
 # returns to the sibling path dep.
-bzippy2    = { version = "0.0.1", git = "https://github.com/JackDanger/bzippy2.git", branch = "engine-streaming", optional = true }
+bzippy2    = { version = "0.0.1", git = "https://github.com/JackDanger/bzippy2.git", branch = "main", optional = true }
 # BCJ filters via jumpzippy sub-crate (wraps lzma-rust2 BCJ backend in Phase 1).
 jumpzippy   = { version = "0.0.1", path = "../jumpzippy",  optional = true }
 # lazippier was renamed to xzippy upstream (2026-05-18, JackDanger/lazippier →
@@ -63,7 +66,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 default = ["lzma", "lzma2", "deflate", "deflate64", "bzip2", "delta", "ppmd", "bcj", "bcj2", "aes"]
 lzma      = ["dep:lazippy"]
 deflate   = ["dep:gzippy"]
-deflate64 = ["dep:gzippy"]     # encode + decode via gzippy 0.8
+deflate64 = ["dep:gzippy"]     # encode + decode via gzippy 1.1
 bzip2     = ["dep:bzippy2"]
 delta     = ["dep:deltazippy"]  # Delta filter via deltazippy sub-crate
 ppmd      = ["dep:pippyzippy"]
@@ -88,4 +91,8 @@ harness = false
 
 [[bench]]
 name = "container_parse"
+harness = false
+
+[[bench]]
+name = "delta_decode_seg"
 harness = false
