@@ -143,6 +143,32 @@ conditions. Clean rows dropped; no clean-gap rows shipped.
 | D6 | round-9's receipt 1.26 is this branch's standing number | fresh re-anchor at 5303b5 (0.891 by `report.py` AND by handwritten re-parse) | **REFUTED for the current main** — recorded above; the gate ≤1.05 is against the current state, with the round-9 pairing retained as the gap's history |
 | D7 | to_vec-heavy hop claims ride a broken bench | the `to_vec` arm cut after its reads collapsed to allocation-free times | **SURVIVED** as cut, with the copy share measured by the arm-delta pair instead |
 
+## Re-branch re-green (post-rebase rows, 2026-12-13)
+
+main moved under the PR (#142 lane-list guard, #143 round-10 landing, #144
+deflate pin, #145 round-10 re-break bank); the branch rebased cleanly onto
+`71fba65` (the STATUS bullet conflict resolved both-sides; the four touched
+pipeline files were untouched by main's round-10 — `git diff origin/main
+perf/delta-hop` on the delta paths is exactly this PR's patch).
+
+- Gates re-run: `cargo fmt --check` ok, `cargo clippy --all-targets -- -D
+  warnings` clean, workspace battery **333 passed / 0 failed** (7zz oracle
+  rows live on `/usr/local/bin/7zz`).
+- The isolated census lane re-run at the mission's env from the rebased
+  tree — `CENSUS_THREADS=4 CENSUS_OUT=/tmp/7zippy-dzr5b CENSUS_REPEAT=5
+  CENSUS_CODECS='delta' scripts/census/run.sh` (window open load 4.8→
+  close 9.1, sibling `lazippier 4aec402(d3)` — its round-10+ working tree
+  moved again under the fleet; noted in env.json):
+  **0.955 geomean ours/best-7zz** (≤ 1.05 gate; 30/30 rows, `exact` 60/60
+  ok, cross 30/30 ok, 0 FAIL rows). The 0.886 → 0.955 steps ride the box
+  standing at load 8–11 vs last window's 5.8–11.8 (both med-of-5, shared
+  fleet box) and the delta hop's own wall is unchanged by the rebase (the
+  patch text is byte-identical; see the paired A/B, 0.898, for the
+  load-immune paired reading).
+- CI: the pre-rebase force-push event dispatched no workflow runs (the
+  fleet's stale pre-flag note); the re-trigger rides the branch re-push
+  with an empty `ci: re-trigger` commit.
+
 ## Gates
 
 - `cargo test --workspace --release` with `vendor/bin` on `PATH`: battery
