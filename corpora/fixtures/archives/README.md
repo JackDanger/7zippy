@@ -64,3 +64,15 @@ it, so only the archive layer's decode-complete CRC gate refuses garbage
 (`read.rs verify_substream_crcs`()); the payload is a deterministic
 arithmetic pattern (byte-exact regen, no source corpus needed), and the
 header CRC (`7FCF95D7`) makes the gate live.
+
+`r10_l2a.7z` (56,400 B): the round-10 LZMA2 solid craft
+(`craft_round10_fixtures.py`, deterministic payloads): 4 members
+(m0 30,000 / m1 25,000 / m2 40,000 / m3 20,000) in ONE LZMA2 chunk — pack
+[32, 56,169), 7zz `-m0=lzma2:d=16k -mx5 -ms=on`. The C1/C2 flip world: m3's
+stream occupies the last 20,000 unpacked bytes; the trailing-fold rows
+sit at 56,163/56,165/56,168 (XOR 0x55 in-test).
+
+`r10_lza.7z` (151,886 B): the round-10 LZMA1 solid craft: p0 70,000 + p1
+300,000 (`-m0=lzma:d=1m -ms=on`), pack [32, 151,685). The C2-LZMA1 class:
+every in-tail flip refuses through the streamed LZMA1 frame walk (160
+byte-stride sweep, zero rc divergences vs 7zz).
