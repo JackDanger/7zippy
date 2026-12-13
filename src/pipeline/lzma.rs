@@ -116,6 +116,17 @@ pub(crate) fn decode_lzma1_fragments(
     unpack_size: u64,
     fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
 ) -> SevenZippyResult<usize> {
+    // The props-over-224 refusal (round-15 H2): 7zz's own LZMA1 decoder
+    // raises `SZ_ERROR_UNSUPPORTED` on an unrepresentable props byte and
+    // the CLI prints the `Unsupported Method : <name>` class on `x`/`t`.
+    // Land ours at the same construction site, before the decode path —
+    // the error type decodes to 7zz's wording (the CRC-FAILED tail never
+    // appears on these refusal-only rows) while rc stays ours=1.
+    if let Some(b) = props.first() {
+        if u32::from(*b) > (4 * 5 + 4) * 9 + 8 {
+            return Err(SevenZippyError::unsupported_method(MethodId::lzma().0));
+        }
+    }
     struct Fan<'f> {
         fragment: &'f mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
         pos: u64,
@@ -147,13 +158,16 @@ pub(crate) fn decode_lzma1_fragments(
         abort: None,
     };
     let props_byte = props.first().copied().unwrap_or(0);
-    let dict_len = props
+    // The LZMA1 dict-size normalization (round-15 H1): the raw field goes
+    // through lazippier's `lzma1_window_size` verbatim — the reference
+    // clamp (the 4096 floor; `0` = the Data Error refusal) lives there so
+    // both the flat and the streamed walks share the semantics.
+    let raw_dict = props
         .get(1..5)
-        .and_then(|d| {
-            let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
-            (raw > 0 && raw <= (1 << 30)).then_some(raw)
-        })
-        .unwrap_or(1 << 24);
+        .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+        .unwrap_or(0);
+    let dict_len = lazippier::decode::lzma1_window_size(raw_dict)
+        .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
     let res = lazippier::decode::decode_lzma1_streaming(
         packed,
         props_byte,

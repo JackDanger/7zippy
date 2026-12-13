@@ -1286,6 +1286,28 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let crc_start = debug.then(Instant::now);
     let (report, failed, decode_result) = run_test_probe_report(archive, password)?;
     let crc_t = crc_start.map(|t| t.elapsed());
+    // The props-refusal class (round-15 H2): a decode error raised before
+    // any member bytes decoded (the Unsupported Method family — 7zz's
+    // `SZ_ERROR_UNSUPPORTED` class) refuses per member at the method
+    // surface: the report drops the CRC-FAILED lines riding empty digest
+    // targets and carries 7zz's `Unsupported Method : <name>` rows (no
+    // CRC count tail — the run decoded nothing).
+    if decode_result
+        .as_ref()
+        .err()
+        .is_some_and(|e| matches!(e, SevenZippyError::UnsupportedMethod { .. }))
+    {
+        for file in a.header().files.iter() {
+            if file.is_dir {
+                continue;
+            }
+            println!("Unsupported Method : {}", file.name.as_str());
+        }
+        return Err(decode_result
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unsupported method".to_string()));
+    }
     for line in &report {
         println!("{line}");
     }
@@ -1313,7 +1335,17 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
         println!("\nEverything is Ok ({} file(s)).", a.file_count());
         return Ok(ExitCode::SUCCESS);
     }
-    if failed > 0 {
+    // The props-refusal class (round-15 H2): a decode error raised before
+    // any member bytes decoded (the Unsupported Method family — 7zz's
+    // `SZ_ERROR_UNSUPPORTED` class) is 7zz's per-member refusal: the run
+    // has no CRC results to report (nothing decoded), so the CRC-FAILED
+    // lines riding empty digest targets must not print. The report's
+    // Ok-lines (the no-digest members) still show.
+    let refusal_only = decode_err.as_ref().is_some_and(|e| {
+        matches!(e, SevenZippyError::UnsupportedMethod { .. })
+            && failed == report.iter().filter(|l| l.contains("CRC FAILED")).count()
+    });
+    if failed > 0 && !refusal_only {
         println!(
             "\n{failed} of {} file(s) failed CRC verification.",
             a.file_count()
