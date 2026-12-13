@@ -92,3 +92,7 @@ harness = false
 [[bench]]
 name = "container_parse"
 harness = false
+
+[[bench]]
+name = "delta_decode_seg"
+harness = false

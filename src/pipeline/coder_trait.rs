@@ -13,8 +13,19 @@ pub trait Coder: Send + Sync {
     /// output size (for sanity-checking and pre-allocation).
     fn decode(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>>;
 
+    /// Decode a borrowed packed slice — the container's bytes
+    /// (`eval_coder`'s packed-stream input). The default is exactly
+    /// [`Coder::decode`]; the walk calls it *without* first copying the
+    /// container's slice into an owned `Vec` (`decode_owned`'s shape), a
+    /// copy a compressor cannot reuse — its input size is not its output
+    /// size. In-place filters fed by a packed stream still take that copy,
+    /// now inside [`Coder::decode`].
+    fn decode_slice(&self, packed: &[u8], unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        self.decode(packed, unpacked_size)
+    }
+
     /// Decode an owned input buffer. Filters that transform in place
-    /// (BCJ) override this to reuse `packed` as the output and skip the
+    /// (BCJ, Copy) override this to reuse `packed` as the output and skip the
     /// full-stream copy `decode(&[u8]) -> Vec` forces; every other coder
     /// keeps the default, which is exactly `decode`.
     fn decode_owned(&self, packed: Vec<u8>, unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
