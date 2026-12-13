@@ -33,7 +33,7 @@ mod swap;
 
 pub use coder_trait::Coder;
 pub use copy::CopyCoder;
-pub use dispatch::{coder_for, coder_for_method};
+pub use dispatch::{coder_for, coder_for_method, dispatch_props_are_foreign};
 pub use swap::SwapCoder;
 
 use crate::container::crc::crc32;

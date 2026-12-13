@@ -1136,6 +1136,25 @@ fn cmd_extract(
             write_extracted_file(&dest, &pairs[i].1)?;
         }
         if decode_err.is_none() {
+            // The zero-length slot class (round-18 B5): a member whose
+            // sub-stream exists but carries 0 bytes (the BCJ2 empty member
+            // the builder writes) still lands on disk as a 0-byte file —
+            // 7zz's own extract creates it, and the streamed fd pool
+            // opens destinations lazily at their first write, which never
+            // comes for a zero span.
+            if targets_route {
+                let slots = a
+                    .header()
+                    .file_substream_slots()
+                    .map_err(|e| e.to_string())?;
+                let ms = a.header().main_streams.as_ref();
+                if let Some(Some(slot)) = slots.get(i) {
+                    let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
+                    if zero {
+                        write_extracted_file(&dest, b"")?;
+                    }
+                }
+            }
             println!("  + {stored} -> {}", dest.display());
             written += 1;
         }

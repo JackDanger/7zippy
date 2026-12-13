@@ -1,62 +1,55 @@
-//! BCJ2 multi-coder folder decoder.
+//! BCJ2 folder graph decoder.
 //!
-//! Two measured layouts ride this route (the round-17 K3 measurement —
-//! `7zz a -ms=off -mf=BCJ2` archives of varying member counts and solid
-//! settings, 7zz 23.01 + 25.01):
+//! One BCJ2 coder (`[0x03,0x03,0x01,0x1B]`, 4 in / 1 out) resolves four
+//! input streams into the original byte stream. The reference also writes
+//! EXOTIC shapes round-18 measured — a DOUBLED BCJ2 (BCJ2 feeding BCJ2, the
+//! `7zz a -mf=BCJ2 -m0=BCJ2 -m1=LZMA:d=1m -m2=LZMA:d=1m -m3=LZMA:d=1m`
+//! configs, 7 coders / 7 packs) — so the route resolves the folder's bond
+//! graph recursively: every BCJ2 coder resolves its four inputs (bonded
+//! feeder coders decode their own pack first; the rest take pack slices)
+//! and the chain output is BCJ2's slot order [main, call, jump, rc]
+//! (= the round-17 K3 slot semantics).
+//!
+//! Two measured layouts ride the same walk:
 //!
 //! ```text
-//! 7zz's CLI topology (every `-mf=BCJ2` archive on disk):
-//!   coder 0: LZMA  (1 in, 1 out)  — one branch stream
-//!   coder 1: LZMA  (1 in, 1 out)  — the other branch stream
-//!   coder 2: LZMA2 (1 in, 1 out)  — the main stream
-//!   coder 3: BCJ2  (4 in, 1 out)  — reassembles the four streams
-//!
-//!   bonds: BCJ2's in slots 3/4/5 are fed by coders 2/1/0 (out slots 2/1/0);
-//!   BCJ2's in slot 6 = the raw range-coder slice (fed by a pack).
-//!
-//! our own 2-coder shape (the bcj2_lzma.7z fixture):
-//!   coder 0: LZMA  (1 in, 1 out)
-//!   coder 1: BCJ2  (4 in, 1 out)
-//!   bond: BCJ2's in slot 1 (main) is fed by LZMA's output; the other
-//!   three inputs take packs (call, jump, range raw).
+//! our 2-coder shape (the bcj2_lzma.7z fixture):
+//!   coder 0: LZMA (1 in, 1 out)
+//!   coder 1: BCJ2 (4 in, 1 out), its slot fed by LZMA's output
+//! 7zz's CLI topology (round-17 K3):
+//!   coder 0..2: LZMA/LZMA/LZMA2 (1 in, 1 out)
+//!   coder 3: BCJ2 (4 in, 1 out)?
+//!   bonds: BCJ2's first 3 inputs fed by the three coder outputs, the
+//!   last input = the raw range-coder slice.
+//! the doubled-BCJ2 (round-18 B4): like the CLI topology with a second
+//! BCJ2 BEHIND the first (BCJ2#1's output = BCJ2#2's main), 7 packs.
 //! ```
-//!
-//! Both graphs resolve BCJ2's four inputs the same way: each in slot is
-//! either fed by one single-in/single-out coder (decoded from its own pack)
-//! or a packed slice. The four resolved bytes feed the reassembly in BCJ2's
-//! slot order — streams[0..3] = main, call, jump, range_coder.
-//!
-//! Reference: LZMA SDK `CPP/7zip/Archive/7z/7zFolderOutStream.cpp`
-//! and `CPP/7zip/Archive/7z/7zDecode.cpp`.
 
 use crate::container::{Folder, MethodId};
 use crate::error::{SevenZippyError, SevenZippyResult};
 
-/// Is this a BCJ2 folder the dedicated route can decode?
+/// Is this a BCJ2 folder the dedicated graph route can decode?
 ///
-/// Returns `true` when the folder holds exactly one BCJ2 coder
-/// (`[0x03,0x03,0x01,0x1B]`, 4 in / 1 out) as the LAST coder — its output is
-/// the folder's final output stream — and the pack indices are the four
-/// unbound input slices. The bonded feeders are decoded one level deep; a
-/// deeper graph refuses inside [`decode_bcj2_folder`].
+/// Returns `true` when the folder holds at least one BCJ2 coder
+/// (`[0x03,0x03,0x01,0x1B]`, 4 in / 1 out) whose output is the folder's
+/// final output stream. Every non-BCJ2 coder must be single-in/single-out.
 pub fn is_bcj2_lzma_folder(folder: &Folder) -> bool {
     let bcj2_id = MethodId(vec![0x03, 0x03, 0x01, 0x1B]);
-    let mut bcj2_at: Option<usize> = None;
-    for (ci, c) in folder.coders.iter().enumerate() {
+    let mut bcj2_count = 0usize;
+    for c in folder.coders.iter() {
         if c.method_id == bcj2_id {
-            if bcj2_at.is_some() || c.num_in_streams != 4 || c.num_out_streams != 1 {
+            if c.num_in_streams != 4 || c.num_out_streams != 1 {
                 return false;
             }
-            bcj2_at = Some(ci);
+            bcj2_count += 1;
+        } else if c.num_in_streams != 1 || c.num_out_streams != 1 {
+            return false;
         }
     }
-    let Some(ci) = bcj2_at else {
-        return false;
-    };
-    ci + 1 == folder.coders.len() && folder.packed_stream_indices.len() == 4
+    bcj2_count > 0
 }
 
-/// Decode a BCJ2 folder resolved through the folder's own bond graph.
+/// Decode a BCJ2 folder resolved through the folder's bond graph.
 ///
 /// `packed_streams` carries the folder's pack slices in pack order; the
 /// `folder.packed_stream_indices` list assigns them to input slots (the
@@ -75,34 +68,7 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
             "BCJ2 folder with non-LZMA inner coder",
         ));
     }
-    if packed_streams.len() != 4 {
-        return Err(SevenZippyError::invalid_argument(format!(
-            "BCJ2 folder needs 4 packed streams, got {}",
-            packed_streams.len()
-        )));
-    }
-    // The BCJ2 coder record's properties blob carries the four branch
-    // start offsets the 7z format allows (`1B` coder props, varints).
-    // jumpzippier has no offset surface, so an empty blob (what every 7zz
-    // CLI archive and our own writer emit, pinned by the bcj2_lzma.7z
-    // fixture test) is the only shape this reader can decode honestly: a
-    // non-empty tail is a clean, shape-named rejection — never silently
-    // decoded wrong bytes.
-    let bcj2_idx = folder
-        .coders
-        .iter()
-        .position(|c| c.method_id == MethodId(vec![0x03, 0x03, 0x01, 0x1B]))
-        .expect("is_bcj2_lzma_folder found the BCJ2 coder");
-    let bcj2_props = &folder.coders[bcj2_idx].properties;
-    if !bcj2_props.is_empty() {
-        return Err(SevenZippyError::Coder(
-            format!(
-                "BCJ2 coder with non-empty properties blob ({} bytes of branch start offsets, unsupported)",
-                bcj2_props.len()
-            )
-            .into(),
-        ));
-    }
+    let bcj2_id = MethodId(vec![0x03, 0x03, 0x01, 0x1B]);
 
     // Global in/out stream numbering (coder order), the same numbering the
     // bond-graph walk in `crate::pipeline` uses; each output slot knows the
@@ -170,73 +136,169 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
         }
     }
 
-    let bcj2_out_slot = coder_out_base[bcj2_idx];
-    if bonded_out.get(bcj2_out_slot).copied().unwrap_or(true) {
+    // The folder's final output: an output no bond consumes.
+    let Some(final_out) = (0..total_out).find(|&o| !bonded_out[o]) else {
         return Err(SevenZippyError::invalid_header(
-            "BCJ2 coder's output is bonded away from the folder's final output",
+            "folder has no final output structure",
+        ));
+    };
+    let Some(final_coder) = coder_of_out
+        .get(final_out)
+        .copied()
+        .filter(|&c| c != usize::MAX)
+    else {
+        return Err(SevenZippyError::invalid_header(
+            "folder's final output has no producing coder",
+        ));
+    };
+    // The BCJ2 shape contract: the final output must come from a BCJ2 coder
+    // (that is what this route exists for; a plain coder's output as the
+    // final = the single/chain routes' domain).
+    if folder.coders[final_coder].method_id != bcj2_id {
+        return Err(SevenZippyError::not_yet_implemented(
+            "BCJ2 pack graph with a non-BCJ2 final coder",
         ));
     }
-    let bcj2_unpack_size = folder.unpack_sizes[bcj2_out_slot];
-    let bcj2_in_base = coder_in_base[bcj2_idx];
 
-    // Resolve BCJ2's four input bytes: a bonded feeder (one single-in/out
-    // coder decoding its own pack) or a packed slice.
-    let mut decoded_streams: Vec<Vec<u8>> = Vec::with_capacity(4);
-    for k in 0..4usize {
-        let slot = bcj2_in_base + k;
-        if slot >= total_in {
-            return Err(SevenZippyError::invalid_header(format!(
-                "BCJ2 input slot {slot} outside folder streams ({total_in} in)"
-            )));
-        }
-        if let Some(out_slot) = in_src[slot] {
-            let feeder = coder_of_out[out_slot];
-            if feeder == usize::MAX || feeder == bcj2_idx {
-                return Err(SevenZippyError::invalid_header(format!(
-                    "BCJ2 input {k}: output slot {out_slot} has no feeder coder"
-                )));
+    // The recursive root: every input slot resolves to a bonded feeder's
+    // output (decoding that coder first, cache-memoized) or a packed slice.
+    // The 7z folder graphs are tiny (a handful of coders); a depth cap
+    // refuses pathological graphs cheaply.
+    struct Graph<'a> {
+        folder: &'a Folder,
+        bcj2_id: MethodId,
+        coder_of_out: &'a [usize],
+        coder_out_base: &'a [usize],
+        coder_in_base: &'a [usize],
+        in_src: &'a [Option<usize>],
+        packed_at: &'a std::collections::HashMap<usize, &'a [u8]>,
+        cache: Vec<Option<Vec<u8>>>,
+        depth_cap: usize,
+    }
+
+    impl<'a> Graph<'a> {
+        #[allow(clippy::too_many_arguments)]
+        fn resolve(&mut self, depth: usize, ci: usize) -> SevenZippyResult<Vec<u8>> {
+            if depth > self.depth_cap {
+                return Err(SevenZippyError::invalid_header(
+                    "BCJ2 pack graph nests deeper than the walk resolves",
+                ));
             }
-            if folder.coders[feeder].num_in_streams != 1
-                || folder.coders[feeder].num_out_streams != 1
+            if let Some(hit) = &self.cache[ci] {
+                return Ok(hit.clone());
+            }
+            let c = &self.folder.coders[ci];
+            let out_size = *self
+                .folder
+                .unpack_sizes
+                .get(self.coder_out_base[ci])
+                .unwrap_or(&0);
+            let out = if c.num_in_streams == 4
+                && c.num_out_streams == 1
+                && c.method_id == self.bcj2_id
             {
+                // The BCJ2 coder's props blob carries the four branch start
+                // offsets the 7z format allows (`1B` coder props, varints).
+                // jumpzippier has no offset surface, so an empty blob (what
+                // every 7zz CLI archive and our own writer emit, pinned by
+                // the bcj2_lzma.7z fixture test) is the only shape this
+                // reader can decode honestly: a non-empty tail is a clean,
+                // shape-named rejection — never silently decoded wrong bytes.
+                if !c.properties.is_empty() {
+                    return Err(SevenZippyError::Coder(
+                        format!(
+                            "BCJ2 coder with non-empty properties blob ({} bytes of branch start offsets, unsupported)",
+                            c.properties.len()
+                        )
+                        .into(),
+                    ));
+                }
+                let in_base = self.coder_in_base[ci];
+                let feeds = [0usize, 1, 2, 3].map(|k| {
+                    let slot = in_base + k;
+                    self.feed(depth, ci, slot)
+                });
+                let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(4);
+                for f in feeds {
+                    resolved.push(f?);
+                }
+                jumpzippier::decode::decode_4streams(
+                    [
+                        resolved[0].as_slice(),
+                        resolved[1].as_slice(),
+                        resolved[2].as_slice(),
+                        resolved[3].as_slice(),
+                    ],
+                    out_size,
+                )
+                .map_err(|e| SevenZippyError::Coder(Box::new(e)))?
+            } else {
+                // Every other coder in the graph is single-in/single-out
+                // (the shape validator pinned it). The feeder is one slot.
+                if c.num_in_streams != 1 || c.num_out_streams != 1 {
+                    return Err(SevenZippyError::invalid_header(format!(
+                        "multi-stream coder {ci} inside the BCJ2 pack graph"
+                    )));
+                }
+                let input = self.feed(depth, ci, self.coder_in_base[ci])?;
+                crate::pipeline::coder_for(c)?.decode(&input, out_size)?
+            };
+            self.cache[ci] = Some(out.clone());
+            Ok(out)
+        }
+
+        fn feed(&mut self, depth: usize, ci: usize, slot: usize) -> SevenZippyResult<Vec<u8>> {
+            if slot >= self.in_src.len() {
                 return Err(SevenZippyError::invalid_header(format!(
-                    "BCJ2 input {k}: feeder coder {feeder} is not single-in/single-out"
+                    "BCJ2 input slot {slot} outside folder streams"
                 )));
             }
-            let feeder_pack = packed_at
-                .get(&coder_in_base[feeder])
-                .copied()
-                .ok_or_else(|| {
-                    SevenZippyError::invalid_header(format!(
-                        "BCJ2 input {k}: feeder coder {feeder} has no packed input"
-                    ))
-                })?;
-            decoded_streams.push(
-                crate::pipeline::coder_for(&folder.coders[feeder])?
-                    .decode(feeder_pack, folder.unpack_sizes[coder_out_base[feeder]])?,
-            );
-        } else {
-            let slice = *packed_at.get(&slot).ok_or_else(|| {
-                SevenZippyError::invalid_header(format!(
-                    "BCJ2 input slot {slot} has neither a bond nor a packed stream"
-                ))
-            })?;
-            decoded_streams.push(slice.to_vec());
+            match self.in_src[slot] {
+                Some(out_slot) => {
+                    let feeder = self.coder_of_out[out_slot];
+                    if feeder == usize::MAX {
+                        return Err(SevenZippyError::invalid_header(format!(
+                            "coder {ci}'s input slot {slot} names output {out_slot} with no producing coder"
+                        )));
+                    }
+                    self.resolve(depth + 1, feeder)
+                }
+                None => {
+                    let slice = *self.packed_at.get(&slot).ok_or_else(|| {
+                        SevenZippyError::invalid_header(format!(
+                            "in stream {slot} has neither a bond nor a packed stream"
+                        ))
+                    })?;
+                    Ok(slice.to_vec())
+                }
+            }
         }
     }
 
-    let _main = &decoded_streams[0];
-    let _call = &decoded_streams[1];
-    let _jump = &decoded_streams[2];
-    let _ = &decoded_streams[3];
-    jumpzippier::decode::decode_4streams(
-        [
-            decoded_streams[0].as_slice(),
-            decoded_streams[1].as_slice(),
-            decoded_streams[2].as_slice(),
-            decoded_streams[3].as_slice(),
-        ],
-        bcj2_unpack_size,
-    )
-    .map_err(|e| SevenZippyError::Coder(Box::new(e)))
+    let final_size = *folder
+        .unpack_sizes
+        .get(coder_out_base[final_coder])
+        .unwrap_or(&0);
+    let mut graph = Graph {
+        folder,
+        bcj2_id: bcj2_id.clone(),
+        coder_of_out: &coder_of_out,
+        coder_out_base: &coder_out_base,
+        coder_in_base: &coder_in_base,
+        in_src: &in_src,
+        packed_at: &packed_at,
+        cache: vec![None; folder.coders.len()],
+        depth_cap: 16,
+    };
+    let out = graph.resolve(0, final_coder)?;
+    if out.len() as u64 != final_size {
+        return Err(SevenZippyError::Coder(
+            format!(
+                "corrupt BCJ2 folder stream: decoded output is {} bytes, the folder declares {final_size}",
+                out.len()
+            )
+            .into(),
+        ));
+    }
+    Ok(out)
 }

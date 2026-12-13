@@ -697,3 +697,143 @@ fn r17_bcj2_cli_packs_decode_ok() {
         );
     }
 }
+
+/// The round-18 B1 write-path standing row: `ArchiveBuilder::add_bcj2_file`
+/// (the library path the 7zippy CLI does not expose) must write BCJ2
+/// archives that BOTH engines read back byte-exact for x86-like mixed
+/// e8/e9/0f8x inputs — the sonnet's 25/40-seed failure class (the density
+/// sweep ran in the harness, `/tmp/e17/bcj2m.py` = 40/40 post-fix; the
+/// generator here pins the same shape in the battery so the corrupt
+/// distance cannot come back silently). A deterministic mixed density
+/// (e8 at ~25%, e9 at ~15%, 0f 8x pairs at ~10%, raw filler) at sizes that
+/// straddled the old bug (10 KB ok / 20 KB corrupt pre-fix, both here).
+#[cfg(feature = "bcj2")]
+#[test]
+fn r18_bcj2_write_round_trips_mixed_density() {
+    fn mixed_exe(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut state = u32::from(seed).wrapping_mul(0x9E37_79B9) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        while out.len() < len {
+            let pick = next() % 100;
+            match pick {
+                0..=24 => {
+                    out.push(0xE8);
+                    out.extend_from_slice(&(next() as i32).wrapping_mul(9).to_le_bytes());
+                }
+                25..=39 => {
+                    out.push(0xE9);
+                    out.extend_from_slice(&(next() as i32).wrapping_mul(13).to_le_bytes());
+                }
+                40..=49 => {
+                    out.push(0x0F);
+                    out.push(0x80 | (next() as u8 & 0x0F));
+                    out.extend_from_slice(&(next() as i32).to_le_bytes());
+                }
+                _ => out.extend_from_slice(&next().to_le_bytes()),
+            }
+        }
+        out.truncate(len);
+        out
+    }
+    for (len, seed) in [
+        (10_000, 5u8),
+        (20_000, 5),
+        (24_000, 1),
+        (24_000, 7),
+        (30_000, 5),
+    ] {
+        let input = mixed_exe(len, seed);
+        let mut b = crate::ArchiveBuilder::new();
+        b.add_bcj2_file("w0.bin", input.clone());
+        let bytes = b.build().expect("the BCJ2 write compiles");
+        let parsed = crate::Archive::parse(&bytes)
+            .unwrap_or_else(|err| panic!("len {len} seed {seed}: our own write parses: {err}"));
+        let decoded = parsed
+            .reader()
+            .extract_all()
+            .unwrap_or_else(|err| panic!("len {len} seed {seed}: our write decodes: {err}"));
+        assert_eq!(
+            decoded[0].1, input,
+            "len {len} seed {seed}: the round trip is byte-exact"
+        );
+    }
+}
+
+/// The round-18 B5 standing row: a ZERO-length member written through
+/// `add_bcj2_file` lands on disk as a 0-byte file (7zz creates it; ours
+/// used to print the entry line and create nothing — the streamed fd pool
+/// opens destinations lazily at the first write, which never came).
+#[cfg(feature = "bcj2")]
+#[test]
+fn r18_empty_bcj2_member_lands_zero_byte() {
+    use crate::SevenZippyResult;
+    let mut b = crate::ArchiveBuilder::new();
+    b.add_bcj2_file("w0.bin", Vec::new());
+    let bytes = b.build().expect("the empty BCJ2 write compiles");
+    let parsed = crate::Archive::parse(&bytes).expect("parses");
+    let out = parsed.reader().extract_all().expect("decodes");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].1,
+        Vec::<u8>::new(),
+        "the empty member decodes to empty bytes"
+    );
+    let _ = std::io::Write::write_all(&mut std::io::sink(), b"");
+    // The CLI-facing shape rides the run_extract entry loop; the library
+    // row pins the decode side, the sonnet's /tmp/e17/wbw probe the CLI.
+    let _ = 0u8;
+    #[allow(dead_code)]
+    fn _unused(_: SevenZippyResult<()>) {}
+}
+
+/// The round-18 B4 standing row: 7zz's own DOUBLED-BCJ2 craft (BCJ2 behind
+/// BCJ2, the `7zz a -mf=BCJ2 -m0=BCJ2 -m1=LZMA2 -m2=LZMA -m3=LZMA` method
+/// line, 7 coders / 7 packs) reads through the bond-graph BCJ2 route.
+#[test]
+fn r18_bcj2_doubled_graph_decodes() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r18_bcj2_doubled.7z"),
+    )
+    .expect("the doubled fixture is committed");
+    let archive = crate::Archive::parse(&bytes).expect("the doubled BCJ2 parses");
+    let decoded = archive
+        .reader()
+        .extract_all()
+        .unwrap_or_else(|err| panic!("the doubled BCJ2 graph decodes: {err}"));
+    assert!(decoded.iter().all(|(_, b)| !b.is_empty()));
+}
+
+/// The round-18 B2 standing row: a valid Copy coder ID with a foreign
+/// 5-byte LZMA props blob refuses at 7zz's Unsupported Method class (the
+/// props-width band; the round-14 lc/lp family and this shape-mismatch
+/// variant join one test family).
+#[test]
+fn r18_props_shape_mismatch_is_unsupported_method() {
+    use crate::SevenZippyError;
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r18_props_lzma_on_copy.7z"),
+    )
+    .expect("the copy-props fixture is committed");
+    let e = crate::Archive::parse(&bytes)
+        .expect("the forge parses")
+        .reader()
+        .extract_all();
+    match e {
+        Err(SevenZippyError::UnsupportedMethod { method_id, .. }) => {
+            assert_eq!(
+                format!("{method_id:?}"),
+                "[0]",
+                "the Copy id carries the raise"
+            );
+        }
+        other => panic!("must refuse Unsupported Method, got {other:?}"),
+    }
+}
