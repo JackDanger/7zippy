@@ -125,6 +125,22 @@ pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyRes
     // ── AES-encrypted folder ─────────────────────────────────────────────────
     #[cfg(feature = "aes")]
     if aes_folder::has_aes_coder(folder) {
+        // An AES coder's props blob must build a decoder. 7zz classes a
+        // forged AES id (an LZMA-family blob rides in) `Unsupported Method`
+        // at decode: the blob's props eat past the 7zAes band (numCycles >
+        // 24 = their E_NOTIMPL; a short/oversized salt-iv tail refuses the
+        // same way), so the folder-level refusal carries that class before
+        // anything else (round-17 K1's forged-AES rows). Real AES shapes
+        // stay on the EncryptedContent refusal (the no-password standing
+        // class; with a password the decrypt stage checks the same band).
+        for c in folder.coders.iter().filter(|c| aes_folder::is_aes_coder(c)) {
+            let valid_props = lockzippy::decrypt::AesProperties::parse(&c.properties)
+                .map(|p| p.num_cycles_power <= 24)
+                .unwrap_or(false);
+            if !valid_props {
+                return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
+            }
+        }
         return Err(SevenZippyError::encrypted_content(
             "archive is AES-encrypted; use extract_with_password() and supply a password",
         ));

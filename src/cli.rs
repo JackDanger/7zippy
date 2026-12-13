@@ -1030,16 +1030,21 @@ fn cmd_extract(
     // materializes directors + empty-stream entries on failing archives
     // (the re-break #4's T9: 7zz's failing `x` leaves the directory and
     // empty-stream entries AND the bad member's file on disk, then exits
-    // nonzero; the pre-round-6 early return skipped all of them).
+    // One reader owns the decode: the per-member Unsupported Method
+    // classes ride it (round-17 K1/K2 — read them off the same reader
+    // below, after the entry loop). The collect fallback arms in a fresh
+    // reader whose classes the run does not name (duplicate-path archives
+    // keep the standing shapes).
+    let reader = a.reader();
     let mut decode_err: Option<String> = None;
     let targets_route = targets.is_some();
     let pairs = match targets {
         Some(targets) => {
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            match a
-                .reader()
-                .extract_all_to_targets(password, threads, &targets)
-            {
+            match reader.extract_all_to_targets(
+                password,
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+                &targets,
+            ) {
                 Ok(()) => None,
                 Err(err) => {
                     decode_err = Some(err.to_string());
@@ -1137,6 +1142,16 @@ fn cmd_extract(
     }
     if decode_err.is_none() {
         println!("Extracted {written} file(s).");
+    }
+    // The per-member Unsupported Method classes (round-17 K1/K2): the
+    // members whose OWN folder refused the class carry 7zz's
+    // `Unsupported Method : <name>` rows on `x` too (7zz names the
+    // unsupported member in its failing-run report; a data-class folder
+    // stays on the decode's own error line — the standing W7 aggregate).
+    for idx in reader.unsupported_members() {
+        if let Some(name) = a.file_name(idx) {
+            println!("Unsupported Method : {name}");
+        }
     }
     if let Some(err) = decode_err {
         return Err(err);
@@ -1286,28 +1301,10 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let crc_start = debug.then(Instant::now);
     let (report, failed, decode_result) = run_test_probe_report(archive, password)?;
     let crc_t = crc_start.map(|t| t.elapsed());
-    // The props-refusal class (round-15 H2): a decode error raised before
-    // any member bytes decoded (the Unsupported Method family — 7zz's
-    // `SZ_ERROR_UNSUPPORTED` class) refuses per member at the method
-    // surface: the report drops the CRC-FAILED lines riding empty digest
-    // targets and carries 7zz's `Unsupported Method : <name>` rows (no
-    // CRC count tail — the run decoded nothing).
-    if decode_result
-        .as_ref()
-        .err()
-        .is_some_and(|e| matches!(e, SevenZippyError::UnsupportedMethod { .. }))
-    {
-        for file in a.header().files.iter() {
-            if file.is_dir {
-                continue;
-            }
-            println!("Unsupported Method : {}", file.name.as_str());
-        }
-        return Err(decode_result
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unsupported method".to_string()));
-    }
+    // The per-member classes already ride the report (round-17 K1/K2: the
+    // members whose own folder refused Unsupported Method carry 7zz's
+    // `Unsupported Method : <name>` rows, attributed to exactly those
+    // members; data classes keep the per-member CRC walk).
     for line in &report {
         println!("{line}");
     }
@@ -1397,14 +1394,24 @@ fn run_test_probe_report(
     }
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let decode_result = a
-        .reader()
-        .extract_all_to_targets(password, threads, &targets);
+    let reader = a.reader();
+    let decode_result = reader.extract_all_to_targets(password, threads, &targets);
+    // The per-member Unsupported Method classes (round-17 K1/K2): ONLY the
+    // members whose own folder raised the class carry 7zz's
+    // `Unsupported Method : <name>` line — the prior CLI branch keyed on
+    // the decode error alone and stamped every member when one folder
+    // refused (the misattribution face the round-16 re-break proved). Data
+    // classes keep the standing per-member CRC walk.
+    let unsupported = reader.unsupported_members();
 
     let mut failed = 0;
     let mut report: Vec<String> = Vec::with_capacity(count);
     for (i, file) in a.header().files.iter().enumerate() {
         let name = file.name.as_str();
+        if unsupported.contains(&i) {
+            report.push(format!("Unsupported Method : {name}"));
+            continue;
+        }
         let expected = slots
             .get(i)
             .copied()
@@ -2331,6 +2338,53 @@ mod tests {
                 .any(|l| l.contains("  Ok: f0.bin")
                     && report.iter().any(|l| l.contains("  Ok: f1.bin"))),
             "the intact members verify through their delivered spans: {report:?}"
+        );
+    }
+
+    /// The round-17 K1 mask face (the 2026-12-13 re-break): an unknown
+    /// `03 03 ..` coder ID on ONE folder refuses Unsupported Method with
+    /// the naming line ONLY on that folder's own member — the decode
+    /// error's class stamped every member pre-fix (`repro_mask.7z`), and
+    /// hid a further data error downstream. On the crafted six-member
+    /// base (`r17base.7z`, folder 2's coder ID `[3, 3, 255, 255]`) the
+    /// probe report names exactly one Unsupported line, the healthy
+    /// members stay Ok, and the decode error keeps the raise site's id.
+    #[test]
+    fn r17_unknown_id_names_only_its_member() {
+        let bytes = std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r17_unk_bcj_family.7z"),
+        )
+        .expect("the r17 forge fixture is committed");
+        let tmp = TempDir::new().unwrap();
+        let kept = tmp.path().join("mask.7z");
+        std::fs::write(&kept, &bytes).unwrap();
+
+        let (report, failed, decode_result) =
+            run_test_probe_report(&kept, None).expect("probe run parses");
+        assert!(decode_result.is_err());
+        let named: Vec<&String> = report
+            .iter()
+            .filter(|l| l.contains("Unsupported Method"))
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "only the forged member is named: {report:?}"
+        );
+        assert!(
+            named[0].contains("f2.bin"),
+            "the forged folder's member carries the class: {named:?}"
+        );
+        assert_eq!(
+            failed, 0,
+            "no CRC-FAILED lines rides the refusal: {report:?}"
+        );
+        assert!(
+            report
+                .iter()
+                .all(|l| l.contains("Ok:") || l.contains("Unsupported Method")),
+            "the healthy members stay Ok: {report:?}"
         );
     }
 

@@ -81,7 +81,11 @@ fn bcj_props_length_law_rejects_lies() {
     let payload = fixtures::ascii_paragraph(2048);
 
     // 2-byte lie: container builds and parses fine; the decode row is where
-    // the shape must be rejected. Shape-named rejection, never wrong bytes.
+    // the shape must be rejected. The re-break's measured class (round-17
+    // K1: the a9 rows keep LZMA-family props on BCJ IDs which both 7zz
+    // builds refuse the method for): the band refusal rides 7zz's
+    // Unsupported Method class; our 0-or-4 band law inside the coder keeps
+    // the shape-named wording for the lib routes.
     let bytes = chain_archive(vec![0xAA, 0x55], 0, &payload).expect("container builds");
     let err = Archive::parse(&bytes)
         .expect("container parses")
@@ -89,8 +93,8 @@ fn bcj_props_length_law_rejects_lies() {
         .extract_all()
         .expect_err("2-byte BCJ props must not decode");
     assert!(
-        format!("{err}").contains("BCJ properties"),
-        "expected a shape-named props rejection, got: {err}"
+        matches!(err, crate::SevenZippyError::UnsupportedMethod { .. }),
+        "expected the Unsupported Method band refusal, got: {err}"
     );
 
     // 16-byte lie (all zeros): same law, different magnitude.
@@ -101,8 +105,8 @@ fn bcj_props_length_law_rejects_lies() {
         .extract_all()
         .expect_err("16-byte BCJ props must not decode");
     assert!(
-        format!("{err}").contains("BCJ properties"),
-        "expected a shape-named props rejection, got: {err}"
+        matches!(err, crate::SevenZippyError::UnsupportedMethod { .. }),
+        "expected the Unsupported Method band refusal, got: {err}"
     );
 }
 
@@ -625,5 +629,71 @@ fn r16_streamed_unknown_id_refuses_unsupported_method() {
             }
             other => panic!("{name}: must refuse Unsupported Method, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn r17_unknown_bcj_family_ids_refuse_unsupported_method() {
+    // The round-16 gate fired ONLY on UnsupportedMethod; dispatch's
+    // `03 03 ..` catch-all returned MissingCoder, so the
+    // 03-03-prefixed unknown forges rode the zero fold as CRC-FAILED
+    // (repro_0303). The dispatch fix raises unsupported_method for both
+    // sides of the family — the unknown IDs and the real IDs in shapes
+    // they cannot serve — and ONLY the forging member carries the class
+    // (repro_mask: the healthy members mislabelled on t pre-fix).
+    for (name, id_repr) in [
+        ("r17_unk_bcj_family.7z", "[3, 3, 255, 255]"),
+        ("r17_unk_bcj2_inchain.7z", "[3, 3, 1, 27]"),
+        ("r17_unk_040107.7z", "[4, 1, 7]"),
+    ] {
+        let e = crate::Archive::parse(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("corpora/fixtures/archives")
+                    .join(name),
+            )
+            .unwrap_or_else(|err| panic!("committed {name}: {err}")),
+        )
+        .unwrap_or_else(|err| panic!("{name}: the forge parses: {err}"))
+        .reader()
+        .extract_all();
+        match e {
+            Err(crate::SevenZippyError::UnsupportedMethod { method_id, .. }) => {
+                assert!(
+                    format!("{method_id:?}") == id_repr,
+                    "{name}: the raised id carries the forged bytes: {method_id:?}"
+                );
+            }
+            other => panic!("{name}: must refuse Unsupported Method, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn r17_bcj2_cli_packs_decode_ok() {
+    // 7zz's own `-mf=BCJ2` CLI layout (the round-17 K3 false-reject): the
+    // packs declare [2, 6, 1, 0] over unbound [0, 1, 2, 6] — the
+    // pre-round-17 ascending check refused both engines' own valid writes,
+    // so the zero-order names a set, not an order. The committed fixtures
+    // are 7zz 23.01's own crafts (single member and the solid pair); the
+    // member digests gate at the folder walk, so Ok == byte-correct.
+    for name in ["r17_bcj2_cli.7z", "r17_bcj2_cli_solid.7z"] {
+        let archive = crate::Archive::parse(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("corpora/fixtures/archives")
+                    .join(name),
+            )
+            .unwrap_or_else(|err| panic!("committed {name}: {err}")),
+        )
+        .unwrap_or_else(|err| panic!("{name}: the BCJ2 archive parses: {err}"));
+        let extracted = archive
+            .reader()
+            .extract_all()
+            .unwrap_or_else(|err| panic!("{name}: the BCJ2 folder decodes: {err}"));
+        assert!(
+            extracted.iter().all(|(_, bytes)| !bytes.is_empty()),
+            "{name}: every member decodes non-empty"
+        );
     }
 }

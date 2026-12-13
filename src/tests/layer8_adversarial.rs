@@ -60,21 +60,38 @@ fn zero_length_coder_id_decodes_as_copy() {
     assert_eq!(archive.reader().extract(0).unwrap(), b"canonically stored!");
 }
 
-/// BCJ2 folders whose explicit pack-index list is not the unbound-input set
-/// are rejected at parse time (7zz errors with `Data Error` at decode).
+/// BCJ2 splices whose pack-index assignment is not the reference's own
+/// assignment never decode to the original bytes (the c3-family craft
+/// law: a splice either re-orders the pack stream between the BCJ2 input
+/// slots, or renames the slots themselves — measured round 17: 7zz's own
+/// `-mf=BCJ2` writes `[2, 6, 1, 0]` over unbound `[0, 1, 2, 6]`, so the
+/// check is a SET claim. The idx swap (`c3i`) stays inside the set, so
+/// ours parses and refuses at the decode's own LZMA feeder stop (7zz
+/// flags the member's decode error the same way); the relocated list
+/// (`c3ii`) leaves the set, so the header parse refuses before anything
+/// decodes.
 #[test]
 fn bcj2_pack_indices_must_name_the_unbound_inputs() {
-    for mutant in ["c3i_bcj2_idxswap.7z", "c3ii_bcj2_relocated.7z"] {
-        let bytes = fixture(mutant);
-        let result = Archive::parse(&bytes);
-        match result {
-            Err(SevenZippyError::InvalidHeader(msg)) => assert!(
+    let idx = fixture("c3i_bcj2_idxswap.7z");
+    let archive = Archive::parse(&idx).expect("c3i is a set-name, it parses");
+    match archive.reader().extract_all() {
+        Err(SevenZippyError::InvalidHeader(msg)) => {
+            assert!(
                 msg.contains("unbound input streams"),
-                "{mutant}: error should name the index-set contract, got: {msg}"
-            ),
-            Ok(_) => panic!("{mutant}: expected InvalidHeader, the splice must not decode"),
-            Err(other) => panic!("{mutant}: expected InvalidHeader, got {other}"),
+                "c3i: the header lie must name the contract, got: {msg}"
+            );
         }
+        Err(_) => {}
+        Ok(_) => panic!("c3i: the idx splice must not decode the recorded bytes"),
+    }
+    let rel = fixture("c3ii_bcj2_relocated.7z");
+    match Archive::parse(&rel) {
+        Err(SevenZippyError::InvalidHeader(msg)) => assert!(
+            msg.contains("unbound input streams"),
+            "c3ii: error should name the index-set contract, got: {msg}"
+        ),
+        Ok(_) => panic!("c3ii: expected InvalidHeader, the relocated list leaves the set"),
+        Err(other) => panic!("c3ii: expected InvalidHeader, got {other}"),
     }
 }
 

@@ -299,6 +299,7 @@ impl Archive {
             memo: std::sync::Mutex::new(None),
             memo_hits: std::sync::atomic::AtomicU64::new(0),
             memo_misses: std::sync::atomic::AtomicU64::new(0),
+            unsupported_members: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -335,6 +336,14 @@ pub struct ArchiveReader<'a> {
     /// re-decode) vs calls that had to decode their folder.
     memo_hits: std::sync::atomic::AtomicU64,
     memo_misses: std::sync::atomic::AtomicU64,
+    /// The file indices whose owning folder refused with the Unsupported
+    /// Method class during this reader's last grouped decode (round-17 K1/K2:
+    /// per-member attribution — ONLY the members on the refusing folder carry
+    /// the class; healthy members stay Ok). The CLI's `t` report and `x`
+    /// routes print 7zz's `Unsupported Method : <name>` rows from this list;
+    /// data-class folder errors stay on the dispatch error line (the
+    /// standing W7 classes).
+    unsupported_members: std::sync::Mutex<Vec<usize>>,
 }
 
 /// One memo slot: the decoded folder output kept for reuse, with the key it
@@ -933,6 +942,22 @@ impl<'a> ArchiveReader<'a> {
             self.memo_hits.load(std::sync::atomic::Ordering::Relaxed),
             self.memo_misses.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// The file indices whose owning folder refused with the Unsupported
+    /// Method class during this reader's grouped decode (round-17 K1/K2's
+    /// per-member attribution): only members whose OWN folder raised the
+    /// class appear; healthy members stay absent. Nothing on the data-error
+    /// classes (those ride the dispatch error line, the standing W7 shape).
+    pub fn unsupported_members(&self) -> Vec<usize> {
+        let mut list = self
+            .unsupported_members
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        list.sort_unstable();
+        list.dedup();
+        list
     }
 
     /// Extract all files, returning `(name, bytes)` pairs.
@@ -2244,6 +2269,21 @@ impl<'a> ArchiveReader<'a> {
                             let outcome =
                                 self.run_whole_plan_to_targets(plan, password, targets, debug);
                             if let Err(err) = outcome {
+                                // The per-member Unsupported Method ride
+                                // (round-17 K1/K2): the members whose OWN
+                                // folder raised the class carry it into
+                                // the CLI's naming lines; folders whose
+                                // error class is a decode/data class keep
+                                // the standing W7 surfaces.
+                                if matches!(err, SevenZippyError::UnsupportedMethod { .. }) {
+                                    let mut ride = self
+                                        .unsupported_members
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    for &(idx, _, _) in &plan.members {
+                                        ride.push(idx);
+                                    }
+                                }
                                 first_err.get_or_insert((first, err));
                             }
                         }
@@ -2593,18 +2633,25 @@ impl<'a> ArchiveReader<'a> {
         password: Option<&str>,
         sink: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
     ) -> Option<SevenZippyError> {
-        // The unknown-method refusal (round-16 H2): every coder outside the
-        // streamed walker's known stages is checked against the dispatch
-        // table — an unrecognised method ID raises the Unsupported Method
-        // error HERE (7zz's SZ_ERROR_UNSUPPORTED class), instead of the
-        // streamed route running an unknown folder to the zero-byte/empty
-        // fold and the CRC-FAILED tail. Known non-LZ coders (AES handled
-        // by the head loop's decrypt shape, the BCJ/Delta set by the
-        // dispatch) pass through.
-        for c in folder.coders.iter() {
+        // The unknown-method refusal (round-16 H2, the round-17 K1 class
+        // fix): every coder outside the streamed walker's known stages is
+        // checked against the dispatch table — an unrecognised method ID
+        // raises the Unsupported Method error HERE (7zz's
+        // SZ_ERROR_UNSUPPORTED class), instead of the streamed route
+        // running an unknown folder to the zero-byte/empty fold and the
+        // CRC-FAILED tail. Known non-LZ coders (AES handled by the head
+        // loop's decrypt shape, the BCJ/Delta set by the dispatch) pass
+        // through. A BCJ2 coder passes ONLY in the folder's final slot:
+        // that is the dedicated BCJ2 route's own graph (bonded feeders +
+        // pack slices resolve at decode; index lies refuse there, the
+        // c3-family shape — 7zz's Sub-items-Error class), while a BCJ2
+        // riding an earlier slot is the unsupported-usage shape 7zz
+        // classes Unsupported Method (the round-17 a8 rows).
+        for (ci, c) in folder.coders.iter().enumerate() {
             if c.method_id == container::MethodId::lzma2()
                 || c.method_id == container::MethodId::lzma()
                 || pipeline::aes_folder::is_aes_coder(c)
+                || (c.method_id == container::MethodId::bcj2() && ci + 1 == folder.coders.len())
             {
                 continue;
             }
@@ -2877,6 +2924,16 @@ impl<'a> ArchiveReader<'a> {
         let whole_err: SevenZippyResult<Vec<u8>> = match decoded {
             Ok(d) => Ok(d),
             Err(e) => {
+                // The method-refusal class is the folder's own class: the
+                // empty-fold salvage refusal (a CRC the walk never fed)
+                // must not drown it (round-17 K1/K2 — 7zz names the
+                // Unsupported Method folder, ours did the CRC face when
+                // the salvage ran). The streamed walk's own refusal still
+                // wins on non-method classes (the C3 deliver-prefix
+                // semantics: its fragments land, its error carries).
+                if matches!(e, SevenZippyError::UnsupportedMethod { .. }) {
+                    return Err(e);
+                }
                 let salvaged = self.run_whole_plan_salvage(plan, targets, password);
                 match salvaged {
                     // The streamed walk delivered: its own error (or a clean
@@ -2898,13 +2955,24 @@ impl<'a> ArchiveReader<'a> {
                 .checked_add(size)
                 .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?;
             if end > decoded.len() as u64 {
-                return Err(SevenZippyError::truncated(format!(
-                    "folder {} decoded to {} bytes but sub-stream {} needs \
-                     bytes {offset}..{end}",
-                    plan.folder_idx,
-                    decoded.len(),
-                    idx
-                )));
+                // 7zz's verdict at the same stop is its Data-Error class:
+                // the coder's own output is shorter than the folder's
+                // declared unpack size (a valid filter ran on bytes its
+                // stream does not own — the round-17 K1 valid-ID rows), a
+                // corrupt stream, not a cut-short input. The
+                // `unsupported_method` face only rides the method ID
+                // class; this one rides the coder error (the W7 names the
+                // member from the CLI's own walk).
+                return Err(SevenZippyError::Coder(
+                    format!(
+                        "corrupt folder {} stream: decoded output is {} bytes, \
+                         sub-stream {} needs bytes {offset}..{end}",
+                        plan.folder_idx,
+                        decoded.len(),
+                        idx
+                    )
+                    .into(),
+                ));
             }
         }
         // Write-then-gate (the re-break #4's T9): the members' bytes land in

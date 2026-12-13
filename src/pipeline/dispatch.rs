@@ -115,6 +115,27 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
         }
 
         // ── BCJ family filters — feature-gated ─────────────────────────────
+        // The BCJ props band (round-17 K1, measured): 7zz builds its BCJ
+        // filters with EMPTY props or a 4-byte start offset —
+        // `-m0=bcj:x=<off>` refuses on the WRITER side of both builds,
+        // and the a9 rows kept LZMA-family props blobs (5-6+ B) on BCJ
+        // IDs which 7zz refuses the method for at decode (`Unsupported
+        // Method`). Ours raises that class before the arch builder reads
+        // the blob; the 0-or-4 band stays the archive grammar's own law
+        // (the offset shape decodes; the shorter/other blobs refuse
+        // inside the coder with the shape-named lie class).
+        [0x03, 0x03, 0x01, 0x03]
+        | [0x03, 0x03, 0x02, 0x05]
+        | [0x03, 0x03, 0x04, 0x01]
+        | [0x03, 0x03, 0x05, 0x01]
+        | [0x03, 0x03, 0x07, 0x01]
+        | [0x03, 0x03, 0x08, 0x05]
+            if !(coder_meta.properties.is_empty() || coder_meta.properties.len() == 4) =>
+        {
+            Err(SevenZippyError::unsupported_method(
+                coder_meta.method_id.0.clone(),
+            ))
+        }
         #[cfg(feature = "bcj")]
         [0x03, 0x03, 0x01, 0x03] => {
             use crate::pipeline::bcj::{BcjArch, BcjCoder};
@@ -151,18 +172,35 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
             BcjCoder::from_arch_props(BcjArch::Sparc, &coder_meta.properties)
                 .map(|c| Box::new(c) as Box<dyn Coder>)
         }
-        // BCJ fallback when feature is disabled, or unknown BCJ variant.
-        // 7zz's BCJ2 coder ([0x03, 0x03, 0x01, 0x1B]) ALSO matches this arm
-        // on its first two bytes — a folder hitting `coder_for` for a BCJ2
-        // coder is a shape the dispatch's dedicated BCJ2 route did not take
-        // (bare 1-coder BCJ2 folders, or BCJ2 over LZMA2 inner order), and
-        // the "missing coder" text it produced on such folders mislabelled
-        // the hit: bcj2 ships enabled while the SHAPE is unsupported.
-        [0x03, 0x03, 0x01, 0x1B] => Err(SevenZippyError::invalid_argument(
-            "BCJ2 folder shape unsupported here (bare four-stream folders and BCJ2-over-LZMA2 \
-             inner order are the dedicated bcj2 route's accepted shapes)",
+        // BCJ2 outside its dedicated route's shapes: the route accepts the
+        // bare four-stream folders and BCJ2-over-LZMA2 order configs before
+        // `coder_for` is consulted (bcj2 ships enabled; the SHAPE decides).
+        // 7zz classes a BCJ2 coder it cannot serve in this position as
+        // `Unsupported Method` (round-17 K1: thearme invalid-argument text
+        // fell outside the streaming gate's UnsupportedMethod arm, so BCJ2
+        // forges rode the zero fold as CRC-FAILED).
+        [0x03, 0x03, 0x01, 0x1B] => Err(SevenZippyError::unsupported_method(
+            coder_meta.method_id.0.clone(),
         )),
-        [0x03, 0x03, ..] => Err(SevenZippyError::missing_coder("BCJ family")),
+        // The six real BCJ filters dispatch above under `feature = "bcj"`;
+        // with the feature off they keep the feature-gate wording family
+        // ("recognised but not enabled", the same class every gated codec
+        // raises with the feature off). An unknown `03 03 ..` ID is NOT a
+        // family member — 7zz classes it `Unsupported Method` at decode
+        // (round-17 K1: the prior catch-all returned MissingCoder, whose
+        // fall-through let unknown IDs ride the zero fold as corrupt
+        // folders — the round-15 H2 symptom on the `03 03`-prefixed
+        // shapes).
+        #[cfg(not(feature = "bcj"))]
+        [0x03, 0x03, 0x01, 0x03]
+        | [0x03, 0x03, 0x02, 0x05]
+        | [0x03, 0x03, 0x04, 0x01]
+        | [0x03, 0x03, 0x05, 0x01]
+        | [0x03, 0x03, 0x07, 0x01]
+        | [0x03, 0x03, 0x08, 0x05] => Err(SevenZippyError::missing_coder("BCJ family")),
+        [0x03, 0x03, ..] => Err(SevenZippyError::unsupported_method(
+            coder_meta.method_id.0.clone(),
+        )),
 
         // ── LZMA2 — feature-gated ───────────────────────────────────────────
         [0x21] => {
