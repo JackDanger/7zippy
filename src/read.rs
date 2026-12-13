@@ -2593,6 +2593,27 @@ impl<'a> ArchiveReader<'a> {
         password: Option<&str>,
         sink: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
     ) -> Option<SevenZippyError> {
+        // The unknown-method refusal (round-16 H2): every coder outside the
+        // streamed walker's known stages is checked against the dispatch
+        // table — an unrecognised method ID raises the Unsupported Method
+        // error HERE (7zz's SZ_ERROR_UNSUPPORTED class), instead of the
+        // streamed route running an unknown folder to the zero-byte/empty
+        // fold and the CRC-FAILED tail. Known non-LZ coders (AES handled
+        // by the head loop's decrypt shape, the BCJ/Delta set by the
+        // dispatch) pass through.
+        for c in folder.coders.iter() {
+            if c.method_id == container::MethodId::lzma2()
+                || c.method_id == container::MethodId::lzma()
+                || pipeline::aes_folder::is_aes_coder(c)
+            {
+                continue;
+            }
+            if let Err(e) = pipeline::coder_for(c) {
+                if matches!(e, SevenZippyError::UnsupportedMethod { .. }) {
+                    return Some(e);
+                }
+            }
+        }
         let unpack_total = folder.main_output_size().unwrap_or(1 << 26);
         // The LZ-final stage: LZMA2 streams fragments; LZMA1 rides the
         // streamed entry (a raw LZMA1 rc run carries a single range stream —
