@@ -1,18 +1,27 @@
-//! Deflate coder — raw DEFLATE (no gzip/zlib header) via `gzippy` 0.7.
+//! Deflate coder — raw DEFLATE (no gzip/zlib header) via `gzippy` 1.1.
 //!
 //! 7z's Deflate codec (method ID `[0x04, 0x01, 0x08]`) stores a raw DEFLATE
 //! bitstream with no wrapper headers. The `gzippy` crate's
 //! `deflate_encode`/`deflate_decode` functions operate on exactly this format.
 //!
-//! Compression level 6 is used for encoding, matching gzip's default and
-//! the behaviour of the former `flate2` Phase 1 backend (`Compression::default()`).
+//! Compression level 12 is used for encoding. The census's deflate lane pins
+//! 7zz at its own strongest honest raw-deflate spec (`-m0=deflate -mx=9`);
+//! the matched pair measured there (2026-12-12 audit, 29 census members,
+//! 7zz 23.01/25.01 byte-identical at the pin) reads ratio 1.001 with encode
+//! 0.18x — 7-Zip's deflate ladder valley-saturates by `-mx=5` (its outputs
+//! for `-mx=5..9` sit within 0.1% of each other) while gzippy's level ladder
+//! keeps moving: level 9 leaves us +3.4% bigger at the pin, level 10 crosses
+//! parity, 12 lands the 1.001/0.18 row. `gzippy` itself is untouched (the
+//! standing steer); this is the wrapper's mapping only.
 
 use crate::container::MethodId;
 use crate::error::{SevenZippyError, SevenZippyResult};
 use crate::pipeline::Coder;
 
-/// Compression level used for Deflate encode: 6 (gzip default).
-const DEFLATE_LEVEL: u8 = 6;
+/// Compression level used for Deflate encode: 12 (gzippy's strongest
+/// raw-DEFLATE pin; see the module doc for the measured matched-settings
+/// pair against 7zz's own strongest at `-mx=9`).
+const DEFLATE_LEVEL: u8 = 12;
 
 /// Raw-DEFLATE coder backed by gzippy 0.7.
 pub struct DeflateCoder;
