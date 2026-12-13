@@ -582,3 +582,48 @@ fn r15_props_over_limit_is_unsupported_method() {
         Ok(_) => panic!("props 225 must refuse the decode"),
     }
 }
+
+// ── round-16: the streamed-route unknown-coder-ID refusals (H2's open half) ─
+
+/// Unknown method-ID forges reach the streamed decode route with a parse-
+/// valid header: the streamed walker consults the dispatch table (the
+/// unknown-method gate at `streamed_folder_prefix`'s boundary) and the
+/// refusals decode to 7zz's `Unsupported Method` family on both verbs —
+/// no CRC-FAILED tail (the round-15 props-only row missed the forged-ID
+/// class because the streamed route never consulted the dispatch).
+#[test]
+fn r16_streamed_unknown_id_refuses_unsupported_method() {
+    // The 1-byte-id forge (r16_lzma1_unkid1) truncates the header's
+    // stream region (the coder-record lengths rewire the props-size
+    // fields) — it parses at neither engine and stays out of the row set
+    // (comp.py's comp rows carry the 1-byte class at the header-parses
+    // layer); the 2-byte and the fixed-family near-miss forges carry the
+    // streamed-route refusal class.
+    for (name, id_repr) in [
+        ("r16_lzma1_unkid2.7z", "[3, 127, 127]"),
+        ("r16_lzma1_nearmiss030109.7z", "[3, 1, 9]"),
+    ] {
+        let e = crate::Archive::parse(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("corpora/fixtures/archives")
+                    .join(name),
+            )
+            .unwrap_or_else(|err| panic!("committed {name}: {err}")),
+        )
+        .unwrap_or_else(|err| panic!("{name}: the forge parses: {err}"))
+        .reader()
+        .extract_all();
+        match e {
+            Err(crate::SevenZippyError::UnsupportedMethod { method_id, .. }) => {
+                if !id_repr.is_empty() {
+                    assert!(
+                        format!("{method_id:?}") == id_repr,
+                        "{name}: the raised id carries the forged bytes: {method_id:?}"
+                    );
+                }
+            }
+            other => panic!("{name}: must refuse Unsupported Method, got {other:?}"),
+        }
+    }
+}

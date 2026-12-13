@@ -101,6 +101,22 @@ impl Coder for LzmaCoder {
 
 /// ── The streamed LZMA1 fragment walk (the round-10 C3 salvage) ────────────
 ///
+/// The LZMA1 coder's props-refusal gate (the round-15 H2 + the round-16
+/// streamed-route completion): 7zz's own LZMA1 decoder raises
+/// `SZ_ERROR_UNSUPPORTED` on an unrepresentable props byte (>= 225) and
+/// the CLI prints the `Unsupported Method : <name>` class on `x`/`t`.
+/// Ours raises the same error family HERE, at the error construction
+/// site, before the decode path — the CLI's refusal-only branch carries
+/// it on both verbs and the CRC-FAILED tail never appears on these rows.
+pub(crate) fn refuse_unsupported_lzma1_props(props: &[u8]) -> SevenZippyResult<()> {
+    if let Some(b) = props.first() {
+        if u32::from(*b) > (4 * 5 + 4) * 9 + 8 {
+            return Err(SevenZippyError::unsupported_method(MethodId::lzma().0));
+        }
+    }
+    Ok(())
+}
+
 /// The 7z LZMA coder's decode entry on the whole-folder routes materialises
 /// the folder in full (lzma-rust2's own whole-slice API). A failing-solid
 /// LZMA1 folder under it delivers nothing where the banked failing-run
@@ -116,17 +132,7 @@ pub(crate) fn decode_lzma1_fragments(
     unpack_size: u64,
     fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
 ) -> SevenZippyResult<usize> {
-    // The props-over-224 refusal (round-15 H2): 7zz's own LZMA1 decoder
-    // raises `SZ_ERROR_UNSUPPORTED` on an unrepresentable props byte and
-    // the CLI prints the `Unsupported Method : <name>` class on `x`/`t`.
-    // Land ours at the same construction site, before the decode path —
-    // the error type decodes to 7zz's wording (the CRC-FAILED tail never
-    // appears on these refusal-only rows) while rc stays ours=1.
-    if let Some(b) = props.first() {
-        if u32::from(*b) > (4 * 5 + 4) * 9 + 8 {
-            return Err(SevenZippyError::unsupported_method(MethodId::lzma().0));
-        }
-    }
+    refuse_unsupported_lzma1_props(props)?;
     struct Fan<'f> {
         fragment: &'f mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
         pos: u64,
