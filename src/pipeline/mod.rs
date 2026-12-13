@@ -399,15 +399,20 @@ fn eval_coder<'a, 'p>(
     ctx.in_flight[coder_idx] = true;
 
     let in_slot = ctx.coder_in_base[coder_idx];
-    let input: Vec<u8> = match ctx.in_src[in_slot] {
-        None => ctx
-            .packed_at
-            .get(&in_slot)
-            .copied()
-            .ok_or_else(|| {
+    let out_slot = ctx.coder_out_base[coder_idx];
+    let expected = folder.unpack_sizes[out_slot];
+    let bytes: Vec<u8> = match ctx.in_src[in_slot] {
+        // A packed stream rides the container's own slice — the coder's
+        // `decode_slice` borrows it, with no owned-Vec hop in between (the
+        // folded-in `to_vec` was a full compressed-stream copy per folder;
+        // its input size is not the coder's output size, so nothing could
+        // reuse the buffer anyway).
+        None => boxes[coder_idx].decode_slice(
+            ctx.packed_at.get(&in_slot).copied().ok_or_else(|| {
                 SevenZippyError::invalid_header(format!("in stream {in_slot} has no packed bytes"))
-            })?
-            .to_vec(),
+            })?,
+            expected,
+        )?,
         Some(dep_out) => {
             if dep_out >= cache.len() {
                 return Err(SevenZippyError::invalid_header(format!(
@@ -422,7 +427,7 @@ fn eval_coder<'a, 'p>(
             // clone (a taken buffer would break the next consumer — and
             // it re-evaluates the producer cleanly if code paths ever
             // change to take on a shared stream).
-            if ctx.sole_consumer[dep_out] {
+            let input: Vec<u8> = if ctx.sole_consumer[dep_out] {
                 cache[dep_out]
                     .take()
                     .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
@@ -430,15 +435,12 @@ fn eval_coder<'a, 'p>(
                 cache[dep_out]
                     .clone()
                     .ok_or_else(|| SevenZippyError::invalid_header("unresolved stream"))?
-            }
+            };
+            // `input` is owned here (taken or cloned above), so in-place coders
+            // reuse it as their output.
+            boxes[coder_idx].decode_owned(input, expected)?
         }
     };
-
-    let out_slot = ctx.coder_out_base[coder_idx];
-    let expected = folder.unpack_sizes[out_slot];
-    // `input` is owned here (taken or cloned above), so in-place coders
-    // reuse it as their output.
-    let bytes = boxes[coder_idx].decode_owned(input, expected)?;
     if bytes.len() as u64 != expected {
         return Err(SevenZippyError::invalid_header(format!(
             "coder {coder_idx} produced {} bytes, header says {expected}",

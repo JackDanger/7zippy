@@ -69,6 +69,15 @@ impl Coder for DeltaCoder {
         Ok(deltazippy::decode(packed, self.distance))
     }
 
+    /// In place: `deltazippy::decode_in_place` rewrites the owned buffer the
+    /// bond-graph walk hands over (`eval_coder` — every hop's stream feeds
+    /// exactly one coder input there), so a delta hop costs no full-stream
+    /// copy on top of the transform itself.
+    fn decode_owned(&self, mut buf: Vec<u8>, _unpacked_size: u64) -> SevenZippyResult<Vec<u8>> {
+        deltazippy::decode_in_place(&mut buf, self.distance);
+        Ok(buf)
+    }
+
     fn encode(&self, unpacked: &[u8]) -> SevenZippyResult<Vec<u8>> {
         Ok(deltazippy::encode(unpacked, self.distance))
     }
@@ -177,6 +186,26 @@ mod tests {
     fn new_clamps_to_max_distance() {
         let coder = DeltaCoder::new(1000);
         assert_eq!(coder.distance, MAX_DISTANCE);
+    }
+
+    /// The production hop (`eval_coder` -> `decode_owned`) must be
+    /// byte-identical to `decode` for every distance and length — the walk's
+    /// borrowed-input route (`Coder::decode_slice`, default `decode`) and the
+    /// owned route share this function as their parity anchor.
+    #[test]
+    fn decode_owned_matches_decode() {
+        let data: Vec<u8> = (0u32..70_000)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for d in [1usize, 2, 3, 4, 8, 15, 16, 17, 100, 255, 256, 1000] {
+            let coder = DeltaCoder::new(d);
+            for n in [0usize, 1, 3, 4, 5, 63, 64, 65, 4097, data.len()] {
+                let src = &data[..n];
+                let want = coder.decode(src, n as u64).unwrap();
+                let got = coder.decode_owned(src.to_vec(), n as u64).unwrap();
+                assert_eq!(got, want, "delta d={d} n={n}");
+            }
+        }
     }
 
     #[test]
