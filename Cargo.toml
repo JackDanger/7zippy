@@ -63,7 +63,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 default = ["lzma", "lzma2", "deflate", "deflate64", "bzip2", "delta", "ppmd", "bcj", "bcj2", "aes"]
 lzma      = ["dep:lazippy"]
 deflate   = ["dep:gzippy"]
-deflate64 = ["dep:gzippy"]     # encode + decode via gzippy 0.8
+deflate64 = ["dep:gzippy"]     # encode + decode via gzippy 1.1
 bzip2     = ["dep:bzippy2"]
 delta     = ["dep:deltazippy"]  # Delta filter via deltazippy sub-crate
 ppmd      = ["dep:pippyzippy"]
