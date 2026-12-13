@@ -94,3 +94,7 @@ Combined evidence: (i) D1's mediation-free 0.892 at the same member/recipe in an
 | engine change in the sibling | none required — the sibling's streamed path measured identical in D2 |
 
 Receipt commands: this pass carries its own `*.sh` files under `/tmp/jz-bz2stream/aesdec/` (repro, bisect, 2x2, counters, census pair) and the census receipts under `/tmp/7zippy-b2stream-aesr5/{B942,R9}/` with the exact first runs demonstrated.
+
+## D7 — the failed main row the landing rides through
+
+**Command** `cargo test --release r9_b2_flat_vs_streamed_agree --lib` (tree: current main `475d577`, deterministic local rerun) — main's own CI reports the row red since the #146 merge (the PR-merge job 49068258950 and main's own CI job 49068709436 both fail it). Panic text: `the flat refusal is the strict tail class` (read.rs:4479) — the streamed route did not refuse the fixture's flipped tail byte while the flat decode's wording moved (`stream-end state is not zero`, the engine's probe-walk class). Follow-up to this PR's landing: the round-10 close-out (`fix/decode-lzma1-streaming`, PR #149) carries the row's updated refusal class with the engine-merged tails (lazippy#48/xzippy#31); PR #148's CI row failure reads through that landing, not through this study's content.
