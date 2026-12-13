@@ -207,16 +207,21 @@ fn bcj_dispatches_or_is_missing() {
 
 /// BCJ2 as an inline stage is a shape error (the family's dedicated BCJ2
 /// folder route handles the four-stream shapes before dispatch) — the
-/// dispatch names the unsupported shape instead of pretending the coder is
-/// missing (adversarial round 6, F59: the old MissingCoder text mislabelled
-/// a hit on a bcj2-ENABLED build).
+/// dispatch refuses the BCJ2 coder outside its dedicated route's shapes
+/// with 7zz's Unsupported Method class (adversarial round 6, F59, then
+/// round 17 K1: the a8 rows measured both 7zz builds on a BCJ2 id
+/// replacing a chain coder as `Unsupported Method`; the shape-decision
+/// stays decode's, only the class wording moved — the old
+/// invalid-argument text fell outside the streaming gate's
+/// UnsupportedMethod arm and let the forges ride the zero fold).
 #[test]
 fn bcj2_cannot_ride_a_stage_slot() {
     match coder_for(&MethodId::bcj2()) {
-        Err(SevenZippyError::InvalidArgument { .. }) => {}
-        Err(SevenZippyError::MissingCoder { .. }) if !cfg!(feature = "bcj2") => {}
-        Ok(_) => panic!("BCJ2 dispatch returned Ok — expected a clean shape rejection"),
-        Err(e) => panic!("expected the BCJ2 shape rejection, got: {e}"),
+        Err(SevenZippyError::UnsupportedMethod { method_id, .. }) => {
+            assert_eq!(method_id, MethodId::bcj2().0);
+        }
+        Ok(_) => panic!("BCJ2 dispatch returned Ok — expected the method refusal"),
+        Err(e) => panic!("expected the Unsupported Method class, got: {e}"),
     }
 }
 

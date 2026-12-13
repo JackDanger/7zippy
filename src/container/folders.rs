@@ -148,9 +148,12 @@ pub(crate) fn parse_folder(input: &mut &[u8]) -> SevenZippyResult<Folder> {
 // ── Pack-index validation ─────────────────────────────────────────────────────
 
 /// The explicitly recorded `kIndex` list of a multi-pack folder must name the
-/// folder's unbound input streams exactly: ascending, no duplicates, and
-/// covering every input no bond feeds (7zz errors on anything else —
-/// `Data Error` at decode time; we can reject at parse time).
+/// folder's unbound input streams exactly once each — the ORDER is not
+/// constrained: 7zz's writer emits non-ascending orders (every measured
+/// `-mf=BCJ2` archive writes `[2, 6, 1, 0]` over unbound `[0, 1, 2, 6]` —
+/// 7zz 23.01 + 25.01, single and multi member and solid shapes), and the
+/// pre-round-17 ascending demand false-rejected those archives at parse time.
+/// Sizes/pairing stay parsed strictly; only the set membership is demanded.
 fn validate_pack_index_set(
     indices: &[u64],
     num_in_total: u64,
@@ -162,7 +165,12 @@ fn validate_pack_index_set(
             expected.push(i);
         }
     }
-    if indices != expected {
+    // `expected` is ascending by construction; a sorted copy of the header's
+    // own list turns the demand into a set-membership comparison (a
+    // permutation of the unbound set in any order).
+    let mut declared: Vec<u64> = indices.to_vec();
+    declared.sort_unstable();
+    if declared != expected {
         return Err(SevenZippyError::invalid_header(format!(
             "folder packed-stream indices {:?} do not name the unbound input streams {:?}",
             indices, expected
@@ -177,6 +185,57 @@ fn validate_pack_index_set(
 mod tests {
     use super::*;
     use crate::container::coders::MethodId;
+
+    #[test]
+    fn pack_indices_accept_non_ascending_sets() {
+        // 7zz's own `-mf=BCJ2` order (the round-17 K3 measurement): the four
+        // pack slots declared as [2, 6, 1, 0] over unbound [0, 1, 2, 6] — the
+        // bond graph of the CLI's 4-coder BCJ2 folder (LZMA, LZMA, LZMA2,
+        // BCJ2 with in slots 3/4/5 bonded to the outputs 2/1/0).
+        let bonds = [
+            Bond {
+                in_index: 5,
+                out_index: 0,
+            },
+            Bond {
+                in_index: 4,
+                out_index: 1,
+            },
+            Bond {
+                in_index: 3,
+                out_index: 2,
+            },
+        ];
+        // 7zz's declared order names the set.
+        validate_pack_index_set(&[2, 6, 1, 0], 7, &bonds)
+            .expect("non-ascending order is a set-name, not an error");
+        // The ascending order still names the same set.
+        validate_pack_index_set(&[0, 1, 2, 6], 7, &bonds).expect("ascending order stays valid");
+    }
+
+    #[test]
+    fn pack_indices_refuse_wrong_sets() {
+        let bonds = [
+            Bond {
+                in_index: 5,
+                out_index: 0,
+            },
+            Bond {
+                in_index: 4,
+                out_index: 1,
+            },
+            Bond {
+                in_index: 3,
+                out_index: 2,
+            },
+        ];
+        // A bond-fed input named in the pack set is a header lie.
+        assert!(validate_pack_index_set(&[2, 6, 1, 5], 7, &bonds).is_err());
+        // A duplicate leaves inputs unnamed.
+        assert!(validate_pack_index_set(&[2, 2, 1, 0], 7, &bonds).is_err());
+        // An out-of-range slot is not in the set.
+        assert!(validate_pack_index_set(&[2, 6, 1, 8], 7, &bonds).is_err());
+    }
 
     #[test]
     fn parse_single_copy_coder_folder() {
