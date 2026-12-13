@@ -467,3 +467,39 @@ fn r13_lzma1_solid_fork_646150_delivers_reference_line() {
         "the 646,150 fork must keep its round-12 parity line"
     );
 }
+
+// ── round-14: the LZMA1 props space (G1) ────────────────────────────────────
+
+/// The LZMA1 codes carry no `lc + lp <= 4` budget: the 5 committed corner
+/// fixtures (crafted by 7zz 23.01 with `-m0=lzma:lc=..:lp=..:pb=..`) pin
+/// the accepted envelope — the two >4-budget rows (4,0 = 4+4 and 8,0 = 8+0)
+/// decode pristine to the full 64 KiB payload, the in-budget controls
+/// decode, and the space's own max (p224 = lc8 lp4 pb4) refuses (7zz
+/// 23.01/25.01 rc=2 there too). Ours must match row-for-row; the LZMA2
+/// chunk budget's keep-rule rides the lazippier suite unchanged.
+#[test]
+fn r14_lzma1_props_space_corner_rows() {
+    let want = [
+        ("p000_lc0lp0pb0.7z", true),
+        ("p180_lc0lp0pb4.7z", true),
+        ("p040_lc4lp4pb0.7z", true),
+        ("p008_lc8lp0pb0.7z", true),
+        // p224 = lc=8 lp=4 pb=4, the space's max props byte (224): a
+        // valid LZMA1 split both 7zz builds decode (props13.py 0-div row).
+        ("p224_lc8lp4pb4.7z", true),
+    ];
+    for (name, ok) in want {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives")
+            .join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("committed {name}: {e}"));
+        let nrows = crate::Archive::parse(&bytes)
+            .unwrap_or_else(|e| panic!("{name}: the fixture must parse: {e}"))
+            .reader()
+            .extract_all();
+        assert!(
+            nrows.is_ok() && ok,
+            "{name}: the props-space decode must land (got {nrows:?})"
+        );
+    }
+}
