@@ -503,3 +503,82 @@ fn r14_lzma1_props_space_corner_rows() {
         );
     }
 }
+
+// ── round-15: the LZMA1 dict clamp (H1) + the props-refusal family (H2) ────
+
+/// The LZMA1 dict-size normalization rides `lzippier::decode`
+/// `lzma1_window_size`: 7zz clamps a sub-4096 field up to 4096 (a zero
+/// field clamps too — the sonnet's b_lzma row at `dict=0` refuses for
+/// 7zz because the clamped floor cannot cover the stream's 4845-byte
+/// match, not because 0 is special). Three committed forged fixtures
+/// (header CRC fixed, the coder dict field patched) pin the semantics
+/// against 7zz's measured rows:
+/// - `r15_lzma1_dict2_floor.7z` (the short-distance base, dict=2): the
+///   pre-round-15 literal window refused (`distance 172 exceeds ... (2)`)
+///   while both 7zz builds decode under the clamped floor — ours
+///   decodes too now.
+/// - `r15_lzma1_dict0.7z` (the distance-4845 base, dict=0): both 7zz
+///   builds refuse (the clamped floor cannot cover the match); ours
+///   refuses too.
+/// - `r15_lzma1_dict4096.7z` (the 4845-match base at the floor field):
+///   same shape — the floor field itself cannot cover this stream.
+#[test]
+fn r15_lzma1_dict_clamp_forged_rows() {
+    let fixture = |name: &'static str| {
+        crate::Archive::parse(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("corpora/fixtures/archives")
+                    .join(name),
+            )
+            .unwrap_or_else(|e| panic!("committed {name}: {e}")),
+        )
+        .unwrap_or_else(|e| panic!("{name}: the fixture must parse: {e}"))
+        .reader()
+        .extract_all()
+    };
+    let r = fixture("r15_lzma1_dict2_floor.7z");
+    assert!(
+        r.is_ok(),
+        "dict=2 under the clamped 4 KiB floor decodes (7zz rc=0): {r:?}"
+    );
+    let e = fixture("r15_lzma1_dict0.7z");
+    assert!(
+        e.is_err(),
+        "dict=0 with window-past-floor matches refuses like 7zz"
+    );
+    let e = fixture("r15_lzma1_dict4096.7z");
+    assert!(
+        e.is_err(),
+        "the 4845-match stream at the floor field refuses like 7zz"
+    );
+}
+
+/// The props byte >= 225 refusal (round-15 H2): 7zz raises its
+/// `Unsupported Method` class — ours raises the same wording family at
+/// the decode entry, and the refusal-only rows carry no CRC-FAILED tail
+/// on `t` (the CLI surface's H2 gate). The library row asserts the error
+/// type; the CLI wording rides the CLI strap in study round-15's rows.
+#[test]
+fn r15_props_over_limit_is_unsupported_method() {
+    let e = crate::Archive::parse(
+        &std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r15_props225.7z"),
+        )
+        .expect("committed r15_props225.7z"),
+    )
+    .expect("fixture parses")
+    .reader()
+    .extract_all();
+    match e {
+        Err(err) => {
+            let msg = format!("{err:#?}");
+            assert!(
+                msg.contains("UnsupportedMethod") || msg.contains("unsupported"),
+                "the props-over-224 refusal should decode to the UnsupportedMethod family: {msg}"
+            );
+        }
+        Ok(_) => panic!("props 225 must refuse the decode"),
+    }
+}
