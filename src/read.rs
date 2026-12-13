@@ -4470,15 +4470,16 @@ mod tests {
         bytes[29_775] ^= 0x55;
         let bad = Archive::from_vec(bytes.clone()).unwrap();
         // Flat: the whole-folder decode refuses (the same engine loop the
-        // streamed route uses; the tail guard's class).
+        // streamed route uses; the r9 B3 stream-end rule's class since the
+        // round-11 probe walk retired the pre-write guard's wording).
         let ms = bad.header().main_streams.clone().unwrap();
         let folder = &ms.folders[0];
         let packed = bad.reader().packed_slices_for_folder(folder, &ms).unwrap();
         let flat = pipeline::decode_folder(folder, &packed);
         assert!(flat.is_err(), "the flat decode must refuse the tail flip");
         assert!(
-            format!("{}", flat.unwrap_err()).contains("exhausted the chunk's packed bytes"),
-            "the flat refusal is the strict tail class"
+            format!("{}", flat.unwrap_err()).contains("stream-end state is not zero"),
+            "the flat refusal is the r9 B3 strict stream-end class"
         );
         // Streamed: the extract_all route refuses with the same stop, and
         // the delivered member set carries 7zz's own failing-run shape
@@ -4489,7 +4490,7 @@ mod tests {
         assert!(streamed.is_err(), "the streamed route must refuse");
         let got = streamed.unwrap_err();
         assert!(
-            format!("{got}").contains("exhausted the chunk's packed bytes"),
+            format!("{got}").contains("stream-end state is not zero"),
             "the streamed refusal is the same strict class: {got}"
         );
     }
