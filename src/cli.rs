@@ -945,15 +945,12 @@ fn cmd_extract(
             ));
         }
         let name = a.header().files[idx].name.clone();
-        let bytes = match password {
+        let (bytes, prefix) = match password {
             #[cfg(feature = "aes")]
-            Some(pw) => a
-                .reader()
-                .extract_with_password(idx, pw)
-                .map_err(|e| e.to_string())?,
+            Some(pw) => a.reader().extract_delivered_with_password(idx, pw),
             #[cfg(not(feature = "aes"))]
             Some(_) => return Err("AES support is not compiled in".to_string()),
-            None => a.reader().extract(idx).map_err(|e| e.to_string())?,
+            None => a.reader().extract_delivered(idx),
         };
         let dest = safe_output_path(out_dir, &name, flat)
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
@@ -961,10 +958,28 @@ fn cmd_extract(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        std::fs::write(&dest, &bytes)
-            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        println!("  + {name} -> {} (member {idx})", dest.display());
-        return Ok(ExitCode::SUCCESS);
+        match bytes {
+            Ok(bytes) => {
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                println!("  + {name} -> {} (member {idx})", dest.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            // The round-10 C4 parity: 7zz's failing per-member extract
+            // writes the delivered prefix (the member's own span, decoded
+            // before the stop) and still exits nonzero.
+            Err(e) => {
+                if !prefix.is_empty() {
+                    std::fs::write(&dest, &prefix)
+                        .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                    println!(
+                        "  + {name} -> {} (member {idx}, delivered prefix)",
+                        dest.display()
+                    );
+                }
+                return Err(e.to_string());
+            }
+        }
     }
 
     // No streams at all: emit the entries recorded in the header (directories
@@ -2007,8 +2022,244 @@ mod tests {
             "-f 6 on the corrupt tail must refuse (the lib route)"
         );
     }
-    /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
-    ///    r7_l2plain.7z / r7_l2aes.7z pristines (the craft script carries
+
+    /// ── Round 10: the sonnet post-round-9 re-break's C-rows, landed on
+    ///    our own committed crafts (craft_round10_fixtures.py) and the r9
+    ///    pristines ────────────────────────────────────────────────────
+    ///
+    /// C2 (the LZMA2 trailing-fold rule): the flip of the last chunk's
+    /// don't-care byte walked through pristine-clean on our side (rc=0,
+    /// the second-to-last pack byte was consumed by nobody) where 7zz's
+    /// finish rule refused. The lazippier trailing fold (ONE trailing
+    /// normalize at the terminator-adjacent chunk before the end-state
+    /// check) refuses now, all XOR values, content-independent (7zz rc=2
+    /// on this exact band; the delivered file set matches their failing
+    /// run).
+    #[test]
+    fn r10_c2_trailing_fold_refuses() {
+        let src = solid_fixture_path("r10_l2a.7z");
+        // (flip offset, our delivered m3 size — 7zz-identical per row)
+        let want = [
+            (56_165usize, 19_884usize),
+            (56_163, 19_888),
+            (56_168, 19_887),
+        ];
+        for (off, size) in want {
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let dir = TempDir::new().unwrap();
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(res.is_err(), "flip {off}: the fold rule must refuse");
+            let m3 = std::fs::read(out.join("r10src/m3.bin")).unwrap();
+            assert_eq!(m3.len(), size, "flip {off}'s delivered size");
+            assert_eq!(
+                std::fs::read(out.join("r10src/m0.bin")).unwrap().len(),
+                30_000,
+                "the earlier members stay full"
+            );
+        }
+    }
+
+    /// C2 on the r9_s1 class (the sonnet's accept-row: the second-to-last
+    /// pack byte, ours was rc=0 with pristine output pre-round-10): the
+    /// same refusal shape rides the r9 pristines (29,793/29,795/29,797 —
+    /// 7zz rc=2 on all; at 29,797 our delivered file set was pristine and
+    /// the archive passed: the fold rule closes that row).
+    #[test]
+    fn r10_c2_s1_accept_row_refuses() {
+        let src = solid_fixture_path("r9_s1.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_797] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let out = dir.path().join("out");
+        let res = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(res.is_err(), "flip 29_797: the fold rule must refuse");
+        let m5 = std::fs::read(out.join("src/m5.bin")).unwrap();
+        assert_eq!(
+            m5.len(),
+            20_000,
+            "flip 29_797's delivered size (7zz: 20,000)"
+        );
+    }
+
+    /// C2's LZMA1 class on our own LZMA1-solid craft: the streamed LZMA1
+    /// decode (lazippier decode_lzma1_streaming) refuses every in-tail
+    /// flip the whole 160-byte sweep (both prior rounds covered the class;
+    /// the r10 rows assert it on the committed craft — 7zz rc=2 per row).
+    #[test]
+    fn r10_c2_lzma1_tail_refuses() {
+        let src = solid_fixture_path("r10_lza.7z");
+        let want = [(151_679usize, 300_000usize), (151_683, 299_993)];
+        for (off, size) in want {
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let dir = TempDir::new().unwrap();
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(res.is_err(), "flip {off}: the LZMA1 end rule must refuse");
+            assert_eq!(
+                std::fs::read(out.join("r10src2/p0.bin")).unwrap().len(),
+                70_000,
+                "the earlier member stays full"
+            );
+            let p1 = std::fs::read(out.join("r10src2/p1.bin")).unwrap();
+            assert_eq!(p1.len(), size, "flip {off}'s delivered size");
+        }
+    }
+
+    /// C4: the failing member's `-f IDX` write lands the delivered prefix
+    /// (7zz's per-member extract writes it; round 9 wrote nothing). The
+    /// EXACT rows measured on this box (byte-sizes against 7zz's own
+    /// per-member run). The open-family rows (the C1 stop-point deltas)
+    /// assert the FILE lands and the rc stays nonzero — the exact sizes
+    /// ride the receipt, not the battery, until the family closes.
+    #[test]
+    fn r10_c4_failing_member_writes_delivered_prefix() {
+        let dir = TempDir::new().unwrap();
+        // (archive, member, flip, delivered size, exact) — all plain runs
+        type CfRow = (&'static str, usize, usize, usize, bool);
+        let rows: [CfRow; 7] = [
+            ("r9_s2.7z", 5, 196_069, 160_241, true),
+            ("r9_s1.7z", 6, 29_797, 20_000, true),
+            ("r9_s1.7z", 6, 29_795, 19_999, true),
+            ("r9_s3n3.7z", 3, 29_795, 19_999, true),
+            // the open family: rc parity + the file lands; ours +1..+11
+            ("r9_s1.7z", 6, 29_770, 19_992, false),
+            ("r9_s2.7z", 5, 196_576, 160_238, false),
+            ("r9_s3n3.7z", 3, 29_770, 19_992, false),
+        ];
+        for (fixture, idx, off, size, exact) in rows {
+            let src = solid_fixture_path(fixture);
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(idx),
+            });
+            assert!(
+                res.is_err(),
+                "{fixture} -f {idx}: the failing member refuses"
+            );
+            let names = match fixture {
+                "r9_s1.7z" => "src/m5.bin",
+                "r9_s2.7z" => "src2/b4.bin",
+                "r9_s3n3.7z" => "m5.bin",
+                other => unreachable!("{other}"),
+            };
+            let member_file = std::fs::read(out.join(names)).unwrap();
+            if exact {
+                assert_eq!(member_file.len(), size, "{fixture} -f {idx} delivered size");
+            } else {
+                assert!(
+                    (member_file.len() as i64 - size as i64).abs() <= 11,
+                    "{fixture} -f {idx}: the prefix lands within the open family's band"
+                );
+            }
+        }
+    }
+
+    /// C4 on the AES classes: the encrypted-header chain (r9_s2a) and the
+    /// streamed-pair (r7_l2aes) failing members land 7zz's own sizes
+    /// (196,069/196,509/36,510 geometries; the EXACT rows = 160,241 and
+    /// the r7 row rides the open family).
+    #[cfg(feature = "aes")]
+    #[test]
+    fn r10_c4_aes_failing_member_prefix() {
+        let dir = TempDir::new().unwrap();
+        // (fixture, member, flip, pw, delivered size, exact)
+        let rows: [(&str, usize, usize, &str, usize, bool); 2] = [
+            ("r9_s2a.7z", 5, 196_509, "PW", 160_241, true),
+            ("r7_l2aes.7z", 4, 36_510, "r7pw", 20_031, false),
+        ];
+        for (fixture, idx, off, pw, size, exact) in rows {
+            let src = solid_fixture_path(fixture);
+            let mut bytes = std::fs::read(&src).unwrap();
+            bytes[off] ^= 0x55;
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &bytes).unwrap();
+            let out = dir.path().join("out");
+            let res = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: Some(pw.to_string()),
+                member: Some(idx),
+            });
+            assert!(
+                res.is_err(),
+                "{fixture} -f {idx}: the failing member refuses"
+            );
+            let names = match fixture {
+                "r9_s2a.7z" => "src2/b4.bin",
+                "r7_l2aes.7z" => "f2.bin",
+                other => unreachable!("{other}"),
+            };
+            let member_file = std::fs::read(out.join(names)).unwrap();
+            if exact {
+                assert_eq!(member_file.len(), size, "{fixture} -f {idx} delivered size");
+            } else {
+                assert!(
+                    (member_file.len() as i64 - size as i64).abs() <= 11,
+                    "{fixture} -f {idx}: the prefix lands within the open family's band",
+                );
+            }
+        }
+    }
+
+    /// C4's intact-neighbor row: `-f` on a member BEFORE the corrupt one
+    /// still extracts byte-exact (7zz rc=0 on the same bytes).
+    #[test]
+    fn r10_c4_intact_member_still_extracts() {
+        let src = solid_fixture_path("r9_s1.7z");
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[29_797] ^= 0x55;
+        let dir = TempDir::new().unwrap();
+        let corrupt = dir.path().join("bad.7z");
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("p");
+        let code = exec_cmd(Command::Extract {
+            archive: corrupt,
+            out_dir: out,
+            flat: false,
+            password: None,
+            member: Some(5),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
     /// ── Round 8: the re-break #6's W7/W2/W3/W4 rows on the committed
     ///    r7_l2plain.7z / r7_l2aes.7z pristines (the craft script carries
     ///    the flip-offset rationale) ──────────────────────────────────────

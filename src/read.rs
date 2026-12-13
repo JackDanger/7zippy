@@ -437,7 +437,43 @@ impl<'a> ArchiveReader<'a> {
         // Entries without packed data extract to the empty byte string.
         let slot = self.substream_slot(idx, ms)?;
 
-        self.extract_substream_slot(slot, ms, None)
+        // The `extract(idx)` surface keeps the plain-result shape: the
+        // delivered-prefix companion stays on the reader's probe surface.
+        self.extract_substream_slot(slot, ms, None).0
+    }
+
+    /// The round-10 C4 probe surface: [`extract`](Self::extract)'s result
+    /// together with the member's delivered prefix when its decode refuses.
+    /// On failure the second element carries the decoded-before-stop bytes
+    /// of this member's own span (7zz's failing per-member extract writes
+    /// the prefix; the rc stays nonzero); a success carries an empty prefix.
+    pub fn extract_delivered(&self, idx: usize) -> (SevenZippyResult<Vec<u8>>, Vec<u8>) {
+        let file_count = self.archive.file_count();
+        if idx >= file_count {
+            return (
+                Err(SevenZippyError::invalid_argument(format!(
+                    "file index {idx} out of range (archive has {file_count} files)"
+                ))),
+                Vec::new(),
+            );
+        }
+
+        let ms = match self.archive.header.main_streams.as_ref() {
+            Some(ms) => ms,
+            None => {
+                return (
+                    Err(SevenZippyError::invalid_header(
+                        "archive has no main-streams info",
+                    )),
+                    Vec::new(),
+                )
+            }
+        };
+
+        match self.substream_slot(idx, ms) {
+            Ok(slot) => self.extract_substream_slot(slot, ms, None),
+            Err(e) => (Err(e), Vec::new()),
+        }
     }
 
     /// Extract file `idx` from an AES-encrypted archive using the given password.
@@ -466,7 +502,45 @@ impl<'a> ArchiveReader<'a> {
             })?;
 
         let slot = self.substream_slot(idx, ms)?;
-        self.extract_substream_slot(slot, ms, Some(password))
+        self.extract_substream_slot(slot, ms, Some(password)).0
+    }
+
+    /// The round-10 C4 probe surface for AES runs: [`extract_with_password`]
+    /// (Self::extract_with_password)'s result together with the member's
+    /// delivered prefix when its decode refuses (the calling rule mirrors
+    /// [`extract_delivered`](Self::extract_delivered)).
+    #[cfg(feature = "aes")]
+    pub fn extract_delivered_with_password(
+        &self,
+        idx: usize,
+        password: &str,
+    ) -> (SevenZippyResult<Vec<u8>>, Vec<u8>) {
+        let file_count = self.archive.file_count();
+        if idx >= file_count {
+            return (
+                Err(SevenZippyError::invalid_argument(format!(
+                    "file index {idx} out of range (archive has {file_count} files)"
+                ))),
+                Vec::new(),
+            );
+        }
+
+        let ms = match self.archive.header.main_streams.as_ref() {
+            Some(ms) => ms,
+            None => {
+                return (
+                    Err(SevenZippyError::invalid_header(
+                        "archive has no main-streams info",
+                    )),
+                    Vec::new(),
+                )
+            }
+        };
+
+        match self.substream_slot(idx, ms) {
+            Ok(slot) => self.extract_substream_slot(slot, ms, Some(password)),
+            Err(e) => (Err(e), Vec::new()),
+        }
     }
 
     /// The flat sub-stream slot feeding file `idx`; `None` for entries with no
@@ -632,16 +706,27 @@ impl<'a> ArchiveReader<'a> {
         slot: Option<usize>,
         ms: &container::UnpackedStreams,
         password: Option<&str>,
-    ) -> SevenZippyResult<Vec<u8>> {
+    ) -> (SevenZippyResult<Vec<u8>>, Vec<u8>) {
         let Some(slot) = slot else {
-            return Ok(Vec::new());
+            return (Ok(Vec::new()), Vec::new());
         };
-        let (folder_idx, offset) = ms.folder_offset_for_substream(slot)?;
-        let size = ms.substream_size(slot)?;
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| SevenZippyError::invalid_header("sub-stream size overflow"))?
-            as usize;
+        let (folder_idx, offset) = match ms.folder_offset_for_substream(slot) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), Vec::new()),
+        };
+        let size = match ms.substream_size(slot) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), Vec::new()),
+        };
+        let end = match offset.checked_add(size) {
+            Some(v) => v,
+            None => {
+                return (
+                    Err(SevenZippyError::invalid_header("sub-stream size overflow")),
+                    Vec::new(),
+                )
+            }
+        } as usize;
         let password_fp = memo_password_fingerprint(password);
 
         {
@@ -654,15 +739,25 @@ impl<'a> ArchiveReader<'a> {
                     self.memo_hits
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if cached.output.len() < end {
-                        return Err(SevenZippyError::truncated(format!(
-                            "folder {folder_idx} decoded to {} bytes but sub-stream {slot} \
-                             needs bytes {offset}..{end}",
-                            cached.output.len()
-                        )));
+                        let cached_len = cached.output.len();
+                        let start = (offset as usize).min(cached_len);
+                        let cached_prefix = cached.output[start..].to_vec();
+                        return (
+                            Err(SevenZippyError::truncated(format!(
+                                "folder {folder_idx} decoded to {} bytes but sub-stream {slot} \
+                                 needs bytes {offset}..{end}",
+                                cached_len
+                            ))),
+                            cached_prefix,
+                        );
                     }
                     let slice = &cached.output[offset as usize..end];
-                    Self::verify_one_substream_crc(ms, folder_idx, slot, slice, password)?;
-                    return Ok(slice.to_vec());
+                    let verified =
+                        Self::verify_one_substream_crc(ms, folder_idx, slot, slice, password);
+                    return match verified {
+                        Ok(()) => (Ok(slice.to_vec()), Vec::new()),
+                        Err(e) => (Err(e), Vec::new()),
+                    };
                 }
             }
         }
@@ -670,7 +765,10 @@ impl<'a> ArchiveReader<'a> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let folder = &ms.folders[folder_idx];
-        let packed_refs = self.packed_slices_for_folder(folder, ms)?;
+        let packed_refs = match self.packed_slices_for_folder(folder, ms) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), Vec::new()),
+        };
         let folder_out = match decode_folder_route(folder, &packed_refs, password) {
             Ok(out) => out,
             Err(whole_err) => {
@@ -699,16 +797,30 @@ impl<'a> ArchiveReader<'a> {
                             let remapped = password.is_some()
                                 && pipeline::aes_folder::has_aes_coder(folder)
                                 && matches!(bounded_err, SevenZippyError::Coder(_));
-                            if remapped {
-                                return Err(SevenZippyError::Coder(
+                            let err = if remapped {
+                                SevenZippyError::Coder(
                                     "Data Error in encrypted file. Wrong password?".into(),
-                                ));
-                            }
-                            return Err(bounded_err);
+                                )
+                            } else {
+                                bounded_err
+                            };
+                            return (
+                                Err(err),
+                                self.streamed_member_prefix(
+                                    folder,
+                                    &packed_refs,
+                                    offset,
+                                    end as u64,
+                                    password,
+                                ),
+                            );
                         }
                     };
-                    Self::verify_one_substream_crc(ms, folder_idx, slot, &bounded, password)?;
-                    return Ok(bounded);
+                    match Self::verify_one_substream_crc(ms, folder_idx, slot, &bounded, password) {
+                        Ok(()) => {}
+                        Err(e) => return (Err(e), Vec::new()),
+                    }
+                    return (Ok(bounded), Vec::new());
                 }
                 // F5's class-switch rides the whole-decode path too (the
                 // last member's span covers the output, so the bounded
@@ -719,31 +831,51 @@ impl<'a> ArchiveReader<'a> {
                     && pipeline::aes_folder::has_aes_coder(folder)
                     && matches!(whole_err, SevenZippyError::Coder(_))
                 {
-                    return Err(SevenZippyError::Coder(
-                        "Data Error in encrypted file. Wrong password?".into(),
-                    ));
+                    return (
+                        Err(SevenZippyError::Coder(
+                            "Data Error in encrypted file. Wrong password?".into(),
+                        )),
+                        self.streamed_member_prefix(
+                            folder,
+                            &packed_refs,
+                            offset,
+                            end as u64,
+                            password,
+                        ),
+                    );
                 }
-                return Err(whole_err);
+                return (
+                    Err(whole_err),
+                    self.streamed_member_prefix(folder, &packed_refs, offset, end as u64, password),
+                );
             }
         };
         if folder_out.len() < end {
-            return Err(SevenZippyError::truncated(format!(
-                "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs \
-                 bytes {offset}..{end}",
-                folder_out.len()
-            )));
+            let start = (offset as usize).min(folder_out.len());
+            let delivered = folder_out[start..].to_vec();
+            return (
+                Err(SevenZippyError::truncated(format!(
+                    "folder {folder_idx} decoded to {} bytes but sub-stream {slot} needs \
+                     bytes {offset}..{end}",
+                    folder_out.len()
+                ))),
+                delivered,
+            );
         }
         // Decode-complete gate, per member (T8): the CALL's own sub-stream
         // is verified against its digest before anything is stored, so a
         // wrong password's garbage never reaches the memo (a corrupt fill
         // errors out and caches nothing).
-        Self::verify_one_substream_crc(
+        match Self::verify_one_substream_crc(
             ms,
             folder_idx,
             slot,
             &folder_out[offset as usize..end],
             password,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(e) => return (Err(e), Vec::new()),
+        }
         let output = std::sync::Arc::new(folder_out);
         *self
             .memo
@@ -753,7 +885,40 @@ impl<'a> ArchiveReader<'a> {
             password: password_fp,
             output: std::sync::Arc::clone(&output),
         });
-        Ok(output[offset as usize..end].to_vec())
+        (Ok(output[offset as usize..end].to_vec()), Vec::new())
+    }
+
+    /// The member's delivered prefix when its decode refuses (the round-10
+    /// C4 probe surface): re-walk the folder with the streamed
+    /// delivered-prefix walker and clip the fragments to the member's own
+    /// span. A single-packed-stream folder carries the streamed shapes (the
+    /// round-10 salvage families); anything else delivers nothing, matching
+    /// the whole-decode route's refusal only.
+    fn streamed_member_prefix(
+        &self,
+        folder: &container::Folder,
+        packed_refs: &[&'a [u8]],
+        offset: u64,
+        end: u64,
+        password: Option<&str>,
+    ) -> Vec<u8> {
+        if packed_refs.len() != 1 {
+            return Vec::new();
+        }
+        let packed = packed_refs[0];
+        let mut out: Vec<u8> = Vec::new();
+        let _walk_err =
+            self.streamed_folder_prefix(folder, packed, password, &mut |pos: u64, frag: &[u8]| {
+                let clip_start = pos.min(end).max(offset);
+                let clip_end = (pos + frag.len() as u64).min(end).max(offset);
+                if clip_end > clip_start {
+                    out.extend_from_slice(
+                        &frag[(clip_start - pos) as usize..(clip_end - pos) as usize],
+                    );
+                }
+                Ok(())
+            });
+        out
     }
     /// The per-Reader decode memo's counters: `(hits, misses)` over the
     /// calls this reader has served so far (several counters, since the
@@ -2392,29 +2557,6 @@ impl<'a> ArchiveReader<'a> {
             let plain =
                 match crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared) {
                     Ok(p) => p,
-                    Err(e) => return SalvageOutcome::Linkage(Some(e)),
-                };
-            return self.salvage_lzma1_stream_over(plan, &plain, folder, targets);
-        }
-        #[cfg(feature = "aes")]
-        if password.is_some()
-            && folder.coders.len() == 2
-            && folder.bonds.len() == 1
-            && folder.bonds[0].in_index == 1
-            && folder.bonds[0].out_index == 0
-            && folder.coders[0].method_id == container::MethodId::aes_sha256()
-            && folder.coders[1].method_id == container::MethodId::lzma()
-            && folder.coders[1].num_in_streams == 1
-            && folder.coders[1].num_out_streams == 1
-        {
-            let decrypt = match password {
-                Some(pw) => pipeline::aes_folder::AesDecryptCoder::new(&folder.coders[0], pw),
-                None => return SalvageOutcome::Ineligible,
-            };
-            let declared = folder.unpack_sizes.first().copied().unwrap_or(0);
-            let plain =
-                match crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared) {
-                    Ok(d) => d,
                     Err(e) => return SalvageOutcome::Linkage(Some(e)),
                 };
             return self.salvage_lzma1_stream_over(plan, &plain, folder, targets);
