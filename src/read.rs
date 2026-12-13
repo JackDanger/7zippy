@@ -505,9 +505,10 @@ impl<'a> ArchiveReader<'a> {
         self.extract_substream_slot(slot, ms, Some(password)).0
     }
 
-    /// The round-10 C4 probe surface for AES runs: [`extract_with_password`]
-    /// (Self::extract_with_password)'s result together with the member's
-    /// delivered prefix when its decode refuses (the calling rule mirrors
+    /// The round-10 C4 probe surface for AES runs:
+    /// [`extract_with_password`](Self::extract_with_password)'s result
+    /// together with the member's delivered prefix when its decode
+    /// refuses (the calling rule mirrors
     /// [`extract_delivered`](Self::extract_delivered)).
     #[cfg(feature = "aes")]
     pub fn extract_delivered_with_password(
