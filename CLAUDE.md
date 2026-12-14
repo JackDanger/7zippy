@@ -11,6 +11,7 @@
 3. **UPDATE `STATUS.md` IN EVERY PR** — it is the source of truth for our position. Every commit touching `src/` must update the corresponding row in `STATUS.md`.
 4. **ORACLE TESTS ARE NOT OPTIONAL** — all codec implementations must pass round-trip tests against the `7zz` CLI. Missing oracle tests = incomplete work.
 5. **OPUS DELEGATES, SONNET AND HAIKU IMPLEMENT** — this repo uses an agent orchestration model. Opus (oversight-only) reads `STATUS.md`, dispatches agents, and reviews. Sonnet (judgment work) and Haiku (mechanical work) do all implementation. See the [Iteration Loop](#iteration-loop) below and `memory/7zippy-opus-oversight-only.md`.
+6. **STANDING ROWS ARE RUN BY THE HARNESS, NOT CLAIMED** — a "zero diverging" claim is banked only as a `scripts/fleet/zfleet probe` receipt (path + digest; since #180 each receipt carries `binary_sha256`, so compare identity before reading counts). Each round's external sonnet re-break (headless, banked as `study/claude-disproof/roundNN-rebreak.md`) then tries to break the round's claim; the verdict lands as its own receipt PR.
 
 ## Production Routing (Phase C scaffolding)
 
