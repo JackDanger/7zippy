@@ -60,7 +60,16 @@ def survey():
     print(f"merged main: {gh(['api','repos/JackDanger/7zippy/commits/main','--jq','.sha[0:10]'])}")
     lr = latest_receipt()
     print(f"last DL receipt: {lr or '(none)'}")
-    if lr: print(open(lr).read()[-800:])
+    if lr:
+        try:
+            hdr = json.loads(open(lr).readline())
+            rows = [json.loads(l) for l in open(lr).readlines()[1:] if l.startswith("{")]
+            ok = sorted({r["row"] for r in rows if r.get("counts") and r["counts"][-1] == 0})
+            bad = [(r["row"], r.get("counts")) for r in rows if r.get("counts") and r["counts"][-1] != 0]
+            miss = [r["row"] for r in rows if r.get("status") == "MISSING"]
+            print(f"  build {hdr.get('build')} rows {len(rows)}: clean={ok or '-'} nonzero={bad or '-'} missing={miss or '-'}")
+        except Exception as e:
+            print(f"  (unparsed: {e})")
     print()
     print("## open PRs (7zippy)")
     prs = json.loads(gh(["pr","list","--repo","JackDanger/7zippy","--state","open",
