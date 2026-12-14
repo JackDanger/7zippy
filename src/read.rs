@@ -3072,7 +3072,11 @@ impl<'a> ArchiveReader<'a> {
                         if offset >= delivered_end {
                             continue;
                         }
-                        let delivered = offset.saturating_add(size).min(delivered_end);
+                        // Member-relative: the ExtractTarget fd is the member's
+                        // own file (writes land at span-relative offsets), so
+                        // the trim count = the bytes delivered INTO this
+                        // member, never the folder-stream's absolute end.
+                        let delivered = delivered_end.saturating_sub(offset).min(size);
                         if let Some(target) = targets[idx].as_ref() {
                             target.trim_to_delivered(delivered);
                         }

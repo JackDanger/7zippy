@@ -101,26 +101,21 @@ pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
             // their surface bit is clear (7zz accepts the b0=0x40 b1=0x10
             // blob at exactly 4 bytes: salt=0+1, iv=1+0). The length must
             // equal 2+salt+iv exactly; a b0 with NO flag bits (b0&0xC0==0)
-            // is valid at length exactly 1; cycles>24 = Unsupported.
+            // is valid at length exactly 1; the cycles>24 band refuses
+            // inside the AesDecryptCoder (round-21 N1: the flag-set extent
+            // check runs first, 7zz's measured ordering).
             // Everything that parses derives a wrong key with the
             // password-flow verdict — that face never rides this band.
             let Some(b0) = props.first().copied() else {
                 return false; // absent: the password-flow class
             };
-            let cycles = b0 & 0x3f;
             // The no-flag face first (the measured micro): a b0 with NO
             // salt/iv bits is valid at length exactly 1 and ONLY there —
             // longer records refuse even at the exact 2+salt+iv extents
-            // (7zz UNSUP) — and the len-1 face rides both cycles bands
-            // (0x23's >24 cycles classed wrong-password on 7zz, not UNSUP).
+            // (7zz UNSUP) — and the bare record's cycles>24 = 7zz's
+            // Unsupported (the bare 0x3f rows).
             if (b0 & 0xC0) == 0 {
                 return props.len() != 1;
-            }
-            // The cycles band: >24 refuses the salt/iv-bearing records in
-            // 7zz's Unsupported class (before the password flow's
-            // ciphertext faces can steal the verdict).
-            if cycles > 24 {
-                return true;
             }
             let salt = ((b0 >> 7) & 1) as usize + (b1_salt_nibble(props) as usize);
             let iv = ((b0 >> 6) & 1) as usize + (b1_iv_nibble(props) as usize);
