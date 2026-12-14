@@ -182,19 +182,32 @@ fn default_aes_props() -> lockzippy::decrypt::AesProperties {
 }
 
 /// The decode-side props gate: parse-or-default per the round-20 face, then
-/// the cycles band in 7zz's class (Unsupported; `7zAes.cpp:278` refuses
-/// E_NOTIMPL beyond 24). The parse-error face rides the default key — the
-/// class-2 wording family measured `/tmp/e19/props_all.out`: an unpresentable
-/// record decodes to the wrong-password verdict, never "invalid AES
-/// properties length".
+/// the cycles band in 7zz's class. The band law (round-22, the a2 grid vs
+/// both builds): cycles 25..0x3e = Unsupported on both builds (the parse
+/// succeeds on those shapes, so the refusal must NOT ride the default
+/// fallback); cycles == 0x3f is 7zz's parse-order exception — its no-KDF
+/// mode rides the decrypt face on both builds (the flagged 0x3f rows land
+/// the wrong-password class), so the zero-iteration key derives the same
+/// class without running an unreachable 2^63 KDF (the L3-DoS band keeps
+/// its rows). The unpresentable-record face stays the round-20 default-key
+/// flow (the wrong-password verdict, never "invalid AES properties
+/// length").
 #[cfg(feature = "aes")]
 fn decode_aes_props(
     coder: &AesDecryptCoder,
 ) -> SevenZippyResult<lockzippy::decrypt::AesProperties> {
-    let aes_props = lockzippy::decrypt::AesProperties::parse(&coder.props)
+    let mut aes_props = lockzippy::decrypt::AesProperties::parse(&coder.props)
         .unwrap_or_else(|_| default_aes_props());
-    if aes_props.num_cycles_power > 24 {
+    let cycles = aes_props.num_cycles_power;
+    if cycles > 24 && cycles != 0x3f {
         return Err(SevenZippyError::unsupported_method(coder.method_id.clone()));
+    }
+    if cycles == 0x3f {
+        // The no-KDF mode: the key law beyond the 2^24 band is an upstream
+        // question — both builds measured on the wrong-flow class — so the
+        // zero-iteration derivation keeps the decrypt face without the
+        // DoS rounds.
+        aes_props.num_cycles_power = 0;
     }
     Ok(aes_props)
 }
