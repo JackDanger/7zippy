@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""zfleet — the deterministic fleet-truth CLI. No agent claims, only measured rows.
+
+Subcommands:
+  zfleet survey                       — one flat table: merged head, open PRs+CI, live lanes, last DL receipt
+  zfleet probe [--rows r1,r2|all]     — re-run the standing DL sweeps against the merged main's release
+                                        build and write ONE timestamped receipt per run
+  zfleet db                           — print every DL receipt's per-row status as one ledger
+
+Standing rows (the probe battery): each row = (name, cwd, script, args); scripts already live
+in the disproof scratch lanes and drive the 7zippy-disproof release build.
+"""
+import os, sys, subprocess, json, time, hashlib, re
+
+HOME   = "/home/termag/termag/projects"
+LANE   = f"{HOME}/7zippy-disproof"
+CENSUS = f"{HOME}/7zippy-census"
+REPO   = f"{HOME}/7zippy"
+ZZ     = ["/usr/local/bin/7zz", f"{REPO}/vendor/bin/7zz"]
+DL     = "/tmp/fleet-tools/DL"
+PFX    = "zfleet-DL"
+
+ROWS = [
+    ("pristine130", "/tmp/r14", "pristine12.py", ["130"]),
+    ("exh_lzma",    "/tmp/e19", "exh.py",        ["lzma"]),
+    ("exh_lzma2",   "/tmp/e19", "exh.py",        ["lzma2"]),
+    ("exh_delta",   "/tmp/e19", "exh.py",        ["delta"]),
+    ("patch512",    "/tmp/r14", "patch.py",      []),
+    ("comp16",      "/tmp/e17", "comp16.py",     []),
+    ("props300",    "/tmp/r14", "sweep.py",      ["300"]),
+    ("fork",        "/tmp/e16", "a1.py",         []),
+    ("a4_compound", "/tmp/e16", "a4.py",         []),
+]
+
+def sh(a, cwd=None, timeout=7200):
+    return subprocess.run(a, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+def gh(a):
+    p = sh(["gh"]+[str(x) for x in a])
+    if p.returncode != 0:
+        print(f"[gh rc={p.returncode}] {p.stderr.strip()[:200]}", file=sys.stderr)
+    return p.stdout.strip()
+
+def head_sha():
+    return sh(["git","-C",LANE,"rev-parse","--short","HEAD"]).stdout.strip()
+
+def build_release():
+    print("[build] cargo build --release at", head_sha())
+    p = sh(["cargo","build","--release","--quiet"], cwd=LANE)
+    if p.returncode:
+        print("[build FAIL]", p.stdout[-800:], p.stderr[-800:])
+        sys.exit(2)
+
+def receipts():
+    if not os.path.isdir(DL): return []
+    return sorted(f for f in os.listdir(DL) if f.startswith(PFX) and f.endswith(".jsonl"))
+
+def survey():
+    print("# zfleet survey\n")
+    print(f"merged main: {gh(['api','repos/JackDanger/7zippy/commits/main','--jq','.sha[0:10]'])}")
+    lr = latest_receipt()
+    print(f"last DL receipt: {lr or '(none)'}")
+    if lr: print(open(lr).read()[-800:])
+    print()
+    print("## open PRs (7zippy)")
+    prs = json.loads(gh(["pr","list","--repo","JackDanger/7zippy","--state","open",
+                         "--json","number,title,headRefName,statusCheckRollup"]) or "[]")
+    for p in prs:
+        cs = ", ".join(
+            f"{c.get('name','')[:16]}:{(c.get('conclusion') or c.get('status') or '?')[:6]}"
+            for c in p.get("statusCheckRollup", [])[:6])
+        print(f"  #{p['number']} {p['headRefName'][:34]} :: {p['title'][:44]}")
+        print(f"      checks: {cs}")
+    for r in ("xzippy","deltazippy","jumpzippy","bzippy2"):
+        prsn = json.loads(gh(["pr","list","--repo",f"JackDanger/{r}","--state","open","--json","number,title"]) or "[]")
+        if prsn:
+            print(f"## {r} open PRs")
+            for p in prsn:
+                print(f"  #{p['number']} {p['title'][:60]}")
+    print("\n## kimi lanes")
+    lanes = (sh(["tmux","ls","-F","#{session_name}"]).stdout or "").split()
+    for s in lanes:
+        if not s.startswith(("jz",)):  continue
+        c = sh(["tmux","capture-pane","-t",s,"-p","-S","-30"])
+        if c.returncode: continue
+        ctx = work = "?"
+        for line in c.stdout.splitlines():
+            ls = line.strip()
+            if ls.startswith("context:"):
+                tail = ls.split("context:")[1].strip()
+                ctx = tail.split("%")[0].strip(" (") + "%" if "%" in tail else tail[:14]
+            if "Working" in line or "thinking" in line: work = "run"
+        print(f"  {s:10} ctx={ctx} state={work if work!='?' else 'idle'}")
+
+def latest_receipt():
+    r = receipts()
+    return os.path.join(DL, r[-1]) if r else None
+
+def run_row(row):
+    name, cwd, script, args = row
+    sp = os.path.join(cwd, script)
+    if not os.path.isfile(sp):
+        return {"row": name, "status": "MISSING", "script": sp, "rc": None, "ms": 0}
+    t0 = time.time()
+    p = sh(["python3","-I","-u",script]+args, cwd=cwd, timeout=4*3600)
+    body = p.stdout or ""
+    rec = {"row": name, "cmd": f"{script} {' '.join(args)}".strip(),
+           "cwd": cwd, "rc": p.returncode, "ms": int((time.time()-t0)*1000),
+           "stdout_tail": (body[-4000:] if p.stdout else "")}
+    import re
+    counts = re.findall(r"(?:bad rows?|bad|diverging|diverge|flagged)\D*(\d+)", body)
+    if counts:
+        rec["counts"] = [int(x) for x in counts][-4:]
+    rec["status"] = "ok" if p.returncode == 0 else "nonzero"
+    return rec
+
+def probe(keep=None):
+    build_release()
+    rows = [r for r in ROWS if not keep or r[0] in keep]
+    sha = head_sha()
+    os.makedirs(DL, exist_ok=True)
+    rec = os.path.join(DL, f"{PFX}-{sha}-{int(time.time())}.jsonl")
+    hdr = json.dumps({"format":"zfleet-DL","t0":time.time(),"build":sha,
+                      "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE})
+    with open(rec, "w") as w:
+        w.write(hdr + "\n")
+        for row in rows:
+            r = run_row(row)
+            w.write(json.dumps(r) + "\n")
+            w.flush()
+            print(f"[{r['row']}] rc={r.get('rc')} status={r['status']} counts={r.get('counts')}")
+    h = hashlib.sha256(open(rec,"rb").read()).hexdigest()[:16]
+    with open(rec.replace(".jsonl",".sha"), "w") as w:
+        w.write(h + "\n")
+    md = rec.replace(".jsonl",".md")
+    with open(md, "w") as w:
+        w.write(f"# zfleet DL probe — build {sha}\n\nrows: {[r[0] for r in ROWS]}\nreceipt: {rec}\ndigest: {h}\n")
+    print("receipt:", rec)
+    print("digest: ", h)
+    return rec
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a: print(__doc__); sys.exit(2)
+    if a[0] == "survey":
+        survey()
+    elif a[0] == "probe":
+        keep = None
+        if len(a) > 2 and a[1] == "--rows":
+            keep = set(a[2].split(","))
+        print("rows:", [r[0] for r in ROWS if not keep or r[0] in keep])
+        probe(keep)
+    elif a[0] == "db":
+        lr = latest_receipt()
+        print(open(lr).read() if lr else "no receipts")
+    else:
+        print(__doc__); sys.exit(2)
