@@ -13,7 +13,7 @@ in the disproof scratch lanes and drive the 7zippy-disproof release build.
 import os, sys, subprocess, json, time, hashlib, re
 
 HOME   = "/home/termag/termag/projects"
-LANE   = f"{HOME}/7zippy-disproof"
+LANE   = os.environ.get("ZFLEET_LANE", f"{HOME}/7zippy-disproof")
 CENSUS = f"{HOME}/7zippy-census"
 REPO   = f"{HOME}/7zippy"
 ZZ     = ["/usr/local/bin/7zz", f"{REPO}/vendor/bin/7zz"]
@@ -50,6 +50,16 @@ def build_release():
     if p.returncode:
         print("[build FAIL]", p.stdout[-800:], p.stderr[-800:])
         sys.exit(2)
+
+BINARY = os.path.join(LANE,"target","release","7zippy")
+
+def binary_identity():
+    if not os.path.isfile(BINARY):
+        return {"note": "no release binary built in the probe lane"}
+    b = open(BINARY,"rb").read()
+    return {"binary_path": BINARY,
+            "binary_sha256": hashlib.sha256(b).hexdigest()[:16]}
+
 
 def receipts():
     if not os.path.isdir(DL): return []
@@ -130,7 +140,9 @@ def probe(keep=None):
     os.makedirs(DL, exist_ok=True)
     rec = os.path.join(DL, f"{PFX}-{sha}-{int(time.time())}.jsonl")
     hdr = json.dumps({"format":"zfleet-DL","t0":time.time(),"build":sha,
-                      "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE})
+                      "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE,
+                      **binary_identity(),
+                      "caveat":"build = the tree zfleet builds; row scripts own their OWN hardcoded OURS paths (e.g. /tmp/e19/lib.py) and may exercise a DIFFERENT binary — compare binary_sha256 before reading counts"})
     with open(rec, "w") as w:
         w.write(hdr + "\n")
         for row in rows:
@@ -150,7 +162,7 @@ def probe(keep=None):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if not a: print(__doc__); sys.exit(2)
+    if not a or a[0] in ("--help","-h","help"): print(__doc__); sys.exit(0)
     if a[0] == "survey":
         survey()
     elif a[0] == "probe":
