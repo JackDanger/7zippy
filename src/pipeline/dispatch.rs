@@ -19,8 +19,50 @@ use crate::pipeline::{Coder, CopyCoder};
 /// - [`SevenZippyError::MissingCoder`] — the codec is known but its feature flag is
 ///   disabled for this build.
 /// - [`SevenZippyError::UnsupportedMethod`] — the method ID is not recognised at all.
+///
+/// The coder-visible props-shape band (round-18 B2): a props blob whose
+/// width the coder cannot accept refuses the method with 7zz's Unsupported
+/// Method class at the dispatch entry, BEFORE any decode route runs, so
+/// the zero-byte-fold/CRC face cannot surface through the valid-ID door.
+/// Measured by `/tmp/e18/props18.py` against 7zz 23.01 + 25.01: the Copy,
+/// Deflate, Deflate64, BZip2, BCJ2 and AES family takes no props blob at
+/// all; Delta, PPMd and LZMA2 take exactly one byte; LZMA takes exactly
+/// the five-byte props+dict record. Semantic violations inside a
+/// well-formed blob (the LZMA lc/lp/pb splits, the r14/r15 family; the
+/// AES cycle band) keep their own decode-side classes. The BCJ filters'
+/// zero-or-four band and the LZMA1 byte-band live in the dispatch arms
+/// (round-14/15/17).
+pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
+    match method_id {
+        [0x00]                                    // Copy
+        | [0x04, 0x01, 0x08]                      // Deflate
+        | [0x04, 0x01, 0x09]                      // Deflate64
+        | [0x04, 0x02, 0x02]                      // BZip2
+        | [0x03, 0x03, 0x01, 0x1B]                // BCJ2
+            => !props.is_empty(),
+        // The one-byte/blob families: an EMPTY blob stays the constructor's
+        // own default-distance shape (the pre-band behavior); a NON-empty
+        // blob at a foreign width is the measured B2 rejection set.
+        [0x03] | [0x21] => {
+            !props.is_empty() && props.len() != 1
+        } // Delta / LZMA2
+        [0x03, 0x04, 0x01] => {
+            !props.is_empty() && props.len() != 5
+        } // PPMd (order + 4-byte mem, the layer2/4 shapes)
+        [0x03, 0x01, 0x01] => {
+            !props.is_empty() && props.len() != 5 && props.len() != 13
+        } // LZMA (5 = props+dict; 13 = the extended blob, 7zz accepts both)
+        _ => false,
+    }
+}
+
 pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
     let m = coder_meta.method_id.0.as_slice();
+    if dispatch_props_are_foreign(m, &coder_meta.properties) {
+        return Err(SevenZippyError::unsupported_method(
+            coder_meta.method_id.0.clone(),
+        ));
+    }
     match m {
         // Zero-length method id (coder flag byte 0x00): 7zz reads and decodes
         // this as Copy, so honor it (adversarial parity: 7zz accepts, the

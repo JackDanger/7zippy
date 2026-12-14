@@ -642,7 +642,7 @@ dependencies = [
 name = "jumpzippier"
 version = "0.0.2"
 dependencies = [
- "lzma-rust2",
+ "lzma-rust2 0.26.1",
  "thiserror",
 ]
 
@@ -650,7 +650,7 @@ dependencies = [
 name = "jumpzippy"
 version = "0.0.1"
 dependencies = [
- "lzma-rust2",
+ "lzma-rust2 0.16.2",
  "thiserror",
 ]
 
@@ -658,7 +658,7 @@ dependencies = [
 name = "lazippy"
 version = "0.0.1"
 dependencies = [
- "lzma-rust2",
+ "lzma-rust2 0.16.2",
  "thiserror",
 ]
 
@@ -739,6 +739,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47bb1e988e6fb779cf720ad431242d3f03167c1b3f2b1aae7f1a94b2495b36ae"
 dependencies = [
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1029,6 +1038,7 @@ dependencies = [
  "jumpzippy",
  "lazippy",
  "lockzippy",
+ "lzma-rust2 0.26.1",
  "memmap2",
  "pippyzippy",
  "sha2 0.11.3",
@@ -1423,7 +1433,7 @@ name = "xzippy"
 version = "0.1.0"
 dependencies = [
  "lazippy",
- "lzma-rust2",
+ "lzma-rust2 0.16.2",
  "thiserror",
 ]
 

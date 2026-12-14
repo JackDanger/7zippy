@@ -1809,6 +1809,21 @@ pub(crate) enum ExtractTarget {
     Digest(std::sync::Arc<std::sync::Mutex<DigestAcc>>),
 }
 
+impl ExtractTarget {
+    /// Trim a file destination to the delivered length (the round-18 B3
+    /// write-then-refuse: 7zz's failing run truncates the member's own file
+    /// at the delivered end — the fd pool pre-sized it to the span, and a
+    /// short delivery leaves a zero tail unless the file is re-cut).
+    /// No-op for the digest targets.
+    pub(crate) fn trim_to_delivered(&self, delivered: u64) {
+        if let ExtractTarget::File { dest, pool, .. } = self {
+            if let Ok(f) = pool.get_or_open(dest) {
+                let _ = f.set_len(delivered);
+            }
+        }
+    }
+}
+
 /// Fragment-CRC accumulator for one member (one sub-stream slot).
 #[derive(Default)]
 pub(crate) struct DigestAcc {
@@ -2829,11 +2844,20 @@ impl<'a> ArchiveReader<'a> {
         targets: &[Option<ExtractTarget>],
         debug: bool,
     ) -> SevenZippyResult<()> {
+        // The props-shape band before every plan branch (round-18 B2): the
+        // copy plan and the streaming branch bypass `coder_for`, so the
+        // foreign-blob refusals (7zz's Unsupported Method class) run here —
+        // ahead of any bytes moving.
+        let ms = self.ms()?;
+        let folder = &ms.folders[plan.folder_idx];
+        for c in &folder.coders {
+            if crate::pipeline::dispatch_props_are_foreign(&c.method_id.0, &c.properties) {
+                return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
+            }
+        }
         if plan.copy {
             return self.write_copy_plan_to_targets(plan, targets);
         }
-        let ms = self.ms()?;
-        let folder = &ms.folders[plan.folder_idx];
         // The engine-streaming axis (the memory-axis audit's open row): a
         // single-coder BZip2 folder decodes block-by-block straight into the
         // member targets — the folder output never exists whole (the sink
@@ -2950,6 +2974,39 @@ impl<'a> ArchiveReader<'a> {
         // Sub-stream accounting: the collect route validates every member's
         // span against the decoded output; the target route does too — a
         // member outside the folder's stream is a header lie, not a gap.
+        // The round-18 B3 write-then-refuse (the a9's valid-BCJ-ID slot
+        // class): a decoded stream that comes up short of a member's span
+        // before the strict accounting refuses = 7zz lands every member's
+        // intersecting span (the member's own file trimmed at the delivered
+        // end) and refuses with its Data Error class after. ours fans the
+        // short output and trims, then keeps the Coder-corrupt refusal.
+        let decoded_len = decoded.len() as u64;
+        let short_member = plan.members.iter().copied().find(|&(_, offset, size)| {
+            offset
+                .checked_add(size)
+                .map(|end| offset < decoded_len && end > decoded_len)
+                .unwrap_or(false)
+        });
+        if short_member.is_some() {
+            fan_spans(&plan.members, targets, 0, &decoded)?;
+            for &(idx, offset, size) in &plan.members {
+                if offset >= decoded_len {
+                    continue;
+                }
+                let delivered = offset.saturating_add(size).min(decoded_len);
+                if let Some(target) = targets[idx].as_ref() {
+                    target.trim_to_delivered(delivered);
+                }
+            }
+            return Err(SevenZippyError::Coder(
+                format!(
+                    "corrupt folder {} stream: decoded output is {decoded_len} bytes, \
+                     sub-stream needs more-bytes",
+                    plan.folder_idx,
+                )
+                .into(),
+            ));
+        }
         for &(idx, offset, size) in &plan.members {
             let end = offset
                 .checked_add(size)
