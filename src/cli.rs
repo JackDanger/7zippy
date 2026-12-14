@@ -1115,7 +1115,7 @@ fn cmd_extract(
             // its own digest; a refused one stays absent (7zz's failing-run
             // shape: intact siblings land, the corrupt member's partial
             // bytes stay 7zz-internal).
-            match a.reader().extract(i) {
+            match a.reader().extract_delivered(i).0 {
                 Ok(bytes) => {
                     if dest.is_dir() {
                         std::fs::remove_dir_all(&dest)

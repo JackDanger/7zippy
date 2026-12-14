@@ -57,7 +57,15 @@ impl PpmdCoder {
         // record refuse at 7zz's Unsupported Method class — the PPMd
         // backend's own "Wrong PPMd parameter" wording rides the rc decode
         // face only.
-        if order < 2 || mem_size < 1 << 11 || mem_size == u32::MAX || props.iter().all(|&b| b == 0)
+        // The ceiling face (round-21 N2, measured on both 7zz builds; the
+        // e20 n2 rows): order > 64 and mem extents from 0xFFFFFFDC through
+        // 0xFFFFFFFE land 7zz's Unsupported — those extents declare a
+        // model carve the PPMd engine cannot honor (the MAX value rides
+        // the same face); mem 0xFFFFFFDB and below rides the rc decode
+        // face (7zz's Data Error at its setup, ours at rc parity).
+        if !(2..=64).contains(&order)
+            || !(1 << 11..=0xFFFFFFDB).contains(&mem_size)
+            || props.iter().all(|&b| b == 0)
         {
             return Err(SevenZippyError::unsupported_method(vec![0x03, 0x04, 0x01]));
         }
