@@ -664,13 +664,19 @@ fn make_coder(method: &str) -> SevenZippyResult<Box<dyn Coder>> {
         ("bzip2", _) => Ok(Box::new(crate::pipeline::bzip2::Bzip2Coder)),
         #[cfg(feature = "ppmd")]
         ("ppmd", _) => Ok(Box::new(crate::pipeline::ppmd::PpmdCoder::new())),
+        // BCJ2 is a documented feature-gap on this surface (round-19 D67):
+        // the write path is the library's `ArchiveBuilder::add_bcj2_file`
+        // only — the CLI's one-folder-per-file shape and the 4-pack BCJ2
+        // folder layout do not fit the single-stream `-m` chain parser.
         ("", _) => Err(SevenZippyError::not_yet_implemented(
             "method; supported -m methods: \
-             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd",
+             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd; \
+             BCJ2 reads everywhere and writes via the library's              ArchiveBuilder::add_bcj2_file (not exposed as a CLI method)",
         )),
         _ => Err(SevenZippyError::not_yet_implemented(
             "method; supported -m methods: \
-             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd",
+             copy, lzma[:SIZE], lzma2[:SIZE], deflate, deflate64, bzip2, ppmd; \
+             BCJ2 reads everywhere and writes via the library's              ArchiveBuilder::add_bcj2_file (not exposed as a CLI method)",
         )),
     }
 }

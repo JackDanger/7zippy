@@ -36,11 +36,22 @@ fn copy_coder_is_identity_on_small_input() {
 /// When built with `--features lzma` (the default), dispatch returns a live
 /// `LzmaCoder` backed by lazippy.
 ///
+/// The r19 props band arms `coder_for`: the LZMA family carries exactly the
+/// 5+ byte props record (an empty/absent blob = 7zz's Unsupported Method
+/// face, /tmp/e19/table19.out lzma rows), so this unit builds the canonical
+/// lc3/lp0/pb2 meta instead of the no-props convenience form.
+///
 /// When built without the `lzma` feature, dispatch returns
 /// `SevenZippyError::MissingCoder { name: "LZMA" }`.
 #[test]
 fn lzma_coder_dispatches() {
-    let result = coder_for(&MethodId::lzma());
+    let meta = crate::container::Coder {
+        method_id: MethodId::lzma(),
+        num_in_streams: 1,
+        num_out_streams: 1,
+        properties: vec![0x5d, 0x00, 0x60, 0x00, 0x00],
+    };
+    let result = crate::pipeline::coder_for(&meta);
     #[cfg(feature = "lzma")]
     {
         // LZMA is wired — must succeed.
@@ -227,9 +238,19 @@ fn bcj2_cannot_ride_a_stage_slot() {
 
 /// When built with `--features delta` (the default), dispatch returns a live
 /// `DeltaCoder`. When built without, returns `MissingCoder`.
+///
+/// The r19 props band: Delta carries exactly one props byte (the distance;
+/// any value decodes — /tmp/e19/table19.out), so this unit builds a real
+/// delta meta (`7z a` writes the distance byte).
 #[test]
 fn delta_dispatches_or_is_missing() {
-    let result = coder_for(&MethodId::delta());
+    let meta = crate::container::Coder {
+        method_id: MethodId::delta(),
+        num_in_streams: 1,
+        num_out_streams: 1,
+        properties: vec![0x03],
+    };
+    let result = crate::pipeline::coder_for(&meta);
     #[cfg(feature = "delta")]
     {
         let coder = result.expect("Delta coder must be available when delta feature is enabled");

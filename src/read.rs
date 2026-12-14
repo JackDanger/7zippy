@@ -2685,7 +2685,43 @@ impl<'a> ArchiveReader<'a> {
         let lz_stage = folder.coders.iter().rposition(|c| {
             c.method_id == container::MethodId::lzma2()
                 || c.method_id == container::MethodId::lzma()
-        })?;
+        });
+        let Some(lz_stage) = lz_stage else {
+            // No LZ stage anywhere (the round-19 R7 shape: a real filter
+            // or Copy ID forged into the LZMA2 slot — every stage is a
+            // whole-buffer transform). 7zz's face: the pack walks
+            // straight through the 1:1 stages and the final stage's
+            // output delivers to the member spans; the stream-size
+            // contradiction (pack length != the declared unpack size)
+            // refuses the graph — the delivered prefix stays on disk.
+            let mut buffer: Vec<u8> = packed.to_vec();
+            for c in &folder.coders {
+                let decoded_head = match pipeline::coder_for(c) {
+                    Ok(c) => crate::pipeline::Coder::decode_owned(
+                        &*c,
+                        buffer.clone(),
+                        buffer.len() as u64,
+                    ),
+                    Err(e) => return Some(e),
+                };
+                buffer = match decoded_head {
+                    Ok(b) => b,
+                    Err(e) => return Some(e),
+                };
+            }
+            if !buffer.is_empty() {
+                let copy = buffer.clone();
+                if let Err(io_e) = sink(0, &copy) {
+                    return Some(io_e);
+                }
+            }
+            return (buffer.len() as u64 != unpack_total).then(|| {
+                SevenZippyError::Coder(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chain stream-size contradiction (no LZ stage)",
+                )))
+            });
+        };
         // Head coders: everything up to the LZ stage (the head decode is a
         // linear transform of the whole stream — a corrupt member's rc
         // state does not break it).
@@ -2722,14 +2758,55 @@ impl<'a> ArchiveReader<'a> {
                 .first()
                 .copied()
                 .unwrap_or(0);
-            pipeline::lzma2::decode_lzma2_fragments(
-                &buffer,
-                props_byte,
-                unpack_total,
-                &mut |pos: u64, frag: &[u8]| sink(pos, frag),
-            )
-            .err()
-            .map(|e| SevenZippyError::Coder(Box::new(e)))
+            // The tail coders ride the assembled LZ-stage prefix (the
+            // round-19 R6/R7 fix): a LZMA2 stage followed by an output
+            // filter (the `bcjlzma` family) must NOT fan its fragments
+            // into the member spans — the member bytes are the FINAL
+            // stage's output. The rc-run fragments are stage output; the
+            // tails transform what arrived and the tail-fan delivers the
+            // prefix at parity (a 1:1 filter runs, a refusing tail
+            // delivers nothing — 7zz writes no member when its final
+            // stage fails before the first byte).
+            if folder.coders.len() == lz_stage + 1 {
+                pipeline::lzma2::decode_lzma2_fragments(
+                    &buffer,
+                    props_byte,
+                    unpack_total,
+                    &mut |pos: u64, frag: &[u8]| sink(pos, frag),
+                )
+                .err()
+                .map(|e| SevenZippyError::Coder(Box::new(e)))
+            } else {
+                let mut stage_out: Vec<u8> = Vec::new();
+                let lz_err = pipeline::lzma2::decode_lzma2_fragments(
+                    &buffer,
+                    props_byte,
+                    unpack_total,
+                    &mut |_pos: u64, frag: &[u8]| {
+                        stage_out.extend_from_slice(frag);
+                        Ok(())
+                    },
+                )
+                .err()
+                .map(|e| SevenZippyError::Coder(Box::new(e)));
+                for c in &folder.coders[lz_stage + 1..] {
+                    let coder = match pipeline::coder_for(c) {
+                        Ok(c) => c,
+                        Err(e) => return Some(e),
+                    };
+                    stage_out = match crate::pipeline::Coder::decode_owned(&*coder, stage_out, 0) {
+                        Ok(b) => b,
+                        Err(e) => return Some(e),
+                    };
+                }
+                if !stage_out.is_empty() {
+                    let copy = stage_out.clone();
+                    if let Err(io_e) = sink(0, &copy) {
+                        return Some(io_e);
+                    }
+                }
+                lz_err
+            }
         } else {
             // The LZMA1 stage: the streamed entry holds its own buffer and
             // delivers through the shared flush-before-refusal ordering; the
@@ -2925,7 +3002,35 @@ impl<'a> ArchiveReader<'a> {
         mem_probe::count(branch);
         mem_probe::sample(branch);
         let t_job = debug.then(Instant::now);
-        let decoded = decode_folder_route(folder, &plan.packed, password);
+        // The BCJ2 route carries the mixer's partial output on the error
+        // face (the round-19 R8 fix): a refused run fans the prefix into
+        // the member spans and cuts each member's file at the delivered
+        // end — 7zz's failing `x` leaves the same cut-short member file.
+        #[cfg(feature = "bcj2")]
+        let decoded: SevenZippyResult<Vec<u8>> =
+            if pipeline::bcj2_folder::is_bcj2_lzma_folder(folder) {
+                let (result, prefix) =
+                    pipeline::bcj2_folder::decode_bcj2_folder_with_prefix(folder, &plan.packed);
+                if result.is_err() && !prefix.is_empty() {
+                    fan_spans(&plan.members, targets, 0, &prefix)?;
+                    let delivered_end = prefix.len() as u64;
+                    for &(idx, offset, size) in &plan.members {
+                        if offset >= delivered_end {
+                            continue;
+                        }
+                        let delivered = offset.saturating_add(size).min(delivered_end);
+                        if let Some(target) = targets[idx].as_ref() {
+                            target.trim_to_delivered(delivered);
+                        }
+                    }
+                }
+                result
+            } else {
+                decode_folder_route(folder, &plan.packed, password)
+            };
+        #[cfg(not(feature = "bcj2"))]
+        let decoded: SevenZippyResult<Vec<u8>> =
+            decode_folder_route(folder, &plan.packed, password);
         mem_probe::sample(branch);
         let t_decode = t_job.map(|t| t.elapsed());
         if let (Some(refs), Some(decode)) = (Some(&plan.packed), t_decode) {
