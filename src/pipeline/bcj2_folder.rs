@@ -215,6 +215,12 @@ pub fn decode_bcj2_folder_with_prefix(
         /// `with_prefix` hands them to the extract slice's span fan, which
         /// 7zz delivers as the member's cut-short file.
         partial: std::cell::RefCell<Vec<u8>>,
+        /// The first branch-stage refusal on the salvage path (round-22
+        /// B3): 7zz streams the branch LZ stages and the mixer in one pass,
+        /// so a corrupt pack still delivers partial members before the
+        /// Data Error — the first failing LZ stage's error is the face.
+        /// `None` keeps the pre-B3 error order.
+        stage_err: std::cell::RefCell<Option<SevenZippyError>>,
         /// The password run's key material holder (round-20, the pristine
         /// AES+BCJ2 lane): an AES-carrying BCJ2 folder — 7zz writes four
         /// pack-level 7zAES ciphers at `-mf=BCJ2 -p` — resolves the same
@@ -225,6 +231,34 @@ pub fn decode_bcj2_folder_with_prefix(
     }
 
     impl<'a> Graph<'a> {
+        /// The BCJ2 mixer pass (the round-19 R8 face + the round-22 B3
+        /// stage salvage): the mixer's read-to-end leaves every byte it
+        /// laid down before a backend refusal in `mixed`; the Graph stashes
+        /// the prefix so the route can fan it into the member spans on the
+        /// error face (7zz delivers the same prefix — its failing `x` cuts
+        /// the member's file at the pre-refusal length). A staged feeder's
+        /// refusal wins the error face over the mixer's own (7zz's face =
+        /// the failing branch stage's Data Error).
+        fn run_mixer(&self, resolved: &[Vec<u8>], out_size: u64) -> Vec<u8> {
+            let readers: Vec<std::io::Cursor<&[u8]>> = resolved
+                .iter()
+                .map(|b| std::io::Cursor::new(b.as_slice()))
+                .collect();
+            let mut reader = lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
+            let mut mixed = Vec::with_capacity(out_size as usize);
+            let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
+                .err()
+                .map(jumpzippier::error::JumpzippierError::backend)
+                .map(|e| SevenZippyError::Coder(Box::new(e)));
+            self.partial.borrow_mut().extend_from_slice(&mixed);
+            if let Some(e) = mix_err {
+                if self.stage_err.borrow().is_none() {
+                    *self.stage_err.borrow_mut() = Some(e);
+                }
+            }
+            mixed
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn resolve(&mut self, depth: usize, ci: usize) -> SevenZippyResult<Vec<u8>> {
             if depth > self.depth_cap {
@@ -263,28 +297,7 @@ pub fn decode_bcj2_folder_with_prefix(
                 for f in feeds {
                     resolved.push(f?);
                 }
-                let readers: Vec<std::io::Cursor<&[u8]>> = resolved
-                    .iter()
-                    .map(|b| std::io::Cursor::new(b.as_slice()))
-                    .collect();
-                let mut reader = lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
-                let mut mixed = Vec::with_capacity(out_size as usize);
-                // The round-19 R8 face: the mixer's read-to-end leaves every
-                // byte it laid down before the backend refusal in `mixed`;
-                // the Graph stashes the prefix so the route can fan it into
-                // the member spans on the error face (7zz delivers the same
-                // prefix — its failing `x` cuts the member's file at the
-                // pre-refusal length). `decode_4streams` discarded the
-                // partial with the error.
-                let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
-                    .err()
-                    .map(jumpzippier::error::JumpzippierError::backend)
-                    .map(|e| SevenZippyError::Coder(Box::new(e)));
-                self.partial.borrow_mut().extend_from_slice(&mixed);
-                if let Some(e) = mix_err {
-                    return Err(e);
-                }
-                mixed
+                self.run_mixer(&resolved, out_size)
             } else {
                 // Every other coder in the graph is single-in/single-out
                 // (the shape validator pinned it). The feeder is one slot.
@@ -317,7 +330,31 @@ pub fn decode_bcj2_folder_with_prefix(
                 };
                 #[cfg(not(feature = "aes"))]
                 let decoder = crate::pipeline::coder_for(c)?;
-                decoder.decode(&input, out_size)?
+                // The round-22 B3 stage salvage: 7zz streams the branch LZ
+                // stages and the BCJ2 mixer in one pass — a corrupt branch
+                // pack delivers the stage's decoded prefix into the mixer
+                // (partial members) and the stage's Data Error refuses the
+                // run. A whole-buffer refusal here dropped the prefix (the
+                // b1c flip band: 816 rows where ours delivered nothing).
+                // Only the LZ stages salvage (the other ids' refusals =
+                // the r17 unknown-ID / props classes: 7zz delivers none);
+                // an AES cipher stage keeps the password-flow face.
+                if c.method_id == crate::container::MethodId::lzma2()
+                    || c.method_id == crate::container::MethodId::lzma()
+                {
+                    match decoder.decode(&input, out_size) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            let partial = salvage_stage_prefix(c, &input, out_size);
+                            if self.stage_err.borrow().is_none() {
+                                *self.stage_err.borrow_mut() = Some(e);
+                            }
+                            partial
+                        }
+                    }
+                } else {
+                    decoder.decode(&input, out_size)?
+                }
             };
             self.cache[ci] = Some(out.clone());
             Ok(out)
@@ -366,6 +403,7 @@ pub fn decode_bcj2_folder_with_prefix(
         cache: vec![None; folder.coders.len()],
         depth_cap: 16,
         partial: std::cell::RefCell::new(Vec::new()),
+        stage_err: std::cell::RefCell::new(None),
         #[cfg(feature = "aes")]
         password,
     };
@@ -373,6 +411,7 @@ pub fn decode_bcj2_folder_with_prefix(
         Ok(o) => o,
         Err(e) => {
             let prefix = std::mem::take(&mut *graph.partial.borrow_mut());
+            let e = graph.stage_err.borrow_mut().take().unwrap_or(e);
             return (Err(e), prefix);
         }
     };
@@ -380,20 +419,55 @@ pub fn decode_bcj2_folder_with_prefix(
         // The short-decode face: the produced (short) stream rides the
         // partial stash and the run refuses — the extract slice fans it
         // and cuts each member's file at the delivered end.
-        *graph.partial.borrow_mut() = out.clone();
-        let prefix = std::mem::take(&mut *graph.partial.borrow_mut());
-        return (
-            Err(SevenZippyError::Coder(
+        let prefix = out.clone();
+        let e = graph.stage_err.borrow_mut().take().unwrap_or_else(|| {
+            SevenZippyError::Coder(
                 format!(
                     "corrupt BCJ2 folder stream: decoded output is {} bytes, the folder declares {final_size}",
                     out.len()
                 )
                 .into(),
-            )),
-            prefix,
-        );
+            )
+        });
+        return (Err(e), prefix);
+    }
+    // The B3 success face: a branch stage refused after delivering the
+    // full declared bytes (the rc end-state corruption class) — the
+    // members are complete but the run still refuses, like 7zz's
+    // Data Error with the file set on disk.
+    if let Some(e) = graph.stage_err.borrow_mut().take() {
+        return (Err(e), out);
     }
     (Ok(out), Vec::new())
+}
+
+/// The branch-stage prefix salvage (round-22 B3): stream the LZ stage's
+/// fragments into a buffer, keeping whatever decoded before the mid-stream
+/// refusal (7zz's streaming stage does the same into its mixer feed).
+#[cfg(feature = "bcj2")]
+fn salvage_stage_prefix(c: &crate::container::Coder, input: &[u8], out_size: u64) -> Vec<u8> {
+    let mut stage: Vec<u8> = Vec::new();
+    {
+        let mut sink = |pos: u64, frag: &[u8]| {
+            let _ = pos;
+            stage.extend_from_slice(frag);
+            Ok::<(), SevenZippyError>(())
+        };
+        if c.method_id == crate::container::MethodId::lzma2() {
+            let props = c.properties.first().copied().unwrap_or(0);
+            let _ = crate::pipeline::lzma2::decode_lzma2_fragments_metered(
+                input, props, out_size, out_size, &mut sink,
+            );
+        } else if c.method_id == crate::container::MethodId::lzma() {
+            let _ = crate::pipeline::lzma::decode_lzma1_fragments(
+                input,
+                &c.properties,
+                out_size,
+                &mut sink,
+            );
+        }
+    }
+    stage
 }
 
 /// The public folder shape: decode a BCJ2 folder to its packed-stream

@@ -170,10 +170,28 @@ impl Coder for Lzma2Coder {
 /// a `Coder` error; a target write failure as the engine's io error).
 ///
 /// Returns the total decoded length.
+/// The folder-declared output meter (`meter_total`): the chunk-grammar gate
+/// refuses a chunk whose declared unpacked output passes the folder's
+/// declared stream total (round-22 B4, measured vs both 7zz builds); the
+/// bounded per-member caller passes the folder's real total while its walk
+/// bound stays the member's byte span. Everything else = the natural walk.
 pub(crate) fn decode_lzma2_fragments(
     packed: &[u8],
     props_byte: u8,
     unpack_size: u64,
+    fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
+) -> SevenZippyResult<usize> {
+    decode_lzma2_fragments_metered(packed, props_byte, unpack_size, unpack_size, fragment)
+}
+
+/// [`decode_lzma2_fragments`] with the meter split from the walk bound (the
+/// bounded caller's shape: the member end walks, the folder's declared total
+/// meters).
+pub(crate) fn decode_lzma2_fragments_metered(
+    packed: &[u8],
+    props_byte: u8,
+    unpack_size: u64,
+    meter_total: u64,
     fragment: &mut dyn FnMut(u64, &[u8]) -> SevenZippyResult<()>,
 ) -> SevenZippyResult<usize> {
     struct Fan<'f> {
@@ -206,7 +224,13 @@ pub(crate) fn decode_lzma2_fragments(
         pos: 0,
         abort: None,
     };
-    let res = lazippier::decode::decode_7z_streaming(packed, &[props_byte], unpack_size, &mut fan);
+    let res = lazippier::decode::decode_7z_streaming_declared(
+        packed,
+        &[props_byte],
+        unpack_size,
+        meter_total.max(unpack_size),
+        &mut fan,
+    );
     match fan.abort.take() {
         Some(e) => Err(e),
         None => {

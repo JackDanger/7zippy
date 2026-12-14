@@ -669,11 +669,13 @@ impl<'a> ArchiveReader<'a> {
             ));
         };
 
+        let folder_declared = folder.unpack_sizes.last().copied().unwrap_or(0);
         let mut out: Vec<u8> = Vec::with_capacity(end - offset);
-        pipeline::lzma2::decode_lzma2_fragments(
+        pipeline::lzma2::decode_lzma2_fragments_metered(
             &lzma2_input,
             props_byte,
             end as u64,
+            folder_declared,
             &mut |pos: u64, frag: &[u8]| {
                 let frag_end = pos + frag.len() as u64;
                 let lo = pos.max(offset as u64);
@@ -2871,17 +2873,34 @@ impl<'a> ArchiveReader<'a> {
                 })
                 .unwrap_or(1 << 24);
             let pb = props.first().copied().unwrap_or(0);
-            let mut stage_sink: Vec<u8> = Vec::new();
+            let mut stage_out: Vec<u8> = Vec::new();
             let walk = lazippier::decode::decode_lzma1_streaming(
                 &buffer,
                 pb,
                 dict_len,
                 unpack_total,
-                &mut stage_sink,
+                &mut stage_out,
             );
             let lz_err = walk.err().map(|e| SevenZippyError::Coder(Box::new(e)));
-            if !stage_sink.is_empty() {
-                let data = stage_sink.clone();
+            // The r19 R6/R7 law rides LZMA1 chains too (round-22 B2): the
+            // tail coders own the member bytes (the rc-run fragments are
+            // stage output). The forged filter/uploads slot consults
+            // `coder_for` here — a refusing tail delivers nothing (7zz
+            // writes no member when its final stage fails before the first
+            // byte), and a valid tail chain delivers the final stage's
+            // output, byte-for-best.
+            for c in &folder.coders[lz_stage + 1..] {
+                let coder = match pipeline::coder_for(c) {
+                    Ok(c) => c,
+                    Err(e) => return Some(e),
+                };
+                stage_out = match crate::pipeline::Coder::decode_owned(&*coder, stage_out, 0) {
+                    Ok(b) => b,
+                    Err(e) => return Some(e),
+                };
+            }
+            if !stage_out.is_empty() {
+                let data = stage_out.clone();
                 if let Err(io_e) = sink(0, &data) {
                     return Some(io_e);
                 }
@@ -3511,13 +3530,20 @@ impl<'a> ArchiveReader<'a> {
         // The streamed route's F5 class-switch: the pair's decoder-stage
         // errors (the decrypt stage or the LZMA2 walk over the decrypted
         // bytes) carry 7zz's `Data Error in encrypted file. Wrong
-        // password?` on a real AES-carrying folder (7zz's own wording —
-        // measured on the same corrupt bytes).
+        // password?` on a real AES-carrying folder (7zz's own words —
+        // measured on the same corrupt bytes). The props-gate refusals ride
+        // their own class instead: the cycles>24 band and an unpresentable
+        // record surface 7zz's `Unsupported Method` (round-22 B1 — the
+        // mapped face must not swallow the parse/cycles gate).
         let data_err =
             || SevenZippyError::Coder("Data Error in encrypted file. Wrong password?".into());
         let lzma2_stream =
-            crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared)
-                .map_err(|_| data_err())?;
+            crate::pipeline::Coder::decode_owned(&decrypt, packed.to_vec(), declared).map_err(
+                |e| match e {
+                    SevenZippyError::UnsupportedMethod { .. } => e,
+                    _ => data_err(),
+                },
+            )?;
         let members = plan.members.as_slice();
         let mut folds = MemberCrcFolds::new(plan.members.as_slice(), &plan.crcs);
         let mut stream_end = 0u64;
