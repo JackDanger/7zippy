@@ -1038,6 +1038,7 @@ dependencies = [
  "jumpzippy",
  "lazippy",
  "lockzippy",
+ "lzma-rust2 0.26.1",
  "memmap2",
  "pippyzippy",
  "sha2 0.11.3",

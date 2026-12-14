@@ -674,8 +674,34 @@ pub fn encode_aes_lzma2_folder_with_coder(
 pub fn encode_bcj2_folder(plaintext: &[u8]) -> SevenZippyResult<(Vec<Vec<u8>>, Folder)> {
     use crate::container::Bond;
 
-    // Step 1: BCJ2 split.
-    let [main_raw, call, jump, rc] = jumpzippier::encode::encode_4streams(plaintext);
+    // Step 1: BCJ2 split — the SDK-faithful writer pair (lzma-rust2 0.26's
+    // Bcj2Writer, the mirror of the 0.26 Bcj2Reader the decode side wraps):
+    // branches targeting inside the declared stream convert, the rest keep
+    // their bytes plain with the range-coder "0" bit — exactly 7zz's own
+    // encoder semantics (Bcj2Enc.c). The old hand-rolled here-only-1-bits
+    // encoder (jumpzippier::encode) wrote 4-stream layouts the reference
+    // read could not carry for x86-like mixed markers (the round-18 B1
+    // class). The writer rides 7zippy's own lockfile line (0.26.1) so the
+    // seeded density rows compile against the same semantics in CI; the
+    // sibling checkout is a path dep whose committed HEAD stayed pre-bump.
+    let outputs: [Vec<u8>; 4] = {
+        use lzma_rust2_26::filter::bcj2::{Bcj2Options, Bcj2Writer};
+        use std::io::Write as _;
+        let outputs: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let options = Bcj2Options {
+            uncompressed_size: Some(plaintext.len() as u64),
+            relative_limit: Bcj2Options::RELATIVE_LIMIT_DEFAULT,
+        };
+        let mut writer =
+            Bcj2Writer::new(outputs, &options).expect("Bcj2Writer accepts the four outputs");
+        writer
+            .write_all(plaintext)
+            .expect("in-memory BCJ2 encode cannot fail on io");
+        writer
+            .finish()
+            .expect("finish flushes the range coder into the buffers")
+    };
+    let [main_raw, call, jump, rc] = outputs;
 
     // Step 2: LZMA-compress the main stream.
     const DICT_SIZE: u32 = 1 << 20; // 1 MiB — fast in tests
