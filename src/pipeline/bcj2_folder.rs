@@ -27,6 +27,7 @@
 
 use crate::container::{Folder, MethodId};
 use crate::error::{SevenZippyError, SevenZippyResult};
+use crate::pipeline::Coder;
 
 /// Is this a BCJ2 folder the dedicated graph route can decode?
 ///
@@ -65,11 +66,14 @@ pub fn is_bcj2_lzma_folder(folder: &Folder) -> bool {
 /// errors from the LZMA/LZMA2 branch decoders and the mixer propagate. The
 /// second element of the pair holds the partial output on the error face
 /// (the mixer bytes the pre-fix `decode_4streams` discarded) — empty on
-/// success.
+/// success. `password` decrypts the pack-level 7zAES ciphers 7zz adds at
+/// `-mf=BCJ2 -p` (round-20, the pristine AES+BCJ2 lane); `None` is the plain
+/// decode (an AES-carrying folder without a password refuses inline).
 #[cfg(feature = "bcj2")]
 pub fn decode_bcj2_folder_with_prefix(
     folder: &Folder,
     packed_streams: &[&[u8]],
+    password: Option<&str>,
 ) -> (SevenZippyResult<Vec<u8>>, Vec<u8>) {
     if !is_bcj2_lzma_folder(folder) {
         return (
@@ -211,6 +215,13 @@ pub fn decode_bcj2_folder_with_prefix(
         /// `with_prefix` hands them to the extract slice's span fan, which
         /// 7zz delivers as the member's cut-short file.
         partial: std::cell::RefCell<Vec<u8>>,
+        /// The password run's key material holder (round-20, the pristine
+        /// AES+BCJ2 lane): an AES-carrying BCJ2 folder — 7zz writes four
+        /// pack-level 7zAES ciphers at `-mf=BCJ2 -p` — resolves the same
+        /// bond graph with the decrypt stages swapped in at each cipher's
+        /// coder. `None` keeps the plain decode.
+        #[cfg(feature = "aes")]
+        password: Option<&'a str>,
     }
 
     impl<'a> Graph<'a> {
@@ -230,61 +241,84 @@ pub fn decode_bcj2_folder_with_prefix(
                 .unpack_sizes
                 .get(self.coder_out_base[ci])
                 .unwrap_or(&0);
-            let out =
-                if c.num_in_streams == 4 && c.num_out_streams == 1 && c.method_id == self.bcj2_id {
-                    // The BCJ2 coder's props blob nominally carries four branch
-                    // start offsets (`1B` coder props, varints), but the r19
-                    // mixer sweep measured both 7zz builds refusing EVERY
-                    // non-empty record at the Unsupported Method class
-                    // (/tmp/e19/table.out b2_* rows) — so the band's rule is
-                    // the absent/empty face only, raised in 7zz's class.
-                    if !c.properties.is_empty() {
-                        return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
+            let out = if c.num_in_streams == 4
+                && c.num_out_streams == 1
+                && c.method_id == self.bcj2_id
+            {
+                // The BCJ2 coder's props blob nominally carries four branch
+                // start offsets (`1B` coder props, varints), but the r19
+                // mixer sweep measured both 7zz builds refusing EVERY
+                // non-empty record at the Unsupported Method class
+                // (/tmp/e19/table.out b2_* rows) — so the band's rule is
+                // the absent/empty face only, raised in 7zz's class.
+                if !c.properties.is_empty() {
+                    return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
+                }
+                let in_base = self.coder_in_base[ci];
+                let feeds = [0usize, 1, 2, 3].map(|k| {
+                    let slot = in_base + k;
+                    self.feed(depth, ci, slot)
+                });
+                let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(4);
+                for f in feeds {
+                    resolved.push(f?);
+                }
+                let readers: Vec<std::io::Cursor<&[u8]>> = resolved
+                    .iter()
+                    .map(|b| std::io::Cursor::new(b.as_slice()))
+                    .collect();
+                let mut reader = lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
+                let mut mixed = Vec::with_capacity(out_size as usize);
+                // The round-19 R8 face: the mixer's read-to-end leaves every
+                // byte it laid down before the backend refusal in `mixed`;
+                // the Graph stashes the prefix so the route can fan it into
+                // the member spans on the error face (7zz delivers the same
+                // prefix — its failing `x` cuts the member's file at the
+                // pre-refusal length). `decode_4streams` discarded the
+                // partial with the error.
+                let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
+                    .err()
+                    .map(jumpzippier::error::JumpzippierError::backend)
+                    .map(|e| SevenZippyError::Coder(Box::new(e)));
+                self.partial.borrow_mut().extend_from_slice(&mixed);
+                if let Some(e) = mix_err {
+                    return Err(e);
+                }
+                mixed
+            } else {
+                // Every other coder in the graph is single-in/single-out
+                // (the shape validator pinned it). The feeder is one slot.
+                if c.num_in_streams != 1 || c.num_out_streams != 1 {
+                    return Err(SevenZippyError::invalid_header(format!(
+                        "multi-stream coder {ci} inside the BCJ2 pack graph"
+                    )));
+                }
+                let input = self.feed(depth, ci, self.coder_in_base[ci])?;
+                // The 7zAES cipher head (round-20, the pristine AES+BCJ2
+                // lane): with a password the four pack-level ciphers
+                // decrypt their pack slices inside the bond graph —
+                // 7zz's own face; without one (or without the aes
+                // feature) the missing-coder flow is pre-banded
+                // upstream (the decode_folder gate).
+                #[cfg(feature = "aes")]
+                let decoder: Box<dyn Coder> = if crate::pipeline::aes_folder::is_aes_coder(c) {
+                    match self.password {
+                        Some(pw) => {
+                            Box::new(crate::pipeline::aes_folder::AesDecryptCoder::new(c, pw))
+                        }
+                        None => {
+                            return Err(SevenZippyError::encrypted_content(
+                                        "archive is AES-encrypted; use extract_with_password() and supply a password",
+                                    ));
+                        }
                     }
-                    let in_base = self.coder_in_base[ci];
-                    let feeds = [0usize, 1, 2, 3].map(|k| {
-                        let slot = in_base + k;
-                        self.feed(depth, ci, slot)
-                    });
-                    let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(4);
-                    for f in feeds {
-                        resolved.push(f?);
-                    }
-                    let readers: Vec<std::io::Cursor<&[u8]>> = resolved
-                        .iter()
-                        .map(|b| std::io::Cursor::new(b.as_slice()))
-                        .collect();
-                    let mut reader =
-                        lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
-                    let mut mixed = Vec::with_capacity(out_size as usize);
-                    // The round-19 R8 face: the mixer's read-to-end leaves every
-                    // byte it laid down before the backend refusal in `mixed`;
-                    // the Graph stashes the prefix so the route can fan it into
-                    // the member spans on the error face (7zz delivers the same
-                    // prefix — its failing `x` cuts the member's file at the
-                    // pre-refusal length). `decode_4streams` discarded the
-                    // partial with the error.
-                    let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
-                        .err()
-                        .map(jumpzippier::error::JumpzippierError::backend)
-                        .map(|e| SevenZippyError::Coder(Box::new(e)));
-                    self.partial.borrow_mut().extend_from_slice(&mixed);
-                    if let Some(e) = mix_err {
-                        return Err(e);
-                    }
-                    mixed
                 } else {
-                    // Every other coder in the graph is single-in/single-out
-                    // (the shape validator pinned it). The feeder is one slot.
-                    if c.num_in_streams != 1 || c.num_out_streams != 1 {
-                        return Err(SevenZippyError::invalid_header(format!(
-                            "multi-stream coder {ci} inside the BCJ2 pack graph"
-                        )));
-                    }
-                    let input = self.feed(depth, ci, self.coder_in_base[ci])?;
-                    let r0 = crate::pipeline::coder_for(c)?.decode(&input, out_size);
-                    r0?
+                    crate::pipeline::coder_for(c)?
                 };
+                #[cfg(not(feature = "aes"))]
+                let decoder = crate::pipeline::coder_for(c)?;
+                decoder.decode(&input, out_size)?
+            };
             self.cache[ci] = Some(out.clone());
             Ok(out)
         }
@@ -332,6 +366,8 @@ pub fn decode_bcj2_folder_with_prefix(
         cache: vec![None; folder.coders.len()],
         depth_cap: 16,
         partial: std::cell::RefCell::new(Vec::new()),
+        #[cfg(feature = "aes")]
+        password,
     };
     let out = match graph.resolve(0, final_coder) {
         Ok(o) => o,
@@ -364,5 +400,5 @@ pub fn decode_bcj2_folder_with_prefix(
 /// bytes, the pre-round-19 signature (errors only, no partial out).
 #[cfg(feature = "bcj2")]
 pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
-    decode_bcj2_folder_with_prefix(folder, packed_streams).0
+    decode_bcj2_folder_with_prefix(folder, packed_streams, None).0
 }

@@ -249,9 +249,12 @@ fn aes_kdf_cycles_out_of_band_is_rejected_cleanly() {
         .reader()
         .extract_with_password(0, "pw")
         .expect_err("out-of-band KDF cycles must not decode");
+    // The round-20 face (measured both 7zz builds): the out-of-band KDF
+    // row refuses in 7zz's Unsupported Method class (the band gate runs
+    // before the decrypt flow); the KDF never runs (NOT a 2^51-round burn).
     assert!(
-        format!("{err}").contains("num_cycles_power"),
-        "expected the shape-named KDF band rejection (and NOT a 2^51-round CPU burn), got: {err}"
+        matches!(err, crate::SevenZippyError::UnsupportedMethod { .. }),
+        "expected the cycles-band refusal in 7zz's Unsupported class, got: {err}"
     );
 }
 
