@@ -115,6 +115,27 @@ def latest_receipt():
     r = receipts()
     return os.path.join(DL, r[-1]) if r else None
 
+def row_bins(rows):
+    """The binaries the row scripts themselves hardcode (OURS= paths) — sha256 each."""
+    import hashlib
+    bins = {}
+    seen_scripts = set()
+    for row in rows:
+        name, cwd, script, args = row
+        for f in (script, "lib.py", "h.py"):
+            fp = os.path.join(cwd, f)
+            if not os.path.isfile(fp) or fp in seen_scripts: continue
+            seen_scripts.add(fp)
+            for line in open(fp, errors="replace"):
+                if "7zippy" not in line: continue
+                for token in line.split('"'):
+                    if token.startswith("/") and "7zippy" in token and token.endswith("7zippy"):
+                        bins.setdefault(token, "MISSING" if not os.path.isfile(token) else None)
+    sha = lambda p: hashlib.sha256(open(p,"rb").read()).hexdigest()[:16]
+    for p in list(bins):
+        bins[p] = sha(p) if os.path.isfile(p) else "MISSING"
+    return bins
+
 def run_row(row):
     name, cwd, script, args = row
     sp = os.path.join(cwd, script)
@@ -142,6 +163,7 @@ def probe(keep=None):
     hdr = json.dumps({"format":"zfleet-DL","t0":time.time(),"build":sha,
                       "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE,
                       **binary_identity(),
+                      "row_bins": row_bins(rows),
                       "caveat":"build = the tree zfleet builds; row scripts own their OWN hardcoded OURS paths (e.g. /tmp/e19/lib.py) and may exercise a DIFFERENT binary — compare binary_sha256 before reading counts"})
     with open(rec, "w") as w:
         w.write(hdr + "\n")
