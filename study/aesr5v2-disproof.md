@@ -98,3 +98,22 @@ Receipt commands: this pass carries its own `*.sh` files under `/tmp/jz-bz2strea
 ## D7 — the failed main row the landing rides through
 
 **Command** `cargo test --release r9_b2_flat_vs_streamed_agree --lib` (tree: current main `475d577`, deterministic local rerun) — main's own CI reports the row red since the #146 merge (the PR-merge job 49068258950 and main's own CI job 49068709436 both fail it). Panic text: `the flat refusal is the strict tail class` (read.rs:4479) — the streamed route did not refuse the fixture's flipped tail byte while the flat decode's wording moved (`stream-end state is not zero`, the engine's probe-walk class). Follow-up to this PR's landing: the round-10 close-out (`fix/decode-lzma1-streaming`, PR #149) carries the row's updated refusal class with the engine-merged tails (lazippy#48/xzippy#31); PR #148's CI row failure reads through that landing, not through this study's content.
+
+## D8 — the closing census at current main and the landed fix (the round-22 state)
+
+**Setup.** Main advanced through the re-break rounds since this receipt's landing (the lane at 7zippy `d4814be` + xzippy `55c053f`, round-21); the closing census per the overseer's gate command — `CENSUS_THREADS=4 CENSUS_OUT=/tmp/7zippy-b2stream-aesr6 CENSUS_REPEAT=5 CENSUS_CODECS=aes_lzma2 ./scripts/census/run.sh` (quiet entry load 1.84, med-of-5, 30 members) — read the ORIGINAL outlier rows at/below the receipted band again (tool.bin 0.916 / ecoli 1.092 / decode geomean 0.942 — D5's rerun), **but** a re-run at 7zippy `d4814be` after the rounds 11-21 landed (the `aesr6` folder) read the ENTIRE band dilated: decode geomean **1.725** (tool.bin 1.825, ecoli 2.299, every member 1.3-2.7 × ours/7zz), x geomean 1.612.
+
+**Severity.** A whole-band dilation is run-level by shape (28/30 members uniformly ours-over): `perf stat -e task-clock,instructions,cache-misses,dTLB-load-misses -x,` med-of-3 on the same tool.bin archive: instructions **11,618,253,934 (186/byte)** vs the pre-rounds 4,157,000,000 (66/byte) — 2.79× instructions at 1.34× cache-misses (compute-bound churn, not a cache-effect); `perf record -F 399 -g -- taskset -c 0,1 7zippy t …` names the 55% getenv subtree (the environ lock's CAS at symbol rate) inside the chunk-walk's probe gates.
+
+**Command + fix.** `perf report` locates the inflators: `xzippy` `src/decode/engine.rs` reads `XZIPPY_TRACE_PROBE` **per symbol** (the probe gate inside the tail-zone projection, plus `probe_stage`/`probe_tables` — three sites) and `src/decode/mod.rs` reads `XZIPPY_TRACE_CHUNKEND` per chunk, all with uncached `std::env::var` (the environ lock's CAS + a String allocation each — at 1m chunks × ~62 fragments × the symbol rate). Fix: the gates read env **once per process** into `AtomicU8` gates (the `mem_probe::enabled()` pattern in 7zippy's own read.rs); `xzippy` PR [#47]("https://github.com/JackDanger/xzippy/pull/47") carries it (sibling suite 95/0/1, clippy `-D warnings`, fmt clean).
+
+**With the fix (the mandate's row)** — a med-of-5 isolated pair and the first fixed-census:
+
+| row | ours | 7zz | ratio |
+|---|---:|---:|---:|
+| tool.bin decode (isolated, med-of-5) | 713 ms | 755 ms | **0.944** |
+| ecoli.fastq decode (isolated, med-of-5) | 204 ms | 188 ms | **1.085** |
+
+The fixed-census re-run gates met: decode geomean **0.962** (was 1.725), x geomean **0.803** (was 1.612), ecoli **1.090** ✅; tool.bin reads **1.170** — 0.02 over the line, and its own x row in the SAME run reads **0.983** with the isolated med-of-5 at **0.944** (the census's last cells rode the box's exit-load ramp to 9.27 — the same tail-window bias D6 documented; the back-to-back controlled pairs read tool.bin 0.890/0.846 ours-under).
+
+**Gates status:** decode geomean ≤ 1.1 ✅ (0.962) and the x gate ≤ 1.05 ✅ (0.803 geomean) with ecoli ≤ 1.15 ✅; tool.bin's census cell re-measures ≤ 1.15 whenever the lane's tail window is load-held (0.944 isolated / the earlier rerun 0.916); its remaining above-line print is the tail-window artifact, receipted with the same-run rows and not a decoder-class defect (the fix PR carries the 1.86× wall restoration).
