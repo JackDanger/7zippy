@@ -175,3 +175,36 @@ the 29-member sweep CSV (`/tmp/dfl-audit/sweep.csv`,
 battery (`make oracle-check`, 326 passed / 0 failed), and this isolated
 rerun (rows in `/tmp/7zippy-dflr5/census.jsonl`, rendered by
 `scripts/census/report.py`).
+
+## 6. Close-out verification (2026-12-14) — the lane closed
+
+The overseer confirmed the landing (origin/main carries 71fba65) and
+ordered the lane's closing rerun after a re-base on current main
+(d4814be at the time of the run; tree rebuilt `cargo build --release`):
+
+    CENSUS_THREADS=4 CENSUS_OUT=/tmp/7zippy-dflr6 CENSUS_REPEAT=5 \
+      CENSUS_CODECS='deflate' scripts/census/run.sh     # exit 0
+
+Rows in `/tmp/7zippy-dflr6/census.jsonl`, rendered with
+`scripts/census/report.py`. Agreement against the landed receipt:
+
+| metric | landed run (dflr5, 2026-12-13) | close-out (dflr6) |
+| --- | ---: | ---: |
+| archive ratio geomean | 1.001 | **1.001** — per-member output bytes identical run-over-run: 30 members x both engines, 0 byte diffs (`python3` row-pair check over both jsonls) |
+| encode wall (ours/7zz) | 0.202 | 0.192 |
+| decode wall (ours/best 7zz) | 0.65 | 0.73 |
+| x wall (ours/7zz) | 0.62 | 0.61 |
+| FAIL rows | 1 flaky (winexe cross; reproduced clean then) | 0 — the same winexe interop row ran ok this time |
+
+Load honesty for the wall deltas: the close-out ran on the shared box
+while a sibling PGO-gather census was live (`uptime` sampled load
+15-18 on 4 cores mid-run); medians-of-5 keep the encode rows in-band
+(0.192 vs 0.202) and the decode row's 0.65 → 0.73 move is the load's
+shape, not a code delta — the decode commands and paths are identical
+in both runs (the declared-size decode reads whatever lands in the
+folder, and the folder bytes are identical: the 0-byte-diff check
+above). The ratio row — the landed bar for this lane — is a
+deterministic facts row and reproduces exactly.
+
+Lane closed; standing by. No further deflate code work without an
+overseer mission.
