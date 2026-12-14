@@ -912,6 +912,30 @@ impl<'a> ArchiveReader<'a> {
         end: u64,
         password: Option<&str>,
     ) -> Vec<u8> {
+        // The BCJ2 shape (round-20 class 4): the generic LZ-stage walker
+        // cannot walk a 4-pack bond graph - the member's prefix comes from
+        // the dedicated route instead: the mixer's full or partial output
+        // clipped to this member's own span (7zz's failing run writes each
+        // member's file cut at its delivered end: the full spans when the
+        // mixer ran past them, the mixer prefix where it stopped
+        // mid-member).
+        #[cfg(feature = "bcj2")]
+        if crate::pipeline::bcj2_folder::is_bcj2_lzma_folder(folder) {
+            let (result, prefix) = crate::pipeline::bcj2_folder::decode_bcj2_folder_with_prefix(
+                folder,
+                packed_refs,
+                password,
+            );
+            let stream: &[u8] = match &result {
+                Ok(full) => full,
+                Err(_) => &prefix,
+            };
+            let take_end = end.min(stream.len() as u64);
+            if take_end <= offset {
+                return Vec::new();
+            }
+            return stream[offset as usize..take_end as usize].to_vec();
+        }
         if packed_refs.len() != 1 {
             return Vec::new();
         }
@@ -2591,6 +2615,33 @@ impl<'a> ArchiveReader<'a> {
         {
             return self.salvage_lzma1(plan, folder, packed, targets);
         }
+        // Single-coder BZip2 (round-20 class 7): the block framings are the
+        // engine's own flush points — a corrupt tail block still leaves the
+        // fully decoded earlier blocks, which is exactly 7zz's failing-run
+        // partial (bzip2 rows 10000/4306/213/2-byte files). The fragment walk
+        // fans the decoded spans with the member folds; the block-error face
+        // propagates after the fan (7zz's Data Error).
+        if folder.coders.len() == 1
+            && folder.bonds.is_empty()
+            && folder.coders[0].method_id == container::MethodId::bzip2()
+            && password.is_none()
+            && folder.coders[0].num_in_streams == 1
+            && folder.coders[0].num_out_streams == 1
+        {
+            let members = plan.members.as_slice();
+            let mut folds = MemberCrcFolds::new(members, &plan.crcs);
+            let walk = pipeline::bzip2::decode_fragments(packed, &mut |pos: u64, frag: &[u8]| {
+                folds.feed(pos, frag);
+                fan_spans(members, targets, pos, frag)
+            });
+            return match walk {
+                Ok(_) => match folds.finish(plan.folder_idx, false) {
+                    Ok(()) => SalvageOutcome::Linkage(None),
+                    Err(e) => SalvageOutcome::Linkage(Some(e)),
+                },
+                Err(e) => SalvageOutcome::Linkage(Some(e)),
+            };
+        }
         #[cfg(feature = "aes")]
         // The AES front + LZMA1 stage (the sonnet's b3 seed): the decrypt
         // owns the cipher-text buffer (the r8 pair route's memory shape),
@@ -3009,8 +3060,11 @@ impl<'a> ArchiveReader<'a> {
         #[cfg(feature = "bcj2")]
         let decoded: SevenZippyResult<Vec<u8>> =
             if pipeline::bcj2_folder::is_bcj2_lzma_folder(folder) {
-                let (result, prefix) =
-                    pipeline::bcj2_folder::decode_bcj2_folder_with_prefix(folder, &plan.packed);
+                let (result, prefix) = pipeline::bcj2_folder::decode_bcj2_folder_with_prefix(
+                    folder,
+                    &plan.packed,
+                    password,
+                );
                 if result.is_err() && !prefix.is_empty() {
                     fan_spans(&plan.members, targets, 0, &prefix)?;
                     let delivered_end = prefix.len() as u64;

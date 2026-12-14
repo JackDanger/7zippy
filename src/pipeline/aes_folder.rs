@@ -149,6 +149,7 @@ pub fn has_aes_coder(folder: &crate::container::Folder) -> bool {
 #[cfg(feature = "aes")]
 pub(crate) struct AesDecryptCoder {
     props: Vec<u8>,
+    method_id: Vec<u8>,
     password: String,
 }
 
@@ -159,9 +160,43 @@ impl AesDecryptCoder {
     pub(crate) fn new(coder_meta: &CoderMeta, password: &str) -> Self {
         Self {
             props: coder_meta.properties.clone(),
+            method_id: coder_meta.method_id.0.clone(),
             password: password.to_string(),
         }
     }
+}
+
+/// The props the round-20 default-key fallback derives when the blob cannot
+/// parse at all (absent/zero-length — the band lets it through as the
+/// password-flow class): zero cycles, no salt, a zero IV. This is how 7zz
+/// reads an unpresentable record (`7zAes.cpp` zero-initialises `AesProps`
+/// before the record read), so the decode derives a wrong-but-wellformed key
+/// and the verdict rides the wrong-password face instead of a props error.
+#[cfg(feature = "aes")]
+fn default_aes_props() -> lockzippy::decrypt::AesProperties {
+    lockzippy::decrypt::AesProperties {
+        num_cycles_power: 0,
+        salt: Vec::new(),
+        iv: [0u8; 16],
+    }
+}
+
+/// The decode-side props gate: parse-or-default per the round-20 face, then
+/// the cycles band in 7zz's class (Unsupported; `7zAes.cpp:278` refuses
+/// E_NOTIMPL beyond 24). The parse-error face rides the default key — the
+/// class-2 wording family measured `/tmp/e19/props_all.out`: an unpresentable
+/// record decodes to the wrong-password verdict, never "invalid AES
+/// properties length".
+#[cfg(feature = "aes")]
+fn decode_aes_props(
+    coder: &AesDecryptCoder,
+) -> SevenZippyResult<lockzippy::decrypt::AesProperties> {
+    let aes_props = lockzippy::decrypt::AesProperties::parse(&coder.props)
+        .unwrap_or_else(|_| default_aes_props());
+    if aes_props.num_cycles_power > 24 {
+        return Err(SevenZippyError::unsupported_method(coder.method_id.clone()));
+    }
+    Ok(aes_props)
 }
 
 #[cfg(feature = "aes")]
@@ -173,15 +208,10 @@ impl crate::pipeline::Coder for AesDecryptCoder {
         // crafted props blob with out-of-band cycles runs lockzippy's KDF
         // for 2^cycles rounds —(hours of pure CPU per decode; finding L3 in
         // study/adversarial-gates.md, quarantined artifact + the layer8 row
-        // pin the rejection).
-        let aes_props = lockzippy::decrypt::AesProperties::parse(&self.props)
-            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
-        if aes_props.num_cycles_power > 24 {
-            return Err(SevenZippyError::invalid_argument(format!(
-                "AES props num_cycles_power {} beyond the supported band (<= 24; 7zz rejects E_NOTIMPL)",
-                aes_props.num_cycles_power
-            )));
-        }
+        // pin the rejection). The refusal carries 7zz's Unsupported class
+        // (the round-20 sweep: 7zz classes >24 cycles Unsupported both
+        // builds).
+        let aes_props = decode_aes_props(self)?;
         let key = cached_derive_key(&self.password, &aes_props.salt, aes_props.num_cycles_power);
         let mut decrypted = lockzippy::decrypt::decrypt_aes256_cbc(packed, &key, &aes_props.iv)
             .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
@@ -206,14 +236,7 @@ impl crate::pipeline::Coder for AesDecryptCoder {
         // same declared-size truncation. Ordering matters: the KDF-band
         // rejection (the DoS gate) fires before any shape checks, exactly as
         // in [`Coder::decode`].
-        let aes_props = lockzippy::decrypt::AesProperties::parse(&self.props)
-            .map_err(|e| SevenZippyError::Coder(Box::new(e)))?;
-        if aes_props.num_cycles_power > 24 {
-            return Err(SevenZippyError::invalid_argument(format!(
-                "AES props num_cycles_power {} beyond the supported band (<= 24; 7zz rejects E_NOTIMPL)",
-                aes_props.num_cycles_power
-            )));
-        }
+        let aes_props = decode_aes_props(self)?;
         let mut buf = packed;
         if !buf.len().is_multiple_of(16) {
             return Err(SevenZippyError::truncated(format!(

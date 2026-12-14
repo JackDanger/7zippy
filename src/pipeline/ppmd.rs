@@ -51,6 +51,16 @@ impl PpmdCoder {
         }
         let order = props[0] as u32;
         let mem_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+        // The value-invalid face (round-20, measured row-for-row on both 7zz
+        // builds; /tmp/e19 pm sweep): order 0/1, a memory extent below the
+        // 2 KiB model floor, the 0xFFFFFFFF escape value, and the all-zero
+        // record refuse at 7zz's Unsupported Method class — the PPMd
+        // backend's own "Wrong PPMd parameter" wording rides the rc decode
+        // face only.
+        if order < 2 || mem_size < 1 << 11 || mem_size == u32::MAX || props.iter().all(|&b| b == 0)
+        {
+            return Err(SevenZippyError::unsupported_method(vec![0x03, 0x04, 0x01]));
+        }
         Ok(Self { order, mem_size })
     }
 }

@@ -133,41 +133,17 @@ pub fn decode_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyRes
         // anything else (round-17 K1's forged-AES rows). Real AES shapes
         // stay on the EncryptedContent refusal (the no-password standing
         // class; with a password the decrypt stage checks the same band).
-        // The arm-table rule (round-19, mirrored with dispatch's
-        // props-shape band): a b0 with no salt/iv flags is valid at length
-        // exactly 1 (the decrypt face rides — the wrong-password/CRC flow,
-        // NOT the Unsupported class); a blob that does not EXACTLY match
-        // the b0-declared salt+iv extents, or cycles > 24, is the
-        // malformed-record face and refuses at 7zz's Unsupported Method
-        // class. The exact match was verified row-for-row in the r19
-        // props table (/tmp/e19/table.out, 7zz 23.01 + 25.01).
+        // The arm-table rule (round-19 mirror, round-20 arithmetic): the
+        // salt/iv extent comes from the measured bit arithmetic
+        // `salt = ((b0>>7)&1) + (b1>>4)`, `iv = ((b0>>6)&1) + (b1&0x0f)`
+        // — the nibbles count even when their surface bit is clear — and
+        // the blob length must equal 2+salt+iv exactly; a b0 with NO flag
+        // bits is valid at length exactly 1. The shared helper lives in
+        // dispatch (`dispatch_props_are_foreign`) so the band and this arm
+        // can never diverge; the refused class stays 7zz's Unsupported
+        // Method, a parse-valid blob rides the password flow below.
         for c in folder.coders.iter().filter(|c| aes_folder::is_aes_coder(c)) {
-            let blob = &c.properties;
-            let Some(b0) = blob.first().copied() else {
-                // Absent blob: 7zz rides the password-flow class too.
-                continue;
-            };
-            let salt_flag = (b0 >> 7) & 1 == 1;
-            let iv_flag = (b0 >> 6) & 1 == 1;
-            let malformed = if !salt_flag && !iv_flag {
-                blob.len() != 1
-            } else {
-                match blob.get(1).copied() {
-                    None => true,
-                    Some(b1) => {
-                        let salt_size = if salt_flag {
-                            ((b1 >> 4) & 0x0f) as usize + 1
-                        } else {
-                            0
-                        };
-                        let iv_size = if iv_flag { (b1 & 0x0f) as usize + 1 } else { 0 };
-                        blob.len() != 2 + salt_size.min(16) + iv_size.min(16)
-                            || salt_size > 16
-                            || iv_size > 16
-                    }
-                }
-            };
-            if malformed {
+            if crate::pipeline::dispatch_props_are_foreign(&c.method_id.0, &c.properties) {
                 return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
             }
         }
@@ -517,6 +493,21 @@ pub fn decode_folder_with_password(
     if aes_folder::has_aes_coder(folder) {
         #[cfg(test)]
         decode_tap::bump();
+        // The BCJ2 shape wins the route decision here too (round-20, the
+        // pristine AES+BCJ2 lane): 7zz's `-mf=BCJ2 -p` writes four
+        // pack-level 7zAES ciphers over the streams, and the dedicated
+        // route resolves them inside its own bond graph — the generic
+        // chain walk cannot (the BCJ2 = 4-in coder rides a shape the
+        // walker refuses).
+        #[cfg(feature = "bcj2")]
+        if bcj2_folder::is_bcj2_lzma_folder(folder) {
+            return bcj2_folder::decode_bcj2_folder_with_prefix(
+                folder,
+                packed_streams,
+                Some(password),
+            )
+            .0;
+        }
         decode_chain_with_password(folder, packed_streams, Some(password))
     } else {
         decode_folder(folder, packed_streams)

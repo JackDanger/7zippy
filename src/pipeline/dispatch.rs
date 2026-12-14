@@ -77,7 +77,13 @@ pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
         // the >=0x29 gate rode the LZMA2 face and mislabeled delta
         // forges, /tmp/e19/dds_*).
         [0x03] => props.len() != 1,
-        [0x03, 0x04, 0x01] => props.len() != 5 || props[0] > 64,
+        // PPMd: the width face only — 7zz refuses widths < 5 as Unsupported
+        // and accepts EVERY >= 5 record (the round-20 value sweep: len 6/8/13/21
+        // ride rc=0/decode faces; the r19 =5-only leg was an over-refusal).
+        // The value-invalid orders and mem extents refuse at the coder
+        // (7zz's Unsupported class; pppmd.rs).
+        [0x03, 0x04, 0x01] => props.len() < 5,
+
         [0x03, 0x01, 0x01] => props.is_empty() || props.len() < 5,
         [0x03, 0x03, 0x01, 0x03]
         | [0x03, 0x03, 0x02, 0x05]
@@ -87,31 +93,53 @@ pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
         | [0x03, 0x03, 0x08, 0x05] => !props.is_empty(),
         [0x03, 0x03, 0x01, 0x1B] => !props.is_empty(),
         [0x06, 0xF1, 0x07, 0x01] => {
-            // The 7zAES record face (the measured tape): a b0 with NO
-            // salt/iv flags is valid at length exactly 1 (the rc0-only
-            // form — absent/empty/1-byte = the password-flow class, not
-            // UNSUP); a blob whose length does not EXACTLY match the
-            // b0-declared salt+iv extents is foreign, as is cycles > 24.
+            // The 7zAES record face — the measured law, round-20 (the sonnet
+            // sweep 4805 rows, both builds row-for-row; /tmp/e19/aes.py +
+            // re-derived on the lane): the salt/iv extent comes from the
+            // salt/iv bit arithmetic `salt = ((b0>>7)&1) + (b1>>4)` and
+            // `iv = ((b0>>6)&1) + (b1&0x0f)` — the nibbles count EVEN when
+            // their surface bit is clear (7zz accepts the b0=0x40 b1=0x10
+            // blob at exactly 4 bytes: salt=0+1, iv=1+0). The length must
+            // equal 2+salt+iv exactly; a b0 with NO flag bits (b0&0xC0==0)
+            // is valid at length exactly 1; cycles>24 = Unsupported.
+            // Everything that parses derives a wrong key with the
+            // password-flow verdict — that face never rides this band.
             let Some(b0) = props.first().copied() else {
                 return false; // absent: the password-flow class
             };
-            let salt_flag = (b0 >> 7) & 1 == 1;
-            let iv_flag = (b0 >> 6) & 1 == 1;
-            if !salt_flag && !iv_flag {
+            let cycles = b0 & 0x3f;
+            // The no-flag face first (the measured micro): a b0 with NO
+            // salt/iv bits is valid at length exactly 1 and ONLY there —
+            // longer records refuse even at the exact 2+salt+iv extents
+            // (7zz UNSUP) — and the len-1 face rides both cycles bands
+            // (0x23's >24 cycles classed wrong-password on 7zz, not UNSUP).
+            if (b0 & 0xC0) == 0 {
                 return props.len() != 1;
             }
-            let Some(&b1) = props.get(1) else {
+            // The cycles band: >24 refuses the salt/iv-bearing records in
+            // 7zz's Unsupported class (before the password flow's
+            // ciphertext faces can steal the verdict).
+            if cycles > 24 {
                 return true;
-            };
-            let salt_size = if salt_flag { ((b1 >> 4) & 0x0f) as usize + 1 } else { 0 };
-            let iv_size = if iv_flag { (b1 & 0x0f) as usize + 1 } else { 0 };
-            let need = 2 + salt_size.min(16) + iv_size.min(16);
-            props.len() != need
-                || salt_size > 16
-                || iv_size > 16
+            }
+            let salt = ((b0 >> 7) & 1) as usize + (b1_salt_nibble(props) as usize);
+            let iv = ((b0 >> 6) & 1) as usize + (b1_iv_nibble(props) as usize);
+            props.len() != 2 + salt + iv
         }
         _ => false,
     }
+}
+
+/// The salt extent nibble of the 7zAES record: the high nibble of b1 counts
+/// unconditionally per the measured bit arithmetic (0 when b1 is absent).
+fn b1_salt_nibble(props: &[u8]) -> u8 {
+    props.get(1).copied().unwrap_or(0) >> 4
+}
+
+/// The iv extent nibble of the 7zAES record: the low nibble of b1 counts
+/// unconditionally per the measured bit arithmetic (0 when b1 is absent).
+fn b1_iv_nibble(props: &[u8]) -> u8 {
+    props.get(1).copied().unwrap_or(0) & 0x0f
 }
 
 pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
