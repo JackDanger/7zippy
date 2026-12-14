@@ -13,7 +13,7 @@ in the disproof scratch lanes and drive the 7zippy-disproof release build.
 import os, sys, subprocess, json, time, hashlib, re
 
 HOME   = "/home/termag/termag/projects"
-LANE   = f"{HOME}/7zippy-disproof"
+LANE   = os.environ.get("ZFLEET_LANE", f"{HOME}/7zippy-disproof")
 CENSUS = f"{HOME}/7zippy-census"
 REPO   = f"{HOME}/7zippy"
 ZZ     = ["/usr/local/bin/7zz", f"{REPO}/vendor/bin/7zz"]
@@ -51,6 +51,16 @@ def build_release():
         print("[build FAIL]", p.stdout[-800:], p.stderr[-800:])
         sys.exit(2)
 
+BINARY = os.path.join(LANE,"target","release","7zippy")
+
+def binary_identity():
+    if not os.path.isfile(BINARY):
+        return {"note": "no release binary built in the probe lane"}
+    b = open(BINARY,"rb").read()
+    return {"binary_path": BINARY,
+            "binary_sha256": hashlib.sha256(b).hexdigest()[:16]}
+
+
 def receipts():
     if not os.path.isdir(DL): return []
     return sorted(f for f in os.listdir(DL) if f.startswith(PFX) and f.endswith(".jsonl"))
@@ -60,7 +70,16 @@ def survey():
     print(f"merged main: {gh(['api','repos/JackDanger/7zippy/commits/main','--jq','.sha[0:10]'])}")
     lr = latest_receipt()
     print(f"last DL receipt: {lr or '(none)'}")
-    if lr: print(open(lr).read()[-800:])
+    if lr:
+        try:
+            hdr = json.loads(open(lr).readline())
+            rows = [json.loads(l) for l in open(lr).readlines()[1:] if l.startswith("{")]
+            ok = sorted({r["row"] for r in rows if r.get("counts") and r["counts"][-1] == 0})
+            bad = [(r["row"], r.get("counts")) for r in rows if r.get("counts") and r["counts"][-1] != 0]
+            miss = [r["row"] for r in rows if r.get("status") == "MISSING"]
+            print(f"  build {hdr.get('build')} rows {len(rows)}: clean={ok or '-'} nonzero={bad or '-'} missing={miss or '-'}")
+        except Exception as e:
+            print(f"  (unparsed: {e})")
     print()
     print("## open PRs (7zippy)")
     prs = json.loads(gh(["pr","list","--repo","JackDanger/7zippy","--state","open",
@@ -121,7 +140,9 @@ def probe(keep=None):
     os.makedirs(DL, exist_ok=True)
     rec = os.path.join(DL, f"{PFX}-{sha}-{int(time.time())}.jsonl")
     hdr = json.dumps({"format":"zfleet-DL","t0":time.time(),"build":sha,
-                      "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE})
+                      "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE,
+                      **binary_identity(),
+                      "caveat":"build = the tree zfleet builds; row scripts own their OWN hardcoded OURS paths (e.g. /tmp/e19/lib.py) and may exercise a DIFFERENT binary — compare binary_sha256 before reading counts"})
     with open(rec, "w") as w:
         w.write(hdr + "\n")
         for row in rows:
@@ -141,7 +162,7 @@ def probe(keep=None):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if not a: print(__doc__); sys.exit(2)
+    if not a or a[0] in ("--help","-h","help"): print(__doc__); sys.exit(0)
     if a[0] == "survey":
         survey()
     elif a[0] == "probe":
