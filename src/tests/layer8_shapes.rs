@@ -110,22 +110,24 @@ fn bcj_props_length_law_rejects_lies() {
     );
 }
 
-/// A NONZERO BCJ start offset (the exact case the props law exists for) is
-/// applied by the reader: the archive filtered at pc=4 decodes back to the
-/// payload byte-exact.
+/// A NONZERO BCJ start offset (the exact case the props law exists for):
+/// the round-19 sweep measured BOTH 7zz builds refusing every non-empty
+/// BCJ record at the Unsupported Method class — including the well-formed
+/// 4-byte offset, on 7zz-authored chains as on forges (/tmp/e19/table19.out
+/// bcj rows + dds_*). The props arm refuses before the coder runs.
 #[cfg(feature = "bcj")]
 #[test]
-fn bcj_start_offset_props_are_applied() {
+fn bcj_start_offset_props_refuse_like_7zz() {
     let payload = fixtures::ascii_paragraph(2048);
     let bytes = chain_archive(vec![4, 0, 0, 0], 4, &payload).expect("container builds");
-    let out = Archive::parse(&bytes)
+    let err = Archive::parse(&bytes)
         .expect("container parses")
         .reader()
         .extract_all()
-        .expect("decode with start_pos=4");
-    assert_eq!(
-        out[0].1, payload,
-        "nonzero BCJ start offset must ride the decode"
+        .expect_err("the 4-byte offset props must refuse like 7zz");
+    assert!(
+        matches!(err, crate::SevenZippyError::UnsupportedMethod { .. }),
+        "expected the Unsupported Method band refusal for the offset props, got: {err}"
     );
 }
 
@@ -158,8 +160,12 @@ fn bcj2_committed_fixture_has_empty_props() {
 
 /// A BCJ2 folder whose BCJ2 coder record carries a NON-EMPTY properties
 /// blob (the option-tail shape: four branch start offsets) must be rejected
-/// with a clean, shape-named error — never silently decoded with the
-/// offsets ignored, which would fabricate wrong branch conversions.
+/// cleanly — never silently decoded with the offsets ignored, which would
+/// fabricate wrong branch conversions. The round-19 sweep measured BOTH
+/// 7zz builds classing every non-empty BCJ2 mixer record as Unsupported
+/// Method (/tmp/e19/table19.out, one/two/four/nine-byte rows), so the
+/// refusal rides 7zz's class now instead of the pre-r19 shape-named Coder
+/// error.
 #[cfg(feature = "bcj2")]
 #[test]
 fn bcj2_option_tail_is_rejected_cleanly() {
@@ -184,8 +190,8 @@ fn bcj2_option_tail_is_rejected_cleanly() {
         .extract(0)
         .expect_err("option tail must not decode silently");
     assert!(
-        format!("{err}").contains("branch start offsets"),
-        "expected the shape-named BCJ2 option-tail rejection, got: {err}"
+        matches!(err, crate::SevenZippyError::UnsupportedMethod { .. }),
+        "expected the Unsupported Method class for the BCJ2 mixer props (7zz's measured class), got: {err}"
     );
 }
 
@@ -836,4 +842,104 @@ fn r18_props_shape_mismatch_is_unsupported_method() {
         }
         other => panic!("must refuse Unsupported Method, got {other:?}"),
     }
+}
+
+// ── round-19: the props-arm band table (B2, one band vs both 7zz builds) ───
+
+/// The round-19 props band rows: every family x a foreign/out-of-band props
+/// blob refuses at 7zz's `Unsupported Method` class, pinned per-family
+/// fixture forges from the one-band sweep (/tmp/e19/table19.out, 7zz 23.01
+/// + 25.01 row-for-row; the fixtures ride this battery as committed rows).
+///
+/// The BCJ and BCJ2 legs are the arms the round-17 draft band got wrong: a
+/// NON-empty BCJ blob is UNSUP on both engines INCLUDING the 4-byte offset
+/// the earlier {0-or-4} draft accepted, and the 2-byte BCJ2 `01 2b` mixer
+/// record lands CRC/HDR class, so the band refuses it up front.
+///
+/// The delta value leg is the opposite shape: any width-1 byte IS a delta
+/// distance and decodes to a CRC divergence at parity (the dds_* rows); it
+/// carries its own test below.
+#[test]
+fn r19_props_band_arms_match_measured_table() {
+    use crate::SevenZippyError;
+    for (name, id_repr) in [
+        ("r19_props_blob_on_copy.7z", "[0]"),
+        ("r19_swap2_props.7z", "[2, 3, 2]"),
+        ("r19_lzma2_props_0x33.7z", "[33]"),
+        ("r19_bcj_four0.7z", "[3, 3, 1, 3]"),
+        ("r19_bcj2_mixer_two.7z", "[3, 3, 1, 27]"),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives")
+            .join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("committed {name}: {err}"));
+        let e = crate::Archive::parse(&bytes)
+            .unwrap_or_else(|err| panic!("{name}: the forge parses: {err}"))
+            .reader()
+            .extract_all();
+        match e {
+            Err(SevenZippyError::UnsupportedMethod { method_id, .. }) => {
+                if !id_repr.is_empty() {
+                    assert!(
+                        format!("{method_id:?}") == id_repr,
+                        "{name}: the raised id carries the foreign arm: {method_id:?}"
+                    );
+                }
+            }
+            other => panic!("{name}: must refuse Unsupported Method, got {other:?}"),
+        }
+    }
+}
+
+/// The delta value leg (the dds_ sweep's parity shape): a width-1 props
+/// byte IS a delta distance — any value decodes, and a foreign distance
+/// diverges to the CRC class both engines raise together (7zz `CRC Failed`
+/// rows on the same forge; the r14-era >=0x29 gate mislabeled it UNSUP).
+#[test]
+fn r19_delta_value_props_crc_parity() {
+    use crate::SevenZippyError;
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r19_delta_byte_0x33.7z"),
+    )
+    .expect("committed r19_delta_byte_0x33.7z");
+    let e = crate::Archive::parse(&bytes)
+        .expect("the forge parses")
+        .reader()
+        .extract_all();
+    match e {
+        Err(SevenZippyError::Crc(_)) => {
+            // The exact 7zz face: the delta stage decodes (distance 0x34
+            // instead of the recorded one) and the content CRC fails.
+        }
+        Err(err) => {
+            panic!("the delta distance forge must ride the CRC family like 7zz, got {err:?}")
+        }
+        Ok(_) => panic!("the foreign-distance forge must not decode clean"),
+    }
+}
+
+/// The accept-face standing row: 7zz's own BCJ→LZMA2 chain — the bcj tail
+/// coder record carries NO props, which is exactly the shape 7zz writes at
+/// `-m0=bcj -m1=lzma2` — decodes through the band unchanged. The first
+/// round-19 band draft refused it (`props.is_empty()` misread as foreign,
+/// arc-corpus breakage), so this row keeps the absent-or-empty face green
+/// in lockstep with the r19 refusal arms above.
+#[test]
+fn r19_bcj_chain_no_props_decodes() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r19_bcj_empty.7z"),
+    )
+    .expect("the real bcj chain fixture is committed");
+    let archive = crate::Archive::parse(&bytes).expect("the bcj chain parses");
+    let decoded = archive
+        .reader()
+        .extract_all()
+        .unwrap_or_else(|err| panic!("7zz's own bcj chain decodes: {err}"));
+    assert_eq!(decoded.len(), 3, "the chain's three members land");
+    assert!(
+        decoded.iter().all(|(_, b)| !b.is_empty()),
+        "the bcj chain members decode to their bytes"
+    );
 }

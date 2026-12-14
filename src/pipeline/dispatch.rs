@@ -30,28 +30,86 @@ use crate::pipeline::{Coder, CopyCoder};
 /// the five-byte props+dict record. Semantic violations inside a
 /// well-formed blob (the LZMA lc/lp/pb splits, the r14/r15 family; the
 /// AES cycle band) keep their own decode-side classes. The BCJ filters'
-/// zero-or-four band and the LZMA1 byte-band live in the dispatch arms
-/// (round-14/15/17).
+/// only-absent-or-empty band and the LZMA1 byte-band live in the dispatch
+/// arms (round-14/15/17), measured per the round-19 sweep.
 pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
+    // The measured arm table (the round-19 props sweep, /tmp/e19/table.out,
+    // 7zz 23.01 + 25.01 row-for-row; every family x absent/empty/foreign/
+    // oversized/undersized/value-invalid):
+    //   Copy / Deflate / Deflate64 / BZip2 / Swap2 / Swap4: any NON-empty
+    //     blob = foreign (7zz = Unsupported; the empty/absent = both rc=0).
+    //   Delta: exactly one byte, ANY value (the byte is the distance;
+    //     a foreign distance diverges the decoded bytes at parity — the
+    //     CRC class both engines raise together; absent/empty and every
+    //     other width = UNSUP).
+    //   LZMA2: exactly one byte (7zz = UNSUP for absent/empty and
+    //     for any width-1 byte >= 0x29 through 0xff — the measured 0x29
+    //     boundary; 0x00..=0x28 decode).
+    //   PPMd: exactly the 5-byte rec (absent/empty/other widths = UNSUP),
+    //     and the value gate: the order byte > 64 refuses UNSUP (R3).
+    //   LZMA: the absent/empty blob = UNSUP; the {1,2,3,4}-byte widths =
+    //     UNSUP (undersized); 5+ carries the lc/lp/pb decode (5 = the
+    //     canonical record, 13 = the r3-era stored extension, and the
+    //     R4 rows: 7zz accepts the 6-12/14-20 trailing-zero extensions as
+    //     rc=0 decodes of the fixed props — the rc-parity = the lzma.rs
+    //     decoder's own verdict ride, never the UNSUP class).
+    //   BCJ: any props RECORD = foreign — both 7zz builds accept only the
+    //     absent/empty face (the measured x86 chain: 4-byte offset blobs,
+    //     including offset 0, refuse UNSUP row-for-row; the chain's tail
+    //     coder carries no props record on 7zz-authored archives).
+    //   BCJ2: the absent/empty face ONLY (the mixer record of real 7zz
+    //     `-mf=BCJ2` folders carries no props; every forged record — 1/2/4/9
+    //     — refuses UNSUP row-for-row; the earlier {0-or-2} leg rode a wrong
+    //     table row and diverged ours-CRC/HDR vs 7zz-UNSUP on 01 2b).
+    //   AES: the blob MUST parse as the 7zAES record with cycles <= 24
+    //     (the parse-band check moved here from decode_folder so the
+    //     password-free runs class UNSUP identical to password runs).
     match method_id {
-        [0x00]                                    // Copy
-        | [0x04, 0x01, 0x08]                      // Deflate
-        | [0x04, 0x01, 0x09]                      // Deflate64
-        | [0x04, 0x02, 0x02]                      // BZip2
-        | [0x03, 0x03, 0x01, 0x1B]                // BCJ2
+        [0x02, 0x03, 0x02] | [0x02, 0x03, 0x04] // Swap2 / Swap4
+        | [0x00]                                 // Copy
+        | [0x04, 0x01, 0x08]                     // Deflate
+        | [0x04, 0x01, 0x09]                     // Deflate64
+        | [0x04, 0x02, 0x02]                     // BZip2
             => !props.is_empty(),
-        // The one-byte/blob families: an EMPTY blob stays the constructor's
-        // own default-distance shape (the pre-band behavior); a NON-empty
-        // blob at a foreign width is the measured B2 rejection set.
-        [0x03] | [0x21] => {
-            !props.is_empty() && props.len() != 1
-        } // Delta / LZMA2
-        [0x03, 0x04, 0x01] => {
-            !props.is_empty() && props.len() != 5
-        } // PPMd (order + 4-byte mem, the layer2/4 shapes)
-        [0x03, 0x01, 0x01] => {
-            !props.is_empty() && props.len() != 5 && props.len() != 13
-        } // LZMA (5 = props+dict; 13 = the extended blob, 7zz accepts both)
+        [0x21] => props.len() != 1 || props[0] >= 0x29,
+        // Delta: the byte IS the distance — any width-1 value decodes (a
+        // foreign distance rows a CRC divergence at parity, NOT UNSUP;
+        // the >=0x29 gate rode the LZMA2 face and mislabeled delta
+        // forges, /tmp/e19/dds_*).
+        [0x03] => props.len() != 1,
+        [0x03, 0x04, 0x01] => props.len() != 5 || props[0] > 64,
+        [0x03, 0x01, 0x01] => props.is_empty() || props.len() < 5,
+        [0x03, 0x03, 0x01, 0x03]
+        | [0x03, 0x03, 0x02, 0x05]
+        | [0x03, 0x03, 0x04, 0x01]
+        | [0x03, 0x03, 0x05, 0x01]
+        | [0x03, 0x03, 0x07, 0x01]
+        | [0x03, 0x03, 0x08, 0x05] => !props.is_empty(),
+        [0x03, 0x03, 0x01, 0x1B] => !props.is_empty(),
+        [0x06, 0xF1, 0x07, 0x01] => {
+            // The 7zAES record face (the measured tape): a b0 with NO
+            // salt/iv flags is valid at length exactly 1 (the rc0-only
+            // form — absent/empty/1-byte = the password-flow class, not
+            // UNSUP); a blob whose length does not EXACTLY match the
+            // b0-declared salt+iv extents is foreign, as is cycles > 24.
+            let Some(b0) = props.first().copied() else {
+                return false; // absent: the password-flow class
+            };
+            let salt_flag = (b0 >> 7) & 1 == 1;
+            let iv_flag = (b0 >> 6) & 1 == 1;
+            if !salt_flag && !iv_flag {
+                return props.len() != 1;
+            }
+            let Some(&b1) = props.get(1) else {
+                return true;
+            };
+            let salt_size = if salt_flag { ((b1 >> 4) & 0x0f) as usize + 1 } else { 0 };
+            let iv_size = if iv_flag { (b1 & 0x0f) as usize + 1 } else { 0 };
+            let need = 2 + salt_size.min(16) + iv_size.min(16);
+            props.len() != need
+                || salt_size > 16
+                || iv_size > 16
+        }
         _ => false,
     }
 }
@@ -157,27 +215,15 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
         }
 
         // ── BCJ family filters — feature-gated ─────────────────────────────
-        // The BCJ props band (round-17 K1, measured): 7zz builds its BCJ
-        // filters with EMPTY props or a 4-byte start offset —
-        // `-m0=bcj:x=<off>` refuses on the WRITER side of both builds,
-        // and the a9 rows kept LZMA-family props blobs (5-6+ B) on BCJ
-        // IDs which 7zz refuses the method for at decode (`Unsupported
-        // Method`). Ours raises that class before the arch builder reads
-        // the blob; the 0-or-4 band stays the archive grammar's own law
-        // (the offset shape decodes; the shorter/other blobs refuse
-        // inside the coder with the shape-named lie class).
-        [0x03, 0x03, 0x01, 0x03]
-        | [0x03, 0x03, 0x02, 0x05]
-        | [0x03, 0x03, 0x04, 0x01]
-        | [0x03, 0x03, 0x05, 0x01]
-        | [0x03, 0x03, 0x07, 0x01]
-        | [0x03, 0x03, 0x08, 0x05]
-            if !(coder_meta.properties.is_empty() || coder_meta.properties.len() == 4) =>
-        {
-            Err(SevenZippyError::unsupported_method(
-                coder_meta.method_id.0.clone(),
-            ))
-        }
+        // The BCJ props band (round-19, measured on both 7zz builds before
+        // dispatch — /tmp/e19/table.py, the chain's tail-coder sweep):
+        // 7zz accepts ONLY the absent/empty face for a BCJ filter — real
+        // 7zz-authored BCJ chains carry no props record, and EVERY forged
+        // record, including a well-formed 4-byte offset blob, refuses
+        // `Unsupported Method` row-for-row on 7zz 23.01 + 25.01. That band
+        // is enforced head-of-house in `dispatch_props_are_foreign` (all
+        // r17 a9 rows keep landing there: LZMA-family blobs on BCJ IDs are
+        // foreign-width records, same UNSUP class).
         #[cfg(feature = "bcj")]
         [0x03, 0x03, 0x01, 0x03] => {
             use crate::pipeline::bcj::{BcjArch, BcjCoder};
@@ -328,5 +374,17 @@ mod tests {
         let encoded = coder.encode(input).unwrap();
         let decoded = coder.decode(&encoded, input.len() as u64).unwrap();
         assert_eq!(decoded, input);
+    }
+}
+
+#[cfg(test)]
+mod bandprobe {
+    use super::*;
+    #[test]
+    fn bcj_arm_probe() {
+        assert!(
+            !dispatch_props_are_foreign(&[0x03, 0x03, 0x05, 0x01], &[]),
+            "the BCJ arm must accept the empty blob"
+        );
     }
 }

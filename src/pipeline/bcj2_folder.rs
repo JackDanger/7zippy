@@ -49,8 +49,10 @@ pub fn is_bcj2_lzma_folder(folder: &Folder) -> bool {
     bcj2_count > 0
 }
 
-/// Decode a BCJ2 folder resolved through the folder's bond graph.
-///
+/// Decode a BCJ2 folder resolved through the folder's bond graph, carrying
+/// the mixer's partial output on the error face (the round-19 R8 fix: a
+/// failing `x` delivers the bytes the mixer produced before it refused —
+/// 7zz's failing run leaves the member's file cut at the same length).
 /// `packed_streams` carries the folder's pack slices in pack order; the
 /// `folder.packed_stream_indices` list assigns them to input slots (the
 /// k-th declared slot consumes the k-th pack — the same convention the
@@ -60,13 +62,22 @@ pub fn is_bcj2_lzma_folder(folder: &Folder) -> bool {
 ///
 /// Returns `NotYetImplemented` when the folder is not a BCJ2 topology, and
 /// `invalid_header` for graphs the walk cannot resolve honestly; decode
-/// errors from the LZMA/LZMA2 branch decoders and jumpzippier propagate.
+/// errors from the LZMA/LZMA2 branch decoders and the mixer propagate. The
+/// second element of the pair holds the partial output on the error face
+/// (the mixer bytes the pre-fix `decode_4streams` discarded) — empty on
+/// success.
 #[cfg(feature = "bcj2")]
-pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
+pub fn decode_bcj2_folder_with_prefix(
+    folder: &Folder,
+    packed_streams: &[&[u8]],
+) -> (SevenZippyResult<Vec<u8>>, Vec<u8>) {
     if !is_bcj2_lzma_folder(folder) {
-        return Err(SevenZippyError::not_yet_implemented(
-            "BCJ2 folder with non-LZMA inner coder",
-        ));
+        return (
+            Err(SevenZippyError::not_yet_implemented(
+                "BCJ2 folder with non-LZMA inner coder",
+            )),
+            Vec::new(),
+        );
     }
     let bcj2_id = MethodId(vec![0x03, 0x03, 0x01, 0x1B]);
 
@@ -100,9 +111,12 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
         let i = b.in_index as usize;
         let o = b.out_index as usize;
         if i >= total_in || o >= total_out {
-            return Err(SevenZippyError::invalid_header(format!(
-                "bond ({i},{o}) outside folder streams({total_in} in, {total_out} out)"
-            )));
+            return (
+                Err(SevenZippyError::invalid_header(format!(
+                    "bond ({i},{o}) outside folder streams({total_in} in, {total_out} out)"
+                ))),
+                Vec::new(),
+            );
         }
         in_src[i] = Some(o);
         bonded_out[o] = true;
@@ -117,47 +131,65 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
     let mut packed_at: std::collections::HashMap<usize, &[u8]> =
         std::collections::HashMap::with_capacity(psi.len());
     if psi.len() != packed_streams.len() {
-        return Err(SevenZippyError::invalid_header(format!(
-            "packed_stream_indices has {} entries for {} packed stream(s)",
-            psi.len(),
-            packed_streams.len()
-        )));
+        return (
+            Err(SevenZippyError::invalid_header(format!(
+                "packed_stream_indices has {} entries for {} packed stream(s)",
+                psi.len(),
+                packed_streams.len()
+            ))),
+            Vec::new(),
+        );
     }
     for (k, &slot) in psi.iter().enumerate() {
         if slot >= total_in {
-            return Err(SevenZippyError::invalid_header(format!(
-                "packed stream {k} targets in stream {slot} outside folder ({total_in} in)"
-            )));
+            return (
+                Err(SevenZippyError::invalid_header(format!(
+                    "packed stream {k} targets in stream {slot} outside folder ({total_in} in)"
+                ))),
+                Vec::new(),
+            );
         }
         if packed_at.insert(slot, packed_streams[k]).is_some() {
-            return Err(SevenZippyError::invalid_header(format!(
-                "packed stream {k} re-targets in stream {slot}"
-            )));
+            return (
+                Err(SevenZippyError::invalid_header(format!(
+                    "packed stream {k} re-targets in stream {slot}"
+                ))),
+                Vec::new(),
+            );
         }
     }
 
     // The folder's final output: an output no bond consumes.
     let Some(final_out) = (0..total_out).find(|&o| !bonded_out[o]) else {
-        return Err(SevenZippyError::invalid_header(
-            "folder has no final output structure",
-        ));
+        return (
+            Err(SevenZippyError::invalid_header(
+                "folder has no final output structure",
+            )),
+            Vec::new(),
+        );
     };
     let Some(final_coder) = coder_of_out
         .get(final_out)
         .copied()
         .filter(|&c| c != usize::MAX)
     else {
-        return Err(SevenZippyError::invalid_header(
-            "folder's final output has no producing coder",
-        ));
+        return (
+            Err(SevenZippyError::invalid_header(
+                "folder's final output has no producing coder",
+            )),
+            Vec::new(),
+        );
     };
     // The BCJ2 shape contract: the final output must come from a BCJ2 coder
     // (that is what this route exists for; a plain coder's output as the
     // final = the single/chain routes' domain).
     if folder.coders[final_coder].method_id != bcj2_id {
-        return Err(SevenZippyError::not_yet_implemented(
-            "BCJ2 pack graph with a non-BCJ2 final coder",
-        ));
+        return (
+            Err(SevenZippyError::not_yet_implemented(
+                "BCJ2 pack graph with a non-BCJ2 final coder",
+            )),
+            Vec::new(),
+        );
     }
 
     // The recursive root: every input slot resolves to a bonded feeder's
@@ -174,6 +206,11 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
         packed_at: &'a std::collections::HashMap<usize, &'a [u8]>,
         cache: Vec<Option<Vec<u8>>>,
         depth_cap: usize,
+        /// The mixer's partial output on the error face (the round-19 R8
+        /// fix): bytes decode_4streams used to discard with the error;
+        /// `with_prefix` hands them to the extract slice's span fan, which
+        /// 7zz delivers as the member's cut-short file.
+        partial: std::cell::RefCell<Vec<u8>>,
     }
 
     impl<'a> Graph<'a> {
@@ -193,56 +230,61 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
                 .unpack_sizes
                 .get(self.coder_out_base[ci])
                 .unwrap_or(&0);
-            let out = if c.num_in_streams == 4
-                && c.num_out_streams == 1
-                && c.method_id == self.bcj2_id
-            {
-                // The BCJ2 coder's props blob carries the four branch start
-                // offsets the 7z format allows (`1B` coder props, varints).
-                // jumpzippier has no offset surface, so an empty blob (what
-                // every 7zz CLI archive and our own writer emit, pinned by
-                // the bcj2_lzma.7z fixture test) is the only shape this
-                // reader can decode honestly: a non-empty tail is a clean,
-                // shape-named rejection — never silently decoded wrong bytes.
-                if !c.properties.is_empty() {
-                    return Err(SevenZippyError::Coder(
-                        format!(
-                            "BCJ2 coder with non-empty properties blob ({} bytes of branch start offsets, unsupported)",
-                            c.properties.len()
-                        )
-                        .into(),
-                    ));
-                }
-                let in_base = self.coder_in_base[ci];
-                let feeds = [0usize, 1, 2, 3].map(|k| {
-                    let slot = in_base + k;
-                    self.feed(depth, ci, slot)
-                });
-                let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(4);
-                for f in feeds {
-                    resolved.push(f?);
-                }
-                jumpzippier::decode::decode_4streams(
-                    [
-                        resolved[0].as_slice(),
-                        resolved[1].as_slice(),
-                        resolved[2].as_slice(),
-                        resolved[3].as_slice(),
-                    ],
-                    out_size,
-                )
-                .map_err(|e| SevenZippyError::Coder(Box::new(e)))?
-            } else {
-                // Every other coder in the graph is single-in/single-out
-                // (the shape validator pinned it). The feeder is one slot.
-                if c.num_in_streams != 1 || c.num_out_streams != 1 {
-                    return Err(SevenZippyError::invalid_header(format!(
-                        "multi-stream coder {ci} inside the BCJ2 pack graph"
-                    )));
-                }
-                let input = self.feed(depth, ci, self.coder_in_base[ci])?;
-                crate::pipeline::coder_for(c)?.decode(&input, out_size)?
-            };
+            let out =
+                if c.num_in_streams == 4 && c.num_out_streams == 1 && c.method_id == self.bcj2_id {
+                    // The BCJ2 coder's props blob nominally carries four branch
+                    // start offsets (`1B` coder props, varints), but the r19
+                    // mixer sweep measured both 7zz builds refusing EVERY
+                    // non-empty record at the Unsupported Method class
+                    // (/tmp/e19/table.out b2_* rows) — so the band's rule is
+                    // the absent/empty face only, raised in 7zz's class.
+                    if !c.properties.is_empty() {
+                        return Err(SevenZippyError::unsupported_method(c.method_id.0.clone()));
+                    }
+                    let in_base = self.coder_in_base[ci];
+                    let feeds = [0usize, 1, 2, 3].map(|k| {
+                        let slot = in_base + k;
+                        self.feed(depth, ci, slot)
+                    });
+                    let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(4);
+                    for f in feeds {
+                        resolved.push(f?);
+                    }
+                    let readers: Vec<std::io::Cursor<&[u8]>> = resolved
+                        .iter()
+                        .map(|b| std::io::Cursor::new(b.as_slice()))
+                        .collect();
+                    let mut reader =
+                        lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
+                    let mut mixed = Vec::with_capacity(out_size as usize);
+                    // The round-19 R8 face: the mixer's read-to-end leaves every
+                    // byte it laid down before the backend refusal in `mixed`;
+                    // the Graph stashes the prefix so the route can fan it into
+                    // the member spans on the error face (7zz delivers the same
+                    // prefix — its failing `x` cuts the member's file at the
+                    // pre-refusal length). `decode_4streams` discarded the
+                    // partial with the error.
+                    let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
+                        .err()
+                        .map(jumpzippier::error::JumpzippierError::backend)
+                        .map(|e| SevenZippyError::Coder(Box::new(e)));
+                    self.partial.borrow_mut().extend_from_slice(&mixed);
+                    if let Some(e) = mix_err {
+                        return Err(e);
+                    }
+                    mixed
+                } else {
+                    // Every other coder in the graph is single-in/single-out
+                    // (the shape validator pinned it). The feeder is one slot.
+                    if c.num_in_streams != 1 || c.num_out_streams != 1 {
+                        return Err(SevenZippyError::invalid_header(format!(
+                            "multi-stream coder {ci} inside the BCJ2 pack graph"
+                        )));
+                    }
+                    let input = self.feed(depth, ci, self.coder_in_base[ci])?;
+                    let r0 = crate::pipeline::coder_for(c)?.decode(&input, out_size);
+                    r0?
+                };
             self.cache[ci] = Some(out.clone());
             Ok(out)
         }
@@ -289,16 +331,38 @@ pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZip
         packed_at: &packed_at,
         cache: vec![None; folder.coders.len()],
         depth_cap: 16,
+        partial: std::cell::RefCell::new(Vec::new()),
     };
-    let out = graph.resolve(0, final_coder)?;
+    let out = match graph.resolve(0, final_coder) {
+        Ok(o) => o,
+        Err(e) => {
+            let prefix = std::mem::take(&mut *graph.partial.borrow_mut());
+            return (Err(e), prefix);
+        }
+    };
     if out.len() as u64 != final_size {
-        return Err(SevenZippyError::Coder(
-            format!(
-                "corrupt BCJ2 folder stream: decoded output is {} bytes, the folder declares {final_size}",
-                out.len()
-            )
-            .into(),
-        ));
+        // The short-decode face: the produced (short) stream rides the
+        // partial stash and the run refuses — the extract slice fans it
+        // and cuts each member's file at the delivered end.
+        *graph.partial.borrow_mut() = out.clone();
+        let prefix = std::mem::take(&mut *graph.partial.borrow_mut());
+        return (
+            Err(SevenZippyError::Coder(
+                format!(
+                    "corrupt BCJ2 folder stream: decoded output is {} bytes, the folder declares {final_size}",
+                    out.len()
+                )
+                .into(),
+            )),
+            prefix,
+        );
     }
-    Ok(out)
+    (Ok(out), Vec::new())
+}
+
+/// The public folder shape: decode a BCJ2 folder to its packed-stream
+/// bytes, the pre-round-19 signature (errors only, no partial out).
+#[cfg(feature = "bcj2")]
+pub fn decode_bcj2_folder(folder: &Folder, packed_streams: &[&[u8]]) -> SevenZippyResult<Vec<u8>> {
+    decode_bcj2_folder_with_prefix(folder, packed_streams).0
 }
