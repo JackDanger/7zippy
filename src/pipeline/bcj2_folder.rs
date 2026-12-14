@@ -246,10 +246,26 @@ pub fn decode_bcj2_folder_with_prefix(
                 .collect();
             let mut reader = lzma_rust2_26::filter::bcj2::Bcj2Reader::new(readers, out_size);
             let mut mixed = Vec::with_capacity(out_size as usize);
-            let mix_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
+            let read_err = std::io::Read::read_to_end(&mut reader, &mut mixed)
                 .err()
-                .map(jumpzippier::error::JumpzippierError::backend)
-                .map(|e| SevenZippyError::Coder(Box::new(e)));
+                .map(|e| {
+                    SevenZippyError::Coder(Box::new(jumpzippier::error::JumpzippierError::backend(
+                        e,
+                    )))
+                });
+            // The round-22 N2 class: a clean output cut with an unconsumed
+            // sub-stream tail (the last-byte flips at the rc/jump packs) =
+            // 7zz's Data Error — the reader's own end flag refuses when the
+            // four streams have not exactly ended.
+            let mix_err = match read_err {
+                Some(e) => Some(e),
+                None if mixed.len() as u64 == out_size => reader.finish().err().map(|e| {
+                    SevenZippyError::Coder(Box::new(jumpzippier::error::JumpzippierError::backend(
+                        e,
+                    )))
+                }),
+                None => None,
+            };
             self.partial.borrow_mut().extend_from_slice(&mixed);
             if let Some(e) = mix_err {
                 if self.stage_err.borrow().is_none() {
