@@ -944,6 +944,43 @@ pub fn decompress_raw_bytes(data: &[u8]) -> GzippyResult<Vec<u8>> {
     }
 }
 
+/// The outcome of a declared-size raw-DEFLATE decode: whatever bytes the
+/// model produced into the buffer, plus the end-state failure if the decode
+/// refused (the 7-Zip deliver-then-error pair).
+pub struct RawDeclaredOutcome {
+    pub bytes: Vec<u8>,
+    pub failed: Option<GzippyError>,
+}
+
+/// Decompress a raw DEFLATE stream against a declared size and surface the
+/// pair (round-24, the last-byte file-set foot). Measured against 7zz
+/// 23.01 + 25.01 (24-position triangle): the reference builds decode as far
+/// as the model decodes up to the declared boundary, deliver those bytes,
+/// and rc=2 on the inconsistent stream end. The strict
+/// [`decompress_raw_bytes_declared`] drops the prefix on that failure; this
+/// variant lets the caller deliver the bytes AND report the failure
+/// (the folder gates own the rc).
+#[allow(dead_code)] // called from lib.rs; unused in the binary
+pub fn decompress_raw_declared_outcome(data: &[u8], declared: usize) -> RawDeclaredOutcome {
+    use crate::decompress::inflate::consume_first_decode::inflate_consume_first;
+    const CAP: usize = 1 << 31;
+    let mut out = vec![0u8; declared.min(CAP)];
+    match inflate_consume_first(data, &mut out) {
+        Ok(n) => {
+            out.truncate(n);
+            RawDeclaredOutcome {
+                bytes: out,
+                failed: None,
+            }
+        }
+        Err(e) => RawDeclaredOutcome {
+            bytes: out,
+            failed: Some(GzippyError::decompression(format!(
+                "invalid raw DEFLATE data (end state): {e}"
+            ))),
+        },
+    }
+}
 /// Decompress a raw DEFLATE stream (RFC 1951) whose output size the caller
 /// already knows — no gzip header or trailer.
 ///

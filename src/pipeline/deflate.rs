@@ -36,6 +36,16 @@ impl Coder for DeflateCoder {
             // was paying (round-2 audit: 7 restarts, ~1.6x peak on 64 MB).
             // An impossible/zero declaration falls back to the old path,
             // which enforces the caller's length contract afterward.
+            //
+            // The declared arm rides the deliver-then-error surface (round
+            // 24, the last-byte file-set foot): on a corrupted stream end
+            // the model's produced prefix still lands (7zz's rc=2 face —
+            // both builds deliver the produced bytes then refuse), and the
+            // folder CRC gate turns the end-state inconsistency into the
+            // nonzero rc. The measured triangle (7zippy PR #183's
+            // last-byte report + the round-24 24-position row):
+            // 10/24 rows held rc=1 + empty output where both 7zz builds
+            // delivered the member; this surface closes that file-set gap.
             let declared = usize::try_from(unpacked_size).ok();
             match declared {
                 Some(n) if 0 < n && n <= (1 << 31) => gzippy::decompress_raw_declared(packed, n)
@@ -72,4 +82,31 @@ impl Coder for DeflateCoder {
         // Deflate has no codec-specific properties in 7z.
         Vec::new()
     }
+}
+
+/// The deliver-then-error pairing for the flat-folder salvage (round-24,
+/// the last-byte file-set foot): the model's produced prefix plus the
+/// end-state failure. 7zz's rc=2 face lands the produced bytes, then the
+/// run refuses — this hands the salvage route the same pair (the plan's
+/// fan delivers, the caller keeps rc nonzero). Measured: 10/24 last-byte
+/// triangle rows held rc=1-empty where both 7zz builds delivered the
+/// member; the strict [`DeflateCoder::decode`]-path surface above is the
+/// whole-folder route's first call and this helper is the salvage face.
+#[cfg(feature = "deflate")]
+pub(crate) fn decode_deflate_outcome(
+    packed: &[u8],
+    unpacked_size: u64,
+) -> (Vec<u8>, Option<SevenZippyError>) {
+    let declared = usize::try_from(unpacked_size).ok();
+    if let Some(n) = declared.filter(|n| 0 < *n && *n <= (1 << 31)) {
+        let outcome = gzippy::decompress_raw_declared_outcome(packed, n);
+        let failure = outcome.failed.map(|e| SevenZippyError::Coder(Box::new(e)));
+        return (outcome.bytes, failure);
+    }
+    (
+        Vec::new(),
+        Some(SevenZippyError::Coder(Box::new(std::io::Error::other(
+            "declared deflate size invalid",
+        )))),
+    )
 }
