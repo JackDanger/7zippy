@@ -335,6 +335,15 @@ pub use self::decompress_raw as deflate_decode;
 /// Alias for [`decompress_raw_declared`] — used by 7zippy's Deflate coder.
 pub use self::decompress_raw_declared as deflate_decode_declared;
 
+/// The 7-Zip deliver-then-error surface (round-24): the pair (produced
+/// bytes, end-state failure) from the declared-size raw-DEFLATE decode.
+/// The caller delivers the bytes and reports the failure — no silent Ok.
+pub fn decompress_raw_declared_outcome(data: &[u8], declared: usize) -> RawDeclaredOutcome {
+    decompress::decompress_raw_declared_outcome(data, declared)
+}
+
+pub use self::decompress::RawDeclaredOutcome;
+
 // =============================================================================
 // Deflate64 API (ZIP method 9 / Enhanced Deflate)
 // =============================================================================

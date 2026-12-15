@@ -2748,7 +2748,21 @@ impl<'a> ArchiveReader<'a> {
             // contradiction (pack length != the declared unpack size)
             // refuses the graph — the delivered prefix stays on disk.
             let mut buffer: Vec<u8> = packed.to_vec();
+            // The deflate deliver-then-error ride (round-24, the last-byte
+            // file-set foot): a deflate stage decodes via the outcome pairing
+            // — the model's produced prefix lands and the end-state failure
+            // rides out AFTER the delivery (7zz's rc=2 face). The measured
+            // triangle: 10/24 last-byte rows held rc=1-empty where both 7zz
+            // builds delivered the member.
+            let mut deflate_end: Option<SevenZippyError> = None;
             for c in &folder.coders {
+                if c.method_id == container::MethodId::deflate() {
+                    let (bytes, failure) =
+                        pipeline::deflate::decode_deflate_outcome(&buffer, unpack_total);
+                    buffer = bytes;
+                    deflate_end = failure;
+                    continue;
+                }
                 let decoded_head = match pipeline::coder_for(c) {
                     Ok(c) => crate::pipeline::Coder::decode_owned(
                         &*c,
@@ -2767,6 +2781,9 @@ impl<'a> ArchiveReader<'a> {
                 if let Err(io_e) = sink(0, &copy) {
                     return Some(io_e);
                 }
+            }
+            if let Some(e) = deflate_end {
+                return Some(e);
             }
             return (buffer.len() as u64 != unpack_total).then(|| {
                 SevenZippyError::Coder(Box::new(std::io::Error::new(
