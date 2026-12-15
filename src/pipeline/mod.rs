@@ -7,6 +7,8 @@
 #[cfg(feature = "aes")]
 pub mod aes_folder;
 #[cfg(feature = "bcj")]
+pub mod arm64;
+#[cfg(feature = "bcj")]
 pub mod bcj;
 #[cfg(feature = "bcj2")]
 pub mod bcj2_folder;

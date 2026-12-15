@@ -22,6 +22,7 @@
 | BCJ (PPC) | jumpzippy | ✅ | ✅ | ⬜ | ✅ | ⬜ | 🟡 |
 | BCJ (IA64) | jumpzippy | ✅ | ✅ | ⬜ | ✅ | ⬜ | 🟡 |
 | BCJ (SPARC) | jumpzippy | ✅ | ✅ | ⬜ | ✅ | ⬜ | 🟡 |
+| BCJ (AA64/ARM64) | 7zippy (in-tree, the [0x0A] short id) | ✅ | ✅ | ⬜ | ✅ | ⬜ | 🟡 |
 | BCJ2 | jumpzippier 0.0.2 | ✅ | ✅ | ⬜ | ✅ | ⬜ | 🟡 |
 | Delta | deltazippy | ✅ | ✅ | ✅ | ✅ | ⬜ | 🟡 |
 | AES + SHA-256 | lockzippy 0.0.2 | ✅ (bare pair + over-chain) | ✅ | n/a | ✅ | ⬜ | 🟡 |

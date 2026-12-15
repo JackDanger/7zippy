@@ -91,6 +91,19 @@ pub fn dispatch_props_are_foreign(method_id: &[u8], props: &[u8]) -> bool {
         | [0x03, 0x03, 0x05, 0x01]
         | [0x03, 0x03, 0x07, 0x01]
         | [0x03, 0x03, 0x08, 0x05] => !props.is_empty(),
+        // AA64 (ARM64, short id [0x0A]) — the round-24 measured law
+        // (/tmp/r24a/p2.py + p3.py, both 7zz builds row-for-row): the
+        // absent/empty face decodes, a 4-byte record with an ALIGNED
+        // value decodes too (7zz accepts it — a non-zero pc shifts the
+        // converted rows, surfacing as the branch-converter's own
+        // address arithmetic rather than a refusal), every other shape
+        // (1-3/9 bytes, the unaligned 4-byte value) refuses UNSUP.
+        [0x0A] => {
+            !(props.is_empty()
+                || (props.len() == 4
+                    && u32::from_le_bytes([props[0], props[1], props[2], props[3]])
+                        .is_multiple_of(4)))
+        }
         [0x03, 0x03, 0x01, 0x1B] => !props.is_empty(),
         [0x06, 0xF1, 0x07, 0x01] => {
             // The 7zAES record face — the measured law, round-20 (the sonnet
@@ -283,6 +296,16 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
             BcjCoder::from_arch_props(BcjArch::Sparc, &coder_meta.properties)
                 .map(|c| Box::new(c) as Box<dyn Coder>)
         }
+        // ── AA64 (ARM64) — the short-id shape ───────────────────────────────
+        // The props band above carried the measured law (absent/empty +
+        // aligned 4-byte records); from_arch_props parses the record the
+        // Band admitted.
+        #[cfg(feature = "bcj")]
+        [0x0A] => {
+            use crate::pipeline::bcj::{BcjArch, BcjCoder};
+            BcjCoder::from_arch_props(BcjArch::Arm64, &coder_meta.properties)
+                .map(|c| Box::new(c) as Box<dyn Coder>)
+        }
         // BCJ2 outside its dedicated route's shapes: the route accepts the
         // bare four-stream folders and BCJ2-over-LZMA2 order configs before
         // `coder_for` is consulted (bcj2 ships enabled; the SHAPE decides).
@@ -308,7 +331,8 @@ pub fn coder_for(coder_meta: &CoderMeta) -> SevenZippyResult<Box<dyn Coder>> {
         | [0x03, 0x03, 0x04, 0x01]
         | [0x03, 0x03, 0x05, 0x01]
         | [0x03, 0x03, 0x07, 0x01]
-        | [0x03, 0x03, 0x08, 0x05] => Err(SevenZippyError::missing_coder("BCJ family")),
+        | [0x03, 0x03, 0x08, 0x05]
+        | [0x0A] => Err(SevenZippyError::missing_coder("BCJ family")),
         [0x03, 0x03, ..] => Err(SevenZippyError::unsupported_method(
             coder_meta.method_id.0.clone(),
         )),
@@ -409,5 +433,48 @@ mod bandprobe {
             !dispatch_props_are_foreign(&[0x03, 0x03, 0x05, 0x01], &[]),
             "the BCJ arm must accept the empty blob"
         );
+    }
+
+    // The AA64 props band (round-24 measured: /tmp/r24a/p2.py + p3.py,
+    // both 7zz builds row-for-row).
+    #[test]
+    fn aa64_props_band() {
+        // absent/empty: decode face
+        assert!(!dispatch_props_are_foreign(&[0x0A], &[]));
+        // 4-byte record, aligned value: 7zz accepts (pc != 0 shifts the
+        // converter — the branch arithmetic's own class, no refusal).
+        assert!(!dispatch_props_are_foreign(&[0x0A], &8u32.to_le_bytes()));
+        // unaligned 4-byte value: 7zz UNSUP
+        assert!(dispatch_props_are_foreign(&[0x0A], &1u32.to_le_bytes()));
+        // 1-byte and 9-byte records: 7zz UNSUP
+        assert!(dispatch_props_are_foreign(&[0x0A], &[0x7f]));
+        assert!(dispatch_props_are_foreign(&[0x0A], &[0u8; 9]));
+    }
+
+    // The long form [0x03, 0x03, 0x0A, 0x01] is NOT the AA64 band's id:
+    // both 7zz builds refuse it Unsupported (measured longform row), and
+    // ours refuses it at coder_for's catch-all — asserted in the
+    // unknown_method_is_unsupported shape with the long bytes here.
+    #[test]
+    fn aa64_long_form_refuses() {
+        let result = coder_for_method(&MethodId(vec![0x03, 0x03, 0x0A, 0x01]));
+        assert!(matches!(
+            result,
+            Err(SevenZippyError::UnsupportedMethod { .. })
+        ));
+    }
+
+    #[cfg(feature = "bcj")]
+    #[test]
+    fn aa64_dispatches_short_id() {
+        let coder = coder_for_method(&MethodId(vec![0x0A])).expect("AA64 must dispatch");
+        let src = [0x9400_0100u32.to_le_bytes(), 0x9000_0018u32.to_le_bytes()].concat();
+        let dec = coder.decode(&src, src.len() as u64).unwrap();
+        let enc = coder.encode(&dec).unwrap();
+        assert_eq!(
+            enc, src,
+            "AA64 decode/encode must be self-inverse on this payload"
+        );
+        assert_eq!(coder.method_id(), MethodId(vec![0x0A]));
     }
 }

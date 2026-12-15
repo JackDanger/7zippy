@@ -685,7 +685,8 @@ fn make_coder(method: &str) -> SevenZippyResult<Box<dyn Coder>> {
 /// that carry the chain module: `lzma2` plus a head-lane feature).
 ///
 /// Filter names (7zz's): `bcj`/`x86` (BCJ x86), `arm`, `armt`
-/// (arm-thumb), `ppc`, `ia64`, `sparc`, and `delta[:<distance>]`
+/// (arm-thumb), `ppc`, `ia64`, `sparc`, `arm64` (the short single-byte
+/// AA64 ID), and `delta[:<distance>]`
 /// (distance `1..=256`, the 7zz default `delta` = 1 when omitted).
 /// Compressor: `lzma2[:<dict-size>]` — the only outer coder the chain
 /// route's batched leg drives today.
@@ -699,19 +700,20 @@ fn parse_chain_spec(
     // feature-off error, so no arm is unreachable in any build config.
     let pre = match name {
         #[cfg(feature = "bcj")]
-        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" => {
+        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" | "arm64" => {
             let arch = match name {
                 "arm" => crate::pipeline::bcj::BcjArch::Arm,
                 "armt" => crate::pipeline::bcj::BcjArch::ArmThumb,
                 "ppc" => crate::pipeline::bcj::BcjArch::PowerPc,
                 "ia64" => crate::pipeline::bcj::BcjArch::Ia64,
                 "sparc" => crate::pipeline::bcj::BcjArch::Sparc,
+                "arm64" => crate::pipeline::bcj::BcjArch::Arm64,
                 _ => crate::pipeline::bcj::BcjArch::X86,
             };
             pipeline::chain::PreStage::Bcj { arch, start_pos: 0 }
         }
         #[cfg(not(feature = "bcj"))]
-        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" => {
+        "bcj" | "x86" | "arm" | "armt" | "ppc" | "ia64" | "sparc" | "arm64" => {
             return Err(format!(
                 "chain filter -m0={filter_spec} needs the `bcj` feature"
             ))
