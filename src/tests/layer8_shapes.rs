@@ -946,3 +946,48 @@ fn r19_bcj_chain_no_props_decodes() {
         "the bcj chain members decode to their bytes"
     );
 }
+
+// ── Round-24 (c): the BCJ2 sub-stream dead-tail flip class ──────────────────
+
+/// The BCJ2 sub-stream's unconsumed trailing byte must still satisfy the
+/// reference RC finish's trailing fold: both 7zz builds refuse Data Error
+/// on a flipped dead byte even though the decoded output stays
+/// byte-perfect, and deliver every member's full span on the refusal.
+/// The committed solid BCJ2 craft (`craft_round24_fixtures.py`, SHA
+/// c14452f2...) carries the flips in-test at its measured pack offsets —
+/// the branch s3 pack's last byte and second-to-last byte. The sibling
+/// r24 land (the LZMA1 streamed walk's trailing fold, the LZMA2 route's
+/// own round-10 C2 law) closes the silent accept.
+#[cfg(feature = "bcj2")]
+#[test]
+fn r24_bcj2_substream_dead_tail_flips_refuse() {
+    let pristine = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r24_bcj2_solid_mixed.7z"),
+    )
+    .expect("the solid BCJ2 craft fixture is committed");
+    assert_eq!(pristine.len(), 46726, "solid craft geometry pinned");
+    {
+        let parsed = crate::Archive::parse(&pristine).expect("the craft parses");
+        let decoded = parsed
+            .reader()
+            .extract_all()
+            .expect("the pristine BCJ2 craft decodes");
+        assert_eq!(decoded.len(), 4, "the solid craft's four members land");
+    }
+    for (label, offset) in [
+        ("the branch s3's dead last byte", 46487usize),
+        ("the branch s3's second-to-last byte", 46486),
+    ] {
+        let mut flipped = pristine.clone();
+        flipped[offset] ^= 0x02;
+        let parsed = crate::Archive::parse(&flipped)
+            .unwrap_or_else(|err| panic!("{label}: the flipped craft must still parse: {err}"));
+        match parsed.reader().extract_all() {
+            Err(_) => {} // the measured face: both 7zz builds refuse
+            Ok(_) => panic!(
+                "{label}: the dead-tail flip must refuse (both 7zz builds refuse Data Error)"
+            ),
+        }
+    }
+}
