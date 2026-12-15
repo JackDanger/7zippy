@@ -14,6 +14,16 @@
 //! | BCJ ARM       | `[0x03, 0x03, 0x05, 0x01]`       |
 //! | BCJ ARM-Thumb | `[0x03, 0x03, 0x07, 0x01]`       |
 //! | BCJ SPARC     | `[0x03, 0x03, 0x08, 0x05]`       |
+//! | BCJ AA64      | `[0x0A]` — the short single-byte ID |
+//!
+//! The AA64 row ships only the short ID: 7zz 23.01 + 25.01 write and read
+//! `-m0=arm64` as the single byte 0x0A, while the long form
+//! `[0x03, 0x03, 0x0A, 0x01]` refuses `Unsupported Method` on both builds
+//! (measured round-24; the probe rows ride /tmp/r24a/p2.py). Unlike the
+//! six classic filters, a 4-byte aligned start-offset props record is
+//! VALID for AA64 (both builds decode it — a non-zero `pc` shifts the
+//! converted rows bit-wise, surfacing as the ADRP/BL address arithmetic's
+//! own class); the dispatch band carries the measured law.
 //!
 //! # Backend
 //!
@@ -46,6 +56,7 @@ pub enum BcjArch {
     Arm,
     ArmThumb,
     Sparc,
+    Arm64,
 }
 
 impl BcjArch {
@@ -58,6 +69,9 @@ impl BcjArch {
             BcjArch::Arm => MethodId(vec![0x03, 0x03, 0x05, 0x01]),
             BcjArch::ArmThumb => MethodId(vec![0x03, 0x03, 0x07, 0x01]),
             BcjArch::Sparc => MethodId(vec![0x03, 0x03, 0x08, 0x05]),
+            // The short single-byte ID (the shape 7zz 23.01 + 25.01 write
+            // for -m0=arm64; the long form refuses at both builds).
+            BcjArch::Arm64 => MethodId(vec![0x0A]),
         }
     }
 }
@@ -103,6 +117,7 @@ impl BcjCoder {
             BcjArch::Arm => jumpzippy::arm::encode(input, pc),
             BcjArch::ArmThumb => jumpzippy::arm_thumb::encode(input, pc),
             BcjArch::Sparc => jumpzippy::sparc::encode(input, pc),
+            BcjArch::Arm64 => super::arm64::encode(input, pc),
         }
     }
 
@@ -116,6 +131,7 @@ impl BcjCoder {
             BcjArch::Arm => jumpzippy::arm::decode(packed, pc),
             BcjArch::ArmThumb => jumpzippy::arm_thumb::decode(packed, pc),
             BcjArch::Sparc => jumpzippy::sparc::decode(packed, pc),
+            BcjArch::Arm64 => super::arm64::decode(packed, pc),
         }
     }
 }
@@ -136,6 +152,7 @@ impl Coder for BcjCoder {
             BcjArch::Arm => jumpzippy::arm::decode_in_place(&mut buf, pc),
             BcjArch::ArmThumb => jumpzippy::arm_thumb::decode_in_place(&mut buf, pc),
             BcjArch::Sparc => jumpzippy::sparc::decode_in_place(&mut buf, pc),
+            BcjArch::Arm64 => super::arm64::decode_in_place(&mut buf, pc),
         }
         Ok(buf)
     }

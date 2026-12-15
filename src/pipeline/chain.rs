@@ -118,6 +118,7 @@ impl PreStage {
                     BcjArch::Arm => jumpzippy::arm::encode(input, pc),
                     BcjArch::ArmThumb => jumpzippy::arm_thumb::encode(input, pc),
                     BcjArch::Sparc => jumpzippy::sparc::encode(input, pc),
+                    BcjArch::Arm64 => super::arm64::encode(input, pc),
                 }
             }
             #[cfg(feature = "delta")]
@@ -140,6 +141,7 @@ impl PreStage {
                     BcjArch::Arm => jumpzippy::arm::decode(input, pc),
                     BcjArch::ArmThumb => jumpzippy::arm_thumb::decode(input, pc),
                     BcjArch::Sparc => jumpzippy::sparc::decode(input, pc),
+                    BcjArch::Arm64 => super::arm64::decode(input, pc),
                 }
             }
             #[cfg(feature = "delta")]

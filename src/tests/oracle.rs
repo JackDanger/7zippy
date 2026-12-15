@@ -57,6 +57,8 @@ pub enum CoderSpec {
     BcjIa64,
     /// BCJ SPARC filter. `-m0=sparc`
     BcjSparc,
+    /// BCJ AA64 (ARM64) filter. `-m0=arm64` (7zz writes the short ID 0x0A)
+    BcjArm64,
     /// BCJ2 4-stream filter paired with LZMA. `-m0=BCJ2 -m1=LZMA`
     Bcj2,
     /// AES-256 encryption with optional password. `-p<password>`
@@ -92,6 +94,7 @@ impl CoderSpec {
             CoderSpec::BcjPpc => "ppc".to_string(),
             CoderSpec::BcjIa64 => "ia64".to_string(),
             CoderSpec::BcjSparc => "sparc".to_string(),
+            CoderSpec::BcjArm64 => "arm64".to_string(),
             // BCJ2 is special: it uses two -m arguments (BCJ2 + LZMA).
             // m_arg() returns only the first; seven_zip_compress handles the extra arg.
             CoderSpec::Bcj2 => "BCJ2".to_string(),
@@ -117,6 +120,7 @@ impl CoderSpec {
             CoderSpec::BcjPpc => 0,
             CoderSpec::BcjIa64 => 0,
             CoderSpec::BcjSparc => 0,
+            CoderSpec::BcjArm64 => 0,
             CoderSpec::Bcj2 => 5,
             CoderSpec::Aes { .. } => 5,
         }

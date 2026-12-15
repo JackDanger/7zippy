@@ -470,6 +470,131 @@ fn we_read_committed_bcj_fixture() {
     assert_slices_eq!(content, expected);
 }
 
+// ── AA64 (ARM64, the short [0x0A] ID) cross-validation ──────────────────────
+
+/// A deterministic payload shaped like real AA64 code: BL and ADRP rows
+/// with assorted immediates (including immediates whose class the
+/// converter's measured window skips), untouched `B` words, CBZ/range
+/// filler, and a trailing partial word. Enough converted sites that a
+/// wrong mask or a wrong reshape misses the header CRC.
+#[cfg(feature = "bcj")]
+fn arm64_code_payload() -> Vec<u8> {
+    let mut w = Vec::new();
+    for k in 0u32..64 {
+        let bl = 0x9400_0000u32 | (k.wrapping_mul(0x12345) & 0x03ff_ffff);
+        let adrp = 0x9000_0000u32 | ((k & 3) << 29) | (k.wrapping_mul(0x55555) & 0x001f_ffff) << 5;
+        let b = 0x1400_0000u32 | (k & 0x03ff_ffff); // B: never converted
+        let filler = 0xDFFF_FFFFu32 ^ (k << 3);
+        w.extend_from_slice(&bl.to_le_bytes());
+        w.extend_from_slice(&adrp.to_le_bytes());
+        if k % 8 == 0 {
+            w.extend_from_slice(&b.to_le_bytes());
+        }
+        w.extend_from_slice(&filler.to_le_bytes());
+    }
+    w.extend_from_slice(b"\xde\xad\xbe"); // len % 4: the unconverted tail
+    w
+}
+
+/// Write an AA64 archive with 7zippy (the BcjCoder arm64 route, the
+/// short-ID coder record), then extract it with `7zz`.
+#[cfg(feature = "bcj")]
+#[test]
+fn seven_zip_reads_our_arm64_archive() {
+    require_7zz!();
+
+    use crate::pipeline::bcj::{BcjArch, BcjCoder};
+    let payload = arm64_code_payload();
+    let mut b = ArchiveBuilder::new();
+    b.add_file(
+        "code.bin",
+        payload.clone(),
+        Box::new(BcjCoder::new(BcjArch::Arm64)),
+    );
+    let archive_bytes = b.build().unwrap();
+
+    let extracted = seven_zip_decompress(&archive_bytes);
+    assert_slices_eq!(extracted, payload);
+}
+
+/// Ask `7zz` to compress the code payload with `-m0=arm64` (the short
+/// single-byte ID), then decompress with 7zippy: the decode direction of
+/// the c1n arm64 family.
+#[cfg(feature = "bcj")]
+#[test]
+fn we_read_seven_zips_arm64_archive() {
+    require_7zz!();
+
+    let payload = arm64_code_payload();
+    let archive = seven_zip_compress(&payload, &CoderSpec::BcjArm64);
+
+    let parsed = Archive::parse(&archive).expect("7zippy must parse 7zz arm64 archive");
+    assert_eq!(parsed.file_count(), 1);
+    let extracted = parsed.reader().extract(0).unwrap();
+    assert_slices_eq!(extracted, payload);
+}
+
+/// Author a 3-member `-m0=arm64 -m1=lzma2 -ms=off` archive with 7zz — the
+/// c1n family's own chain shape — and extract it with 7zippy: every
+/// member's spans must land byte-for-byte (the round-24 (a) close face:
+/// the untouched LZMA2-chain members deliver on 7zippy).
+#[cfg(feature = "bcj")]
+#[test]
+fn we_read_seven_zips_arm64_lzma2_chain() {
+    require_7zz!();
+
+    let sevenzip = seven_zz_path().expect("7zz not found on PATH");
+    let payload_a = arm64_code_payload();
+    let payload_b = b"line of text 123\n".repeat(400);
+    let payload_c = {
+        let mut v = Vec::new();
+        for i in 0u32..3100 {
+            v.extend_from_slice(&i.to_le_bytes());
+        }
+        v.extend(std::iter::repeat(b"yq" as &[u8]).flatten().take(4200));
+        v
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("m1.bin"), &payload_a).unwrap();
+    std::fs::write(tmp.path().join("m2.bin"), &payload_b).unwrap();
+    std::fs::write(tmp.path().join("m3.txt"), &payload_c).unwrap();
+
+    {
+        use std::process::{Command, Stdio};
+        let out = Command::new(&sevenzip)
+            .current_dir(tmp.path())
+            .args([
+                "a",
+                "-t7z",
+                "chain.7z",
+                "-mhc=off",
+                "-m0=arm64",
+                "-m1=lzma2:d=32k",
+                "-ms=off",
+            ])
+            .args(["m1.bin", "m2.bin", "m3.txt"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("failed to spawn 7zz");
+        assert!(
+            out.status.success(),
+            "7zz arm64-chain compress failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let archive = std::fs::read(tmp.path().join("chain.7z")).unwrap();
+
+    let parsed = Archive::parse(&archive).expect("must parse the arm64-lzma2 chain");
+    assert_eq!(parsed.file_count(), 3);
+    for (idx, expected) in [(0usize, &payload_a), (1, &payload_b), (2, &payload_c)] {
+        let got = parsed.reader().extract(idx).unwrap();
+        assert_slices_eq!(got, *expected);
+    }
+}
+
 // ── Solid multi-file bundles (numUnpackStreams > 1) ──────────────────────────
 
 /// Rebuild the committed solid-multi fixture's file contents deterministically.
