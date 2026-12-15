@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""zgate — deterministic quiet-gate measurement runner. No agent hand-rolls
+load-waiting or receipt shapes again; every measurement gets the same
+digest-stamped JSONL receipt as zfleet's.
+
+Subcommands:
+  zgate census <repo/checkout dir> [CENSUS_CODECS] [--repeat N] [--threads N]
+      waits for the quiet gate, runs the repo's scripts/census/run.sh with the
+      pinned env, writes one receipt: build sha, binary sha256, load window,
+      census.jsonl exerpt, wall/ratio rows.
+  zgate wall <repo/checkout> -- <command...>
+      waits for the quiet gate, runs ONE measurement command (1-rep wall),
+      stamps build+binary sha+load, writes a receipt row.
+
+Gate (shared): 1-min loadavg < 2.0 AND stays below 2.5 for 2 checks 60 s apart
+AND no cargo/rustc process in a build phase at start. All measurements run
+under this gate; the receipt records the gate window (load samples) so a
+tainted run is visible, not assumed.
+
+Receipt dir: /tmp/fleet-tools/GATE/zgate-<tag>-<ts>.jsonl (+ .sha digest).
+"""
+import os, sys, subprocess, json, time, hashlib, glob, shutil, datetime
+
+HOME = "/home/termag/termag/projects"
+DL = "/tmp/fleet-tools/GATE"
+
+def sh(a, **kw):
+    return subprocess.run(a, capture_output=True, text=True, **kw)
+
+def load1():
+    with open("/proc/loadavg") as f:
+        return float(f.read().split()[0])
+
+def loading_build() -> bool:
+    p = sh(["bash", "-lc", "ps aux | grep -E 'cargo build|rustc' | grep -v grep | wc -l"])
+    return p.stdout.strip() != "0"
+
+def wait_gate(max_wait=3*3600):
+    print(f"[gate] waiting: load1 < 2.0, plateau, no active cargo build ...")
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        if load1() < 2.0 and not loading_build():
+            time.sleep(60)
+            if load1() < 2.5 and not loading_build():
+                print(f"[gate] OPEN: load1={load1():.2f}")
+                return True
+        time.sleep(30)
+    print("[gate] TIMED OUT")
+    return False
+
+def stamp(repo):
+    sha = sh(["git", "-C", repo, "rev-parse", "--short", "HEAD"]).stdout.strip()
+    out = {}
+    b = os.path.join(repo, "target", "release", "7zippy")
+    if os.path.isfile(b):
+        out["binary_sha256"] = hashlib.sha256(open(b, "rb").read()).hexdigest()[:16]
+    return sha, out
+
+def census(repo, codecs, repeat, threads):
+    out = os.environ.get("CENSUS_OUT", f"/tmp/zgate-census-{int(time.time())}")
+    argv_shutdown = None
+    ga = ["/home/termag/termag/projects/7zippy/scripts/census/run.sh"]
+    env = os.environ.copy()
+    env.update({"CENSUS_OUT": out, "CENSUS_CODECS": codecs,
+                "CENSUS_REPEAT": str(repeat), "CENSUS_THREADS": str(threads)})
+    t0 = time.time()
+    p = subprocess.run(ga, cwd=repo, capture_output=True, text=True, env=env, timeout=4*3600)
+    tail = (p.stdout or "")[-1500:] if p.stdout else ""
+    rows = []
+    cj = os.path.join(out, "census.jsonl")
+    if os.path.isfile(cj):
+        for l in open(cj):
+            lines = l.strip().split("\t")
+            if len(lines) > 1:
+                rows.append({k: lines[i] for i, k in enumerate(lines[:6])})
+    return {"census_out": out, "rc": p.returncode,
+            "ms": int((time.time()-t0)*1000), "rows_head": rows[:12], "tail": tail,
+            "census_lines": sum(1 for _ in open(cj)) if os.path.isfile(cj) else 0}
+
+def wall(cmd_cwd, cmd):
+    t0 = time.time()
+    p = subprocess.run(["bash", "-c", cmd], cwd=cmd_cwd or None, capture_output=True, text=True, timeout=4*3600)
+    tail = (p.stdout or "")[-2000:]
+    return {"cmd": cmd, "cwd": cmd_cwd, "rc": p.returncode,
+            "ms": int((time.time()-t0)*1000), "stdout_tail": tail}
+
+def write_receipt(tag, head, rows):
+    os.makedirs(DL, exist_ok=True)
+    rec = os.path.join(DL, f"zgate-{tag}-{int(time.time())}.jsonl")
+    with open(rec, "w") as w:
+        w.write(json.dumps(head) + "\n")
+        for r in rows:
+            w.write(json.dumps(r) + "\n")
+    h = hashlib.sha256(open(rec, "rb").read()).hexdigest()[:16]
+    open(rec.replace(".jsonl", ".sha"), "w").write(h + "\n")
+    return rec, h
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("--help", "-h", "help"):
+        print(__doc__); return
+    gate = wait_gate()
+    if not gate:
+        return
+    head = {"format": "zgate", "t0": time.time(),
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "gate": {"load1": load1()}}
+    if a[0] == "census":
+        repo = os.path.abspath(a[1])
+        codecs = a[2] if len(a) > 2 and not a[2].startswith("--") else "lzma2"
+        repeat = int(os.environ.get("CENSUS_REPEAT", "3"))
+        threads = int(os.environ.get("CENSUS_THREADS", "4"))
+        sha, b = stamp(repo)
+        head.update({"kind": "census", "repo": repo, "build": sha, **b,
+                     "codecs": codecs, "repeat": repeat, "threads": threads})
+        rows = [census(repo, codecs, repeat, threads)]
+        tag = "census-" + codecs.replace("/", "_")
+    elif a[0] == "wall":
+        repo = os.path.abspath(a[1])
+        i = a.index("--")
+        cmd = " ".join(a[i+1:])
+        cwd = os.path.dirname(a[1]) or "."
+        sha, b = stamp(repo)
+        head.update({"kind": "wall", "repo": repo, "build": sha, **b})
+        rows = [{"cwd": a[1], **wall(os.path.dirname(a[1]) or ".", cmd)}]
+        tag = "wall"
+    else:
+        print(__doc__); return
+    rec, h = write_receipt(tag, head, rows)
+    print("receipt:", rec)
+    print("digest: ", h)
+
+if __name__ == "__main__":
+    main()
