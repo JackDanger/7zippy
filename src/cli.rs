@@ -1105,16 +1105,25 @@ fn suffix_is_numeric_class(name: &str) -> bool {
     }
 }
 
-/// The split-stream open rule (7zz 23/25 measured row-for-row, round 31):
-/// an archive named `<stem>.zNN` — two or more digits after `z`/`Z` with
-/// value ≥ 1 — opens as a zip-split volume whose precursor zip is not
-/// here, so the whole run refuses at their rc 2 with no `out_dir` created
-/// (`x`/`e`/`l`/`t` alike; `.z1` and `.z00` are NOT split names). Ours
-/// mirrors at the standing rc-1.
+/// The split-stream open rule (7zz 23/25 measured row-for-row, round 31
+/// item 1 + the round-32 K1-R-2 cascade): 7zz peels a first-volume index
+/// from the name FIRST, then evaluates the split rule on the remainder —
+/// `a.z01.001` peels to `a.z01` and refuses; the non-index tails keep
+/// the unpeeled remainder, so `a.z01.002` still lands `a.z01` at rc 0.
+/// A base named `.zNN` — two or more digits after `z`/`Z` with value ≥ 1 —
+/// opens as a zip-split volume whose precursor zip is not here, so the
+/// whole run refuses at their rc 2 with no `out_dir` created (`x`/`e`/
+/// `l`/`t`/`-f IDX` alike; `.z1` and `.z00` are NOT split names). Ours
+/// mirrors at the standing rc-1, and the refusal names the peeled base
+/// the way their log prints it.
 fn split_open_refusal(archive: &Path) -> Option<String> {
-    let name = archive.file_name()?.to_string_lossy();
-    let dot = name.rfind('.')?;
-    let tail = &name[dot + 1..];
+    let name = archive.file_name()?.to_string_lossy().into_owned();
+    let mut peeled = name;
+    while let Some(rest) = peel_first_volume_index(&peeled) {
+        peeled = rest.to_string();
+    }
+    let dot = peeled.rfind('.')?;
+    let tail = &peeled[dot + 1..];
     if !(tail.starts_with('z') || tail.starts_with('Z')) {
         return None;
     }
@@ -1126,7 +1135,7 @@ fn split_open_refusal(archive: &Path) -> Option<String> {
         return None; // `.z00` is not a split name (measured rc 0)
     }
     Some(format!(
-        "Cannot open the file as [zip] archive : the {tail} name opens as a zip-split volume pending its precursor (7zz rc 2, no out_dir; ours refuses non-interactively)"
+        "Cannot open the file as [zip] archive : the peeled base {peeled} opens as a zip-split volume pending its precursor (7zz rc 2, no out_dir; ours refuses non-interactively)"
     ))
 }
 
@@ -4197,9 +4206,13 @@ mod tests {
         }
     }
 
-    // ── Round-31: the sloppy `.zNN` acceptance — 7zz treats the name as a
-    // zip-split volume and refuses the whole run at rc 2 (both builds,
-    // no out_dir created). Ours rc 1 at the standing convention.
+    // ── Round-31 + the round-32 K1-R-2 cascade: the sloppy `.zNN`
+    // acceptance — the refusal fires when the PEELED base is a
+    // split-open name (7zz peels a first-volume index, then applies the
+    // split rule): the whole run refuses at rc 2 (both builds, no
+    // out_dir created), ours rc 1 at the standing convention. The
+    // non-index tails still land row-for-row (a.z01.002 / a.z01.1 →
+    // `a.z01`).
     #[test]
     fn k1r_split_open_refuses() {
         let src = std::fs::read(
@@ -4216,6 +4229,19 @@ mod tests {
             "a.zip.z01",
             "a.7z.z01",
             ".z01",
+            // the round-32 K1-R-2 cascade: the peel runs before the split
+            // rule, so the peeled base is what refuses
+            "a.z01.001",
+            "a.z01.01",
+            "a.z01.00001",
+            "a.z01.000",
+            "a.z02.001",
+            "a.Z01.001",
+            "a.z100.001",
+            "a.z01.001.001",
+            "a.zip.z01.001",
+            "a.7z.z01.001",
+            ".z01.001",
         ] {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join(name);
@@ -4238,6 +4264,57 @@ mod tests {
             assert!(
                 !out.exists(),
                 "K1-R: {name} refuses without creating the out_dir"
+            );
+        }
+
+        // the `-f IDX` face rides the same gate: the split name refuses
+        // before the single-member probe touches anything
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("a.z01.001");
+        std::fs::write(&archive, &src).unwrap();
+        let out = dir.path().join("OUT");
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: Some(0),
+        });
+        match outcome {
+            Ok(c) => panic!("K1-R: a.z01.001 -f 0 must refuse the split-open: {c:?}"),
+            Err(text) => assert!(
+                text.contains("[zip] archive"),
+                "K1-R: the -f split-open wording: {text}"
+            ),
+        }
+        assert!(!out.exists(), "K1-R: the -f face leaves no out_dir");
+
+        // the non-index tails still land row-for-row: a.z01.002 and
+        // a.z01.1 extract to `a.z01` (zero) + `s` (named) at rc 0, both
+        // builds and ours
+        for name in ["a.z01.002", "a.z01.1"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{name}: the non-index tail lands");
+            assert_eq!(
+                std::fs::read(out.join("a.z01")).unwrap(),
+                b"zero",
+                "{name}: the alias lands the zero member"
+            );
+            assert_eq!(
+                std::fs::read(out.join("s")).unwrap(),
+                b"named",
+                "{name}: the named member keeps its name"
             );
         }
     }
