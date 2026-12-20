@@ -494,7 +494,15 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
                 let all_names = String::from_utf16(&u16s).map_err(|_| {
                     SevenZippyError::invalid_header("invalid UTF-16LE in Name property")
                 })?;
-                let names: Vec<&str> = all_names.split('\x00').filter(|s| !s.is_empty()).collect();
+                // K3 (7zz 23/25 row-for-row): names bind by index, and an
+                // empty stored name stays empty — the filter used to drop
+                // empty entries here, which moved the null-segregated names
+                // of every later member onto the wrong files (mn.7z: the
+                // zero-name member and the real name both landed on the
+                // members that followed). Callers own the empty-name faces:
+                // the extraction alias maps "" to the archive basename, and
+                // the list shows the aliased name.
+                let names: Vec<&str> = all_names.split('\x00').collect();
                 for (i, name) in names.iter().take(num_files).enumerate() {
                     entries[i].name = name.to_string();
                 }
