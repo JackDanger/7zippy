@@ -1944,6 +1944,28 @@ impl FdPool {
         &self,
         dest: &std::path::Path,
     ) -> std::io::Result<std::sync::Arc<std::fs::File>> {
+        // M1 (7zz's link law): an open through a user symlink or a
+        // hardlink destroys the file the link points at (or shares an
+        // inode with) at rc 0. Their faces: no `-y` = rc 255 refuse at
+        // the replace prompt; `-y` replaces the LINK itself. Ours has
+        // no prompt route: refuse at the standing rc-1 convention (the
+        // link and its target both stay byte-exact).
+        if let Ok(md) = std::fs::symlink_metadata(dest) {
+            #[cfg(unix)]
+            if md.is_symlink() {
+                return Err(std::io::Error::other(format!(
+                    "Cannot replace {} : the destination is a symlink (7zz prompts for the replace; ours refuses non-interactively)",
+                    dest.display()
+                )));
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&md) > 1 {
+                return Err(std::io::Error::other(format!(
+                    "Cannot replace {} : the destination is a hardlink (7zz prompts for the replace; ours refuses non-interactively)",
+                    dest.display()
+                )));
+            }
+        }
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         // Refresh recency.
         for (i, (path, file)) in entries.iter().enumerate() {

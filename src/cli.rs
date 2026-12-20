@@ -964,22 +964,59 @@ fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, Strin
 /// gains `~` (`noext` → `noext~`), and an empty or all-dot stem arrives at
 /// the reference's empty-root placeholder `_` (the `.`/`./` basis; the
 /// `..7z` escape covered — a dot stem never leaves out_dir).
+/// K1+K1-R (7zz 23/25 row-for-row): the base-alias law for a
+/// whole-name-empty member. The numeric-volume suffixes strip BEFORE the
+/// extension law (a.001/a.0001 → `a` → `a~`, c.zip.001 → `c.zip` → `c`,
+/// a.7z.001 → `a.7z` → `a`); the extension law strips in FULL
+/// (`x.zip` → `x`, `data.tar.7z` → `data.tar`); the extensionless basis
+/// gains `~` (`noext`, `a.001`'s naked base); and an empty or all-dot
+/// stem arrives at the reference's empty-root placeholder `_` (the
+/// `..7z` escape covered — a dot stem never leaves out_dir).
 fn member_alias(archive: Option<&Path>) -> String {
     let base = archive
         .and_then(|a| a.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let base = match strip_volume_suffix(&base) {
+        Some(rest) => rest,
+        None => base,
+    };
     let stem = std::path::Path::new(&base)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| base.clone());
+        .unwrap_or_default();
+    let has_ext = std::path::Path::new(&base).extension().is_some();
     if stem.is_empty() || stem.chars().all(|c| c == '.') {
         "_".to_string()
-    } else if std::path::Path::new(&base).extension().is_none() {
-        format!("{stem}~")
-    } else {
+    } else if has_ext {
         stem
+    } else {
+        format!("{stem}~")
     }
+}
+
+/// The numeric-volume classes: `.N` where N = 1..=4 digits (`.001`,
+/// `.01`, `.0001`, …) and the zip-split `.zNN` (`.z01`..`.z99`). Returns
+/// the naked base when the archive name carries one of these suffixes.
+/// Measured row-for-row with both 7zz builds on the aliases.
+fn strip_volume_suffix(base: &str) -> Option<String> {
+    let dot = base.rfind('.')?;
+    let (stem, digits) = base.split_at(dot);
+    let digits = &digits[1..];
+    if digits.is_empty() {
+        return None;
+    }
+    if digits.len() <= 4 && digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(stem.to_string());
+    }
+    if digits.len() >= 2
+        && digits.len() <= 3
+        && digits.starts_with('z')
+        && digits[1..].bytes().all(|c| c.is_ascii_digit())
+    {
+        return Some(stem.to_string());
+    }
+    None
 }
 
 /// The dot-only members (`.` / `./`) alias to the reference's `_`
@@ -1071,7 +1108,40 @@ fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), std::io::E
     std::fs::remove_dir_all(dest)
 }
 
+/// M1 (7zz's link law at every write face): a symlink (dangling
+/// included) or a hardlink at the member's destination is never written
+/// through — 7zz's faces: no `-y` = rc 255 refuse at the replace prompt;
+/// `-y` replaces the LINK itself. Ours has no prompt route: refuse at
+/// the standing rc-1 convention (the link and its target both stay
+/// byte-exact).
+fn refuse_stale_link_dest(dest: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(md) if md.is_symlink() => Err(format!(
+            "Cannot replace {} : the destination is a symlink (7zz prompts for the replace; ours refuses non-interactively)",
+            dest.display()
+        )),
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                let md = std::fs::metadata(dest).map_err(|e| e.to_string())?;
+                if std::os::unix::fs::MetadataExt::nlink(&md) > 1 {
+                    return Err(format!(
+                        "Cannot replace {} : the destination is a hardlink (7zz prompts for the replace; ours refuses non-interactively)",
+                        dest.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        // nothing at dest: the fresh-create face. (A dangling link still
+        // lstats fine and refused in the is_symlink arm above; this Err is
+        // only ever "no entry at all at dest".)
+        Err(_) => Ok(()),
+    }
+}
+
 fn write_extracted_file(dest: &Path, content: &[u8]) -> Result<(), String> {
+    refuse_stale_link_dest(dest)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
@@ -1124,6 +1194,7 @@ fn cmd_extract(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
+        refuse_stale_link_dest(&dest)?;
         match bytes {
             Ok(bytes) => {
                 std::fs::write(&dest, &bytes)
@@ -1178,12 +1249,10 @@ fn cmd_extract(
                     .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
                 println!("  + {} -> {}/ (dir)", f.name, dest.display());
             } else {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
-                }
-                std::fs::write(&dest, b"")
-                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                // M1: the same link law at the empty-entry face — an empty
+                // file over a symlink still truncates the target, so land
+                // this route on the guarded writer too.
+                write_extracted_file(&dest, b"")?;
                 println!("  + {} -> {} (empty)", f.name, dest.display());
             }
             n_created += 1;
@@ -3488,6 +3557,149 @@ mod tests {
             std::fs::read(out.join("x.")).expect("`x.` kept in out_dir"),
             b"hi"
         );
+    }
+
+    // ── Round-30: M1 (the link law) + K1-R (the volume-suffix law) ───────
+    //
+    // M1: a member landing on a user symlink (dangling included) or a
+    // hardlink NEVER writes through the link — 7zz's faces: no `-y` = rc
+    // 255 at the replace prompt; `-y` replaces the link itself. Ours has
+    // no prompt route: refuse at the standing rc-1 convention (the link
+    // and its target both stay byte-exact). Measured both engines.
+    #[test]
+    fn m1_link_faces_never_write_through() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let bytes = std::fs::read(fixture_dir.join("r28_k3_mn.7z")).expect("the K3 fixture");
+
+        // the symlink face: the victim outside OUT stays byte-exact and
+        // the symlink itself survives (7zz rc 255 at its replace prompt;
+        // ours rc 1 — the zero-name face's collision guard is the first
+        // refusal line here).
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim_sym");
+        std::fs::write(&victim, b"VICTIM\n").unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("mn")).unwrap();
+        let archive = dir.path().join("mn.7z");
+        std::fs::write(&archive, &bytes).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("M1: the symlink face must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("a file already exists") || text.contains("symlink"),
+                "M1: the link-law wording: {text}"
+            ),
+        }
+        assert_eq!(
+            std::fs::read(&victim).expect("the victim intact"),
+            b"VICTIM\n"
+        );
+
+        // the dangling-symlink face: the link target never gets created
+        // (the fs::write route would land the bytes at the link's target).
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        let victim = dir.path().join("victim_dangling");
+        let archive = dir.path().join("mn.7z");
+        std::fs::write(&archive, &bytes).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("mn")).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(outcome.is_err(), "M1: the dangling face must refuse");
+        assert!(
+            !victim.exists(),
+            "M1: the dangling link's target must never be created"
+        );
+
+        // the hardlink face: the shared-inode file stays byte-exact
+        // (the pre-extraction file-collision guard is the first refusal
+        // line: `a file already exists` at the standing rc-1 convention).
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        let victim = dir.path().join("victim_hard");
+        std::fs::write(&victim, b"VICT\n").unwrap();
+        let archive = dir.path().join("mn.7z");
+        std::fs::write(&archive, &bytes).unwrap();
+        #[cfg(unix)]
+        std::fs::hard_link(&victim, out.join("mn")).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        assert!(outcome.is_err(), "M1: the hardlink face must refuse");
+        assert_eq!(
+            std::fs::read(&victim).expect("the victim intact"),
+            b"VICT\n"
+        );
+    }
+
+    // ── Round-30 K1-R: the numeric-volume suffix classes strip BEFORE the
+    // ext law (7zz 23/25 row-for-row: a.001 → `a~`, a.0001 → `a~`,
+    // c.zip.001 → `c`, v.01 → `v~`, a.7z.001 → `a`). The a.z01 face keeps
+    // the known ours-vs-7zz residual (7zz treats the zip-split name as a
+    // split-stream open, errors and writes nothing at rc 0; ours keeps the
+    // strip law and lands `a~`) — documented residual, not a code change.
+    #[test]
+    fn k1r_volume_suffix_alias_faces() {
+        // The alias law's input is the archive NAME: the ms fixture carries
+        // a zero-name member (its bytes land on the archive-basename
+        // alias), so one source re-extracted under N volume-suffixed names
+        // pins the strip order row-for-row.
+        let src = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
+        )
+        .expect("the ms fixture (a zero-name member + a named member) rides the arc");
+        for (archname, alias) in [
+            ("a.001", "a~"),
+            ("a.0001", "a~"),
+            ("c.zip.001", "c"),
+            ("v.01", "v~"),
+            ("a.7z.001", "a"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(archname);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{archname}: rc 0 face");
+            assert!(
+                out.join(alias).is_file(),
+                "{archname}: the alias {alias} lands (measured: 7zz row-for-row)"
+            );
+            assert_eq!(
+                std::fs::read(out.join(alias)).unwrap(),
+                b"zero",
+                "{archname}: the zero-name member's bytes ride the alias"
+            );
+        }
     }
 
     #[test]
