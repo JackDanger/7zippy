@@ -1218,7 +1218,61 @@ fn refuse_stale_link_dest(dest: &Path) -> Result<(), String> {
     }
 }
 
-fn write_extracted_file(dest: &Path, content: &[u8]) -> Result<(), String> {
+/// The M1-P parent law (7zz 23/25 measured row-for-row, round 31 item 2):
+/// a member whose path from under out_dir crosses a parent-directory
+/// symlink keeps its landing only while the link stays inside out_dir —
+/// the measured inside-pointing face (`ln -s sub d`, member d/f) lands
+/// `OUT/sub/f` at rc 0 in both builds and ours alike, while an escaping
+/// link is 7zz's no-`-y` replace prompt (rc 255, the victim byte-exact,
+/// their `-y` face writes through). Ours has no prompt route: the
+/// escaping face refuses at the standing rc-1, nothing lands, the
+/// round-30 final-path convention one level up. A dangling parent chain
+/// mirrors their measured rc-2 open error as our rc-1 refusal. The final
+/// component stays the round-30 final-path law's face.
+fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), String> {
+    let Ok(rel) = dest.strip_prefix(out_dir) else {
+        return Ok(()); // dest off out_dir: not this law's shape
+    };
+    let comps: Vec<_> = rel.components().collect();
+    if comps.len() < 2 {
+        return Ok(()); // a direct child: the final-path law's face
+    }
+    let out_root = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let mut cur = out_dir.to_path_buf();
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        if std::fs::symlink_metadata(&cur)
+            .map(|md| md.is_symlink())
+            .unwrap_or(false)
+        {
+            // resolve the link's real endpoint; a chain that never leaves
+            // out_dir keeps the measured rc-0 face, an escape refuses.
+            match std::fs::canonicalize(&cur) {
+                Ok(resolved) => {
+                    if !resolved.starts_with(&out_root) {
+                        return Err(format!(
+                            "Cannot write {} : a parent directory symlink escapes out_dir (7zz prompts for the replace; ours refuses non-interactively)",
+                            dest.display()
+                        ));
+                    }
+                }
+                Err(_) => {
+                    // dangling parent chain: 7zz's measured face = the
+                    // rc-2 open error (`errno=2 : OUT/d/v`); ours refuses
+                    // at the standing rc-1.
+                    return Err(format!(
+                        "Cannot write {} : a parent directory is a dangling symlink (7zz rc 2 open error; ours refuses non-interactively)",
+                        dest.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
+    refuse_traversing_parent_links(out_dir, dest)?;
     refuse_stale_link_dest(dest)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
@@ -1274,6 +1328,9 @@ fn cmd_extract(
                 dest.display()
             ));
         }
+        // M1-P: the parent-escape guard precedes any create through the
+        // link (the single-member probe face too).
+        refuse_traversing_parent_links(out_dir, &dest)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -1360,7 +1417,7 @@ fn cmd_extract(
                 // M1: the same link law at the empty-entry face — an empty
                 // file over a symlink still truncates the target, so land
                 // this route on the guarded writer too.
-                write_extracted_file(&dest, b"")?;
+                write_extracted_file(out_dir, &dest, b"")?;
                 println!("  + {} -> {} (empty)", f.name, dest.display());
             }
             n_created += 1;
@@ -1456,7 +1513,7 @@ fn cmd_extract(
             // handed over (directory children and anti entries alike).
             remove_stale_member_dir(&dest, out_dir)
                 .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            write_extracted_file(&dest, b"")?;
+            write_extracted_file(out_dir, &dest, b"")?;
             println!("  + {stored} -> {}", dest.display());
             written += 1;
             continue;
@@ -1475,7 +1532,7 @@ fn cmd_extract(
                 Ok(bytes) => {
                     remove_stale_member_dir(&dest, out_dir)
                         .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-                    write_extracted_file(&dest, &bytes)?;
+                    write_extracted_file(out_dir, &dest, &bytes)?;
                     println!("  + {stored} -> {}", dest.display());
                     written += 1;
                 }
@@ -1491,7 +1548,7 @@ fn cmd_extract(
             // Fallback route: pairs carries content for every entry.
             remove_stale_member_dir(&dest, out_dir)
                 .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            write_extracted_file(&dest, &pairs[i].1)?;
+            write_extracted_file(out_dir, &dest, &pairs[i].1)?;
         }
         if decode_err.is_none() {
             // The zero-length slot class (round-18 B5): a member whose
@@ -1509,7 +1566,7 @@ fn cmd_extract(
                 if let Some(Some(slot)) = slots.get(i) {
                     let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
                     if zero {
-                        write_extracted_file(&dest, b"")?;
+                        write_extracted_file(out_dir, &dest, b"")?;
                     }
                 }
             }
@@ -1570,6 +1627,11 @@ fn extract_file_targets(
         let dest = safe_output_path(out_dir, stored, flat, Some(archive)).ok_or_else(|| {
             SevenZippyError::invalid_argument(format!("unsafe path in archive: {stored:?}"))
         })?;
+        // M1-P: a parent-directory symlink that escapes out_dir refuses
+        // before any decode write (7zz's no-`-y` replace-prompt face; the
+        // inside-pointing link keeps the measured rc-0 face).
+        refuse_traversing_parent_links(out_dir, &dest)
+            .map_err(SevenZippyError::invalid_argument)?;
         // K2: the zero-name alias rides the 7zz replace-prompt rule — a
         // live file at the alias's destination is never overwritten
         // silently, and never deleted (their non-interactive face = the
@@ -3768,6 +3830,114 @@ mod tests {
         assert_eq!(
             std::fs::read(&victim).expect("the victim intact"),
             b"VICT\n"
+        );
+    }
+
+    // ── Round-31 M1-P: the parent-dir symlink law — a member whose path
+    // crosses a parent-directory symlink that escapes out_dir refuses
+    // (7zz's no-`-y` replace-prompt face, rc 255, the victim byte-exact;
+    // their `-y` face writes through — ours has no prompt route, the
+    // standing rc-1 convention). The measured inside-pointing face keeps
+    // rc 0. Ours' x face routes these through the streamed target
+    // builder, whose guard fires pre-decode (nothing lands — 7zz's own
+    // no-`-y` run lands its earlier members, then prompts; ours pre-fires
+    // per the K2 convention). The collect fallback writes through
+    // write_extracted_file's own guard.
+    #[test]
+    fn m1p_parent_link_faces_refuse() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let fonly = std::fs::read(fixture_dir.join("r31_m1p_fonly.7z")).unwrap();
+        let solid = std::fs::read(fixture_dir.join("r31_m1p_solid.7z")).unwrap();
+
+        // (1) the parent-escape face, one-member streamed trigger
+        // (fonly: OUT/d -> an outside dir; member d/f = `inner\n`).
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victimdir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("f"), b"VICTIM").unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("d")).unwrap();
+        let archive = dir.path().join("fonly.7z");
+        std::fs::write(&archive, &fonly).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("M1-P: the parent-escape face must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("a parent directory symlink escapes out_dir"),
+                "M1-P: the link-law wording: {text}"
+            ),
+        }
+        assert_eq!(
+            std::fs::read(victim.join("f")).expect("the victim intact"),
+            b"VICTIM"
+        );
+
+        // (2) the solid streamed face (members a + d/v in one solid
+        // folder): the builder guard refuses before any decode write, so
+        // even the intact sibling `a` stays unlanded; the outside victim
+        // keeps its bytes (7zz's no-`-y` face = its rc-255 prompt, the
+        // `-y` face writes through to the member bytes).
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victimdir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("v"), b"VICTIM").unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("d")).unwrap();
+        let archive = dir.path().join("solid.7z");
+        std::fs::write(&archive, &solid).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("M1-P: the solid parent-escape face must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("a parent directory symlink escapes out_dir"),
+                "M1-P: the solid link-law wording: {text}"
+            ),
+        }
+        assert!(
+            !out.join("a").exists(),
+            "M1-P: the pre-fire leaves the sibling member unlanded"
+        );
+        assert_eq!(std::fs::read(victim.join("v")).unwrap(), b"VICTIM");
+
+        // (3) the measured inside-pointing face keeps the rc-0 face
+        // (`ln -s sub d`, member d/f lands OUT/sub/f row-for-row with
+        // both 7zz builds).
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub", out.join("d")).unwrap();
+        let archive = dir.path().join("fonly.7z");
+        std::fs::write(&archive, &fonly).unwrap();
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the inside-pointing face");
+        assert_eq!(
+            std::fs::read(out.join("sub/f")).expect("the inside face lands"),
+            b"inner\n"
         );
     }
 
