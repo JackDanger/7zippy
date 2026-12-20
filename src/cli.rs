@@ -1321,6 +1321,62 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// The M1-P-2 directory-entry face (7zz 23/25 measured row-for-row):
+/// an entry whose destination is a SYMLINK is their `Cannot create
+/// folder : errno=17 : File exists` canned refusal (their rc 2; ours at
+/// the standing rc-1 — measured in BOTH link directions: escaping and
+/// inside-pointing), instead of the silent create_dir_all no-op through
+/// the link; a PLAIN existing dir keeps the create-if-missing face (all
+/// three binaries rc 0). Landing applies the header-carried posix dir
+/// mode (7zz lands `d`=700 and `d/nd`=750 verbatim; the R3_DIR-MODE
+/// general fidelity face), falling back to the created shape when the
+/// attributes carry no unix mode.
+fn apply_dir_entry(dest: &Path, attrs: Option<u32>) -> Result<(), String> {
+    if dest.is_file() {
+        // the standing L1 face: the dir entry never deletes a user file
+        return Err(format!(
+            "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+            dest.display()
+        ));
+    }
+    if dest
+        .symlink_metadata()
+        .map(|md| md.is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "Cannot create folder : errno=17 : File exists : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
+            dest.display()
+        ));
+    }
+    std::fs::create_dir_all(dest)
+        .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
+    apply_dir_entry_mode(dest, attrs)
+}
+
+/// Land the header's posix dir mode when carried (mode << 16 with the
+/// FILE_ATTRIBUTE_UNIX_EXTENSION 0x8000 flag set; 7zz applies the landed
+/// modes verbatim on plain dirs and through links alike).
+fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>) -> Result<(), String> {
+    if let Some(attrs) = attrs {
+        if attrs & 0x8000 != 0 {
+            let mut mode = (attrs >> 16) & 0xFFFF;
+            if mode & 0xF000 != 0 {
+                // apply the permission bits verbatim (the S_IFxx-typed word)
+                mode &= 0o7777;
+                if mode != 0 {
+                    std::fs::set_permissions(
+                        dest,
+                        std::os::unix::fs::PermissionsExt::from_mode(mode),
+                    )
+                    .map_err(|e| format!("cannot chmod {}: {e}", dest.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
     refuse_traversing_parent_links(out_dir, dest)?;
     refuse_stale_link_dest(dest)?;
@@ -1479,8 +1535,7 @@ fn cmd_extract(
                         dest.display()
                     ));
                 }
-                std::fs::create_dir_all(&dest)
-                    .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
+                apply_dir_entry(&dest, f.attributes)?;
                 println!("  + {} -> {}/ (dir)", f.name, dest.display());
             } else {
                 // M1: the same link law at the empty-entry face — an empty
@@ -1573,6 +1628,7 @@ fn cmd_extract(
             }
             std::fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
+            apply_dir_entry_mode(&dest, files[i].attributes)?;
             println!("  + {stored} -> {}/ (dir)", dest.display());
             written += 1;
             continue;
@@ -2164,6 +2220,117 @@ mod tests {
             password: Some("pw-2026".to_string()),
         });
         assert!(reject.is_err(), "chain pair + -p must reject");
+    }
+
+    // ── Round-32 M1-P-2: the DIRECTORY-entry faces on escaping links ─────
+    //
+    // 7zz 23/25 measured row-for-row (bin/p.sh over the dirs.7z and
+    // dentry.7z crafts):
+    //   r1/r2/r4 kept: dir members whose PARENT is the escaping link land
+    //     at rc 0 both sides (the create_dir_all walk; the file faces own
+    //     their round-31 item-2 law and stay untouched);
+    //   r5: a dir ENTRY whose own destination is a SYMLINK = the canned
+    //     `Cannot create folder : errno=17 : File exists` refusal (their
+    //     rc 2, nothing lands, measured in BOTH link directions) — ours
+    //     kept the silent create_dir_all no-op at rc 0; mirrored at the
+    //     standing rc-1 in `apply_dir_entry`;
+    //     a PLAIN live dir at the entry keeps the create-if-missing face
+    //     (rc 0 all three binaries);
+    //   r3: the DIRECTORY-MODE fidelity class — 7zz lands the header's
+    //     posix dir modes verbatim (d=700, d/nd=700, d/nd/nd2=750, in
+    //     plain OUT and through links alike; files unaffected); ours kept
+    //     the umask mkdir (775 everywhere) — the chmod-from-attrs law in
+    //     `apply_dir_entry_mode` (the attrs word = the S_IFxx-typed
+    //     mode<<16, measured).
+    #[test]
+    fn m1p_directory_entry_faces() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let dirs_bytes = std::fs::read(fixture_dir.join("r32d_dirs.7z")).unwrap();
+        let dentry_bytes = std::fs::read(fixture_dir.join("r32d_dentry.7z")).unwrap();
+
+        // r3: the landed dir modes match the header in plain OUT
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dirs.7z");
+        std::fs::write(&archive, &dirs_bytes).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the dirs craft extracts rc 0");
+        #[cfg(unix)]
+        {
+            let mode = |p: &Path| -> u32 {
+                std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap())
+                    & 0o7777
+            };
+            assert_eq!(mode(&out.join("d")), 0o700, "r3: the d mode lands");
+            assert_eq!(mode(&out.join("d/nd")), 0o700, "r3: the d/nd mode lands");
+            assert_eq!(
+                mode(&out.join("d/nd/nd2")),
+                0o750,
+                "r3: the nested mode lands"
+            );
+            assert_eq!(
+                std::fs::read(out.join("d/f")).unwrap(),
+                b"P",
+                "r3: the file member unaffected"
+            );
+        }
+
+        // r5: the dir entry whose dest is the escaping link refuses
+        // (their canned errno=17 face at rc 2; ours rc 1 standing) —
+        // nothing lands at the link's target.
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victimdir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious"), b"V").unwrap();
+        let archive = dir.path().join("dentry.7z");
+        std::fs::write(&archive, &dentry_bytes).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("d")).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("M1-P-2: the entry-onto-symlink face must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("Cannot create folder") && text.contains("is a symlink"),
+                "M1-P-2: the errno=17-faced wording: {text}"
+            ),
+        }
+        assert!(
+            !victim.join("nd").exists(),
+            "M1-P-2: nothing lands at the link's target"
+        );
+
+        // the plain live dir keeps the create-if-missing face (rc 0)
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dentry.7z");
+        std::fs::write(&archive, &dentry_bytes).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(out.join("d")).unwrap();
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the plain-dir keep face");
+        assert!(out.join("d").exists(), "the entry keeps its landing");
     }
 
     #[test]
