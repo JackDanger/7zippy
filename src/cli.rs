@@ -3067,6 +3067,110 @@ mod tests {
     //     directory and wrote a 2-byte `OUT/sub` over it.
     // The law lives in `safe_output_path`'s `_`-placeholder routing and
     // `remove_stale_member_dir`'s non-empty-dir refusal (both above).
+
+    // ── Round-28 K3: the null-segregated name binding (header.rs) ────────
+    //
+    // The re-break's multi-empty-name face (the pass grammar builder,
+    // `craft_round28_k3.py`): an empty stored name stays bound to its own
+    // member index — the old filter dropped empty entries from the Name
+    // property and moved every later null-segregated name onto the wrong
+    // member (mn.7z: the zero-name member's bytes landed under the member
+    // that followed). 7zz 23.01/25.01 row-for-row:
+    //   mn.7z = [''=zero, 'm n'=named, 'mn'=X] → `m n`=named,
+    //     `mn`=X (the zero-name member aliases to the archive basename
+    //     `mn` and the real `mn` member overwrites it at the rewrite);
+    //   m2.7z = [''=one, ''=two, 'real'=R] → `m2`=`two` (the two
+    //     empty-named members both alias to the archive base; the second
+    //     overwrites), `real`=`R`;
+    //   ms.7z = [''=zero, 's'=named] → `ms`=`zero`, `s`=`named` (both sides
+    //     land, no member lost).
+    #[test]
+    fn k3_null_segregated_names_bind_by_index() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+
+        // mn.7z: the zero-name member aliases to the archive base; the real
+        // `mn` member's own bytes win the same-path rewrite.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("mn.7z");
+        std::fs::write(
+            &archive,
+            std::fs::read(fixture_dir.join("r28_k3_mn.7z")).unwrap(),
+        )
+        .unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "mn.7z extracts rc 0");
+        assert_eq!(
+            std::fs::read(out.join("m n")).expect("'m n' intact"),
+            b"named"
+        );
+        assert_eq!(std::fs::read(out.join("mn")).expect("'mn' own bytes"), b"X");
+
+        // m2.7z: both empty names alias to `m2`; the second (two) wins the
+        // same-path rewrite and the named real member keeps its bytes.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("m2.7z");
+        std::fs::write(
+            &archive,
+            std::fs::read(fixture_dir.join("r28_k3_m2.7z")).unwrap(),
+        )
+        .unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "m2.7z extracts rc 0");
+        assert_eq!(
+            std::fs::read(out.join("m2")).expect("'m2' the second empty"),
+            b"two"
+        );
+        assert_eq!(
+            std::fs::read(out.join("real")).expect("'real' intact"),
+            b"R"
+        );
+
+        // ms.7z: both members land (the zero-name alias `ms` and the named
+        // `s`), no member lost.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("ms.7z");
+        std::fs::write(
+            &archive,
+            std::fs::read(fixture_dir.join("r28_k3_ms.7z")).unwrap(),
+        )
+        .unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "ms.7z extracts rc 0");
+        assert_eq!(
+            std::fs::read(out.join("ms")).expect("'ms' the zero-name alias"),
+            b"zero"
+        );
+        assert_eq!(
+            std::fs::read(out.join("s")).expect("'s' the named member"),
+            b"named"
+        );
+    }
+
     #[test]
     fn k4_dir_member_name_safety() {
         let fixture_dir =
