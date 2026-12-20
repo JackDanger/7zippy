@@ -404,6 +404,38 @@ fn cmd_add(
 ) -> Result<ExitCode, String> {
     use std::thread;
 
+    // The M1-A law (round-31 item 3, 7zz 23/25 row-for-row): the archive
+    // write face is link-blind and never truncates a non-archive in the
+    // way. 7zz's measured faces, all their rc 2 with the on-disk bytes
+    // intact: a symlink at the archive path = `Open ERROR: Cannot open
+    // the file as [7z] archive`; a dangling link = `errno=17 : File
+    // exists`; a plain non-archive file = the same open error (their `-y`
+    // accepts but answers the same refusal). Ours mirrors at the standing
+    // rc-1. A nonexistent path keeps the fresh-create face and an
+    // existing valid archive keeps the rebuild face.
+    match std::fs::symlink_metadata(archive) {
+        Ok(md) if md.is_symlink() => {
+            let dangling = std::fs::metadata(archive).is_err();
+            if dangling {
+                return Err(format!(
+                    "The file already exists : errno=17 : File exists : {} is a dangling symlink (7zz rc 2; ours refuses non-interactively)",
+                    archive.display()
+                ));
+            }
+            return Err(format!(
+                "Cannot open the file as [7z] archive : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
+                archive.display()
+            ));
+        }
+        Ok(md) if md.is_file() && !has_7z_signature(archive) => {
+            return Err(format!(
+                "Cannot open the file as [7z] archive : {} exists and is not a 7z archive (7zz rc 2; ours refuses non-interactively)",
+                archive.display()
+            ));
+        }
+        _ => {}
+    }
+
     // The chain pair's shape is validated before the inputs are read: a
     // lone `-m0`/`-m1` is a spec error, not a per-file read error.
     match (m0, m1) {
@@ -447,6 +479,7 @@ fn cmd_add(
 
     let mut bytes_in = 0u64;
     let mut names: Vec<String> = Vec::with_capacity(files.len());
+
     let mut contents: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for path in files {
         let content =
@@ -1269,6 +1302,27 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// The 7z on-disk signature test (`"7z\xBC\xAF\x27\x1C"`): the M1-A
+/// discriminator between "an invalid file in the way" (refuse, 7zz's
+/// measured rc-2 open error keeps the bytes) and ours' own
+/// rebuild-over-a-valid-archive face.
+fn has_7z_signature(path: &Path) -> bool {
+    use crate::container::signature_header::SIGNATURE;
+    let Ok(mut fh) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 6];
+    let mut filled = 0usize;
+    while filled < 6 {
+        match std::io::Read::read(&mut fh, &mut hdr[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return false,
+        }
+    }
+    filled == 6 && hdr == SIGNATURE
 }
 
 fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -3939,6 +3993,117 @@ mod tests {
             std::fs::read(out.join("sub/f")).expect("the inside face lands"),
             b"inner\n"
         );
+    }
+
+    // ── Round-31 M1-A: the `a` write face is link-blind and never
+    // truncates a non-archive in the way (7zz's measured faces, all rc 2
+    // with the bytes intact: a symlink = `Cannot open the file as [7z]
+    // archive`, a dangling link = `errno=17 : File exists`, a plain
+    // non-archive file = the open error; their `-y` answers the same).
+    // Ours mirrors at the standing rc-1: the victim keeps its bytes,
+    // nothing lands outside. The fresh path keeps the create face and an
+    // existing valid archive keeps the rebuild face.
+    #[test]
+    fn m1a_add_face_link_refusals() {
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"VICTIM").unwrap();
+        let in_file = dir.path().join("in.txt");
+        std::fs::write(&in_file, b"hi").unwrap();
+        let out_link = dir.path().join("out.7z");
+        let dang_link = dir.path().join("dang.7z");
+        let plain_arc = dir.path().join("plain.7z");
+        let dir_arc = dir.path().join("dirarc.7z");
+        let newarc = dir.path().join("newarc");
+        std::fs::write(&plain_arc, b"VICTIM").unwrap();
+        std::fs::create_dir_all(&dir_arc).unwrap();
+        let fresh = dir.path().join("fresh.7z");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, &out_link).unwrap();
+            std::os::unix::fs::symlink(&newarc, &dang_link).unwrap();
+        }
+
+        for (arc, needle) in [
+            (&out_link, "is a symlink"),
+            (&dang_link, "dangling symlink"),
+            (&plain_arc, "not a 7z archive"),
+        ] {
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.to_path_buf(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: {arc:?} must refuse the write face: {c:?}"),
+                Err(text) => assert!(
+                    text.contains(needle),
+                    "M1-A: the refusal wording for {arc:?}: {text}"
+                ),
+            }
+        }
+        assert_eq!(
+            std::fs::read(&victim).expect("the symlink victim intact"),
+            b"VICTIM"
+        );
+        assert_eq!(
+            std::fs::read(&plain_arc).expect("the plain file intact"),
+            b"VICTIM"
+        );
+        assert!(
+            !newarc.exists(),
+            "M1-A: nothing lands at the dangling link's target"
+        );
+
+        // the dir-in-the-way face keeps its standing failure (os error 21)
+        let outcome = exec_cmd(Command::Add {
+            archive: dir_arc,
+            files: vec![in_file.clone()],
+            method: "copy".to_string(),
+            m0: None,
+            m1: None,
+            password: None,
+        });
+        assert!(outcome.is_err(), "M1-A: the directory face refuses");
+
+        // the fresh-create face keeps, and the rebuild over our own
+        // archive keeps (the valid-archive-in-the-way face is unchanged).
+        let code = exec_cmd(Command::Add {
+            archive: fresh.clone(),
+            files: vec![in_file.clone()],
+            method: "copy".to_string(),
+            m0: None,
+            m1: None,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the fresh-create face keeps");
+        let code = exec_cmd(Command::Extract {
+            archive: fresh.clone(),
+            out_dir: dir.path().join("xfresh"),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the fresh arc roundtrips");
+        assert_eq!(
+            std::fs::read(dir.path().join("xfresh/in.txt")).expect("the roundtrip bytes"),
+            b"hi"
+        );
+        let code = exec_cmd(Command::Add {
+            archive: fresh,
+            files: vec![in_file],
+            method: "copy".to_string(),
+            m0: None,
+            m1: None,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the rebuild face keeps");
     }
 
     // ── Round-31 K1-R (removes the round-30 residual misstatement): the
