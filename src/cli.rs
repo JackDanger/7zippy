@@ -1431,18 +1431,37 @@ fn cmd_extract(
     // Aliases derived from a true extension (mn.7z → `mn`) keep the
     // standing rc-0 overwrite (the k3 twin faces). The `-f IDX` probe
     // walked one member only — no second write exists to refuse.
-    let (alias, alias_numeric) = zero_alias_parts(Some(archive));
-    if alias_numeric && !alias.is_empty() {
+    // ── The intra-run replace law (round-32 K1-R-3, 7zz 23/25 measured
+    // row-for-row): two members that resolve to ONE destination inside a
+    // single run land only once — the numeric strip (m2.002 → `m2`), the
+    // stripped ext alias (mn.7z → `mn`, s.7z → `s`), zero-vs-zero (two
+    // empty names share the alias), and plain same-name members alike.
+    // Theirs no-`-y` stops at the replace prompt with the FIRST writer's
+    // bytes kept (`m2=zero`, `mn`=zero next to the untouched `m n`);
+    // theirs `-y` lets the second write land (`m2~=named`, `mn`=X). Ours
+    // has no prompt route: the intra-run second write refuses at the
+    // standing rc-1, pre-extraction per the K2 convention — the refused
+    // path's bytes never exist on disk (the pre-fix guard skipped empty
+    // names and honoured only numeric strips; the "ext-derived keeps the
+    // rc-0 overwrite" reading was the `-y` face measured without its
+    // prompt, and the k3 twin rows re-baseline to this measured set).
+    {
+        let mut landed: Vec<String> = Vec::new();
         for f in &a.header().files {
-            if f.name.is_empty() || is_dot_only_member(&f.name) {
+            if f.is_anti || f.is_dir {
+                // directory entries ride the K4 dir-safety faces (their
+                // file-over-dir / -empty shapes), not this law
                 continue;
             }
-            if safe_output_path(out_dir, &f.name, flat, Some(archive)) == Some(out_dir.join(&alias))
-            {
-                return Err(format!(
-                    "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
-                    out_dir.join(&alias).display()
-                ));
+            if let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) {
+                let key = dest.as_os_str().to_string_lossy().into_owned();
+                if landed.iter().any(|k| k == &key) {
+                    return Err(format!(
+                        "Cannot replace {} : a file already exists : the intra-run second write (7zz's replace prompt at rc 255; ours refuses non-interactively)",
+                        dest.display()
+                    ));
+                }
+                landed.push(key);
             }
         }
     }
@@ -3437,22 +3456,28 @@ mod tests {
     // member index — the old filter dropped empty entries from the Name
     // property and moved every later null-segregated name onto the wrong
     // member (mn.7z: the zero-name member's bytes landed under the member
-    // that followed). 7zz 23.01/25.01 row-for-row:
-    //   mn.7z = [''=zero, 'm n'=named, 'mn'=X] → `m n`=named,
-    //     `mn`=X (the zero-name member aliases to the archive basename
-    //     `mn` and the real `mn` member overwrites it at the rewrite);
-    //   m2.7z = [''=one, ''=two, 'real'=R] → `m2`=`two` (the two
-    //     empty-named members both alias to the archive base; the second
-    //     overwrites), `real`=`R`;
-    //   ms.7z = [''=zero, 's'=named] → `ms`=`zero`, `s`=`named` (both sides
-    //     land, no member lost).
+    // that followed). 7zz 23.01/25.01 row-for-row (the no-`-y` faces,
+    // re-baselined round-32 K1-R-3 — their earlier "the twin overwrites
+    // rc 0" reading was the `-y` face measured without its prompt):
+    //   mn.7z = [''=zero, 'm n'=named, 'mn'=X] → the zero-name member
+    //     aliases to the archive basename `mn` and the real `mn` member
+    //     wants the same path in the same run — theirs rc 255 at the
+    //     replace prompt (`m n`=named + `mn`=zero on disk), ours refuses
+    //     rc 1 pre-extraction per the round-32 intra-run replace law
+    //     (nothing lands; the rejection wording names `OUT/mn`, which
+    //     pins the binding end to end);
+    //   m2.7z = [''=one, ''=two, 'real'=R] → both empty names share the
+    //     archive-base alias — theirs rc 255 (`m2`=one), ours rc 1,
+    //     nothing lands;
+    //   ms.7z = [''=zero, 's'=named] → `ms`=`zero`, `s`=`named` at rc 0
+    //     (no intra-run collision; the binding keeper, both members land).
     #[test]
     fn k3_null_segregated_names_bind_by_index() {
         let fixture_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
 
         // mn.7z: the zero-name member aliases to the archive base; the real
-        // `mn` member's own bytes win the same-path rewrite.
+        // `mn` member's same-path write is the intra-run replace face.
         let dir = TempDir::new().unwrap();
         let archive = dir.path().join("mn.7z");
         std::fs::write(
@@ -3461,23 +3486,27 @@ mod tests {
         )
         .unwrap();
         let out = dir.path().join("OUT");
-        let code = exec_cmd(Command::Extract {
+        let outcome = exec_cmd(Command::Extract {
             archive,
             out_dir: out.clone(),
             flat: false,
             password: None,
             member: None,
-        })
-        .unwrap();
-        assert_eq!(code, ExitCode::SUCCESS, "mn.7z extracts rc 0");
-        assert_eq!(
-            std::fs::read(out.join("m n")).expect("'m n' intact"),
-            b"named"
+        });
+        match outcome {
+            Ok(c) => panic!("K3: mn.7z must refuse the intra-run replace: {c:?}"),
+            Err(text) => assert!(
+                text.contains("the intra-run second write") && text.contains("OUT/mn"),
+                "K3: the mn.7z collision wording (pins the null binding): {text}"
+            ),
+        }
+        assert!(
+            !out.join("mn").exists(),
+            "K3: the intra-run replace refuses pre-extraction, OUT/mn unlanded"
         );
-        assert_eq!(std::fs::read(out.join("mn")).expect("'mn' own bytes"), b"X");
 
-        // m2.7z: both empty names alias to `m2`; the second (two) wins the
-        // same-path rewrite and the named real member keeps its bytes.
+        // m2.7z: both empty names share the archive-base alias; the second
+        // zero-name member is the intra-run replace face.
         let dir = TempDir::new().unwrap();
         let archive = dir.path().join("m2.7z");
         std::fs::write(
@@ -3486,22 +3515,23 @@ mod tests {
         )
         .unwrap();
         let out = dir.path().join("OUT");
-        let code = exec_cmd(Command::Extract {
+        let outcome = exec_cmd(Command::Extract {
             archive,
             out_dir: out.clone(),
             flat: false,
             password: None,
             member: None,
-        })
-        .unwrap();
-        assert_eq!(code, ExitCode::SUCCESS, "m2.7z extracts rc 0");
-        assert_eq!(
-            std::fs::read(out.join("m2")).expect("'m2' the second empty"),
-            b"two"
-        );
-        assert_eq!(
-            std::fs::read(out.join("real")).expect("'real' intact"),
-            b"R"
+        });
+        match outcome {
+            Ok(c) => panic!("K3: m2.7z must refuse the zero-vs-zero replace: {c:?}"),
+            Err(text) => assert!(
+                text.contains("the intra-run second write"),
+                "K3: the m2.7z collision wording: {text}"
+            ),
+        }
+        assert!(
+            !out.join("m2").exists() && !out.join("real").exists(),
+            "K3: the zero-vs-zero replace refuses pre-extraction"
         );
 
         // ms.7z: both members land (the zero-name alias `ms` and the named
@@ -3783,22 +3813,30 @@ mod tests {
         let archive = dir.path().join("x..7z");
         std::fs::write(&archive, load("r29_k1_xdotdot.7z")).unwrap();
         let out = dir.path().join("OUT");
-        let code = exec_cmd(Command::Extract {
+        // the round-32 K1-R-3 re-baseline: this craft carries two members
+        // that land on the same `x.` path in one run — 7zz's no-`-y` face
+        // = rc 255 at the replace prompt with the first member's bytes on
+        // disk (`x.`=hi); ours has no prompt route and refuses
+        // pre-extraction per the K2 convention, nothing lands. The
+        // dot-stem escape law itself is unchanged (the alias `x.` sits
+        // inside out_dir — the wording in the refused run still names it).
+        let outcome = exec_cmd(Command::Extract {
             archive,
             out_dir: out.clone(),
             flat: false,
             password: None,
             member: None,
-        })
-        .unwrap();
-        assert_eq!(
-            code,
-            ExitCode::SUCCESS,
-            "the dot-stem face lands rc 0, not an escape"
-        );
-        assert_eq!(
-            std::fs::read(out.join("x.")).expect("`x.` kept in out_dir"),
-            b"hi"
+        });
+        match outcome {
+            Ok(c) => panic!("the x..7z intra-run dup must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("the intra-run second write") && text.contains("OUT/x."),
+                "the x..7z collision wording: {text}"
+            ),
+        }
+        assert!(
+            !out.exists() || std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0) == 0,
+            "the x..7z intra-run replace refuses with nothing landed"
         );
     }
 
@@ -4319,20 +4357,55 @@ mod tests {
         }
     }
 
-    // ── Round-31: the reverse-collision faces — when a numeric/`z`-suffix
-    // alias (s.002 → `s`) collides with the named member's own path, 7zz's
-    // no-`-y` replace prompt stops the run; ours refuses pre-extraction.
-    // The true-extension alias (mn.7z → `mn` vs its `mn` named twin) keeps
-    // the standing rc-0 overwrite — its promote face is covered by the
-    // k3 row.
+    // ── Round-31 + the round-32 K1-R-3 widening: the intra-run replace
+    // faces — two members resolving to ONE destination inside a run
+    // (the numeric-strip alias s.002 → `s`; zero-vs-zero through the
+    // r28_k3_m2 craft's shared archive-base alias) stop at 7zz's no-`-y`
+    // replace prompt; ours refuses pre-extraction at the standing rc-1.
+    // The parity family (s.7z/.zip/.tar/.foo with a member `s`) pins the
+    // same class for every true-extension alias. The fresh never-collision
+    // landing stays rc 0 (the ms control face). The true-extension
+    // alias-overwrite claim from round 31 held only at `-y`; the standing
+    // mn.7z/m2.7z twin faces re-baseline in the k3 row.
     #[test]
     fn k1r_reverse_collision_refuses() {
-        let src = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
-        )
-        .expect("the ms fixture rides the arc");
-        for name in ["s.002", "s.1", "s.z1"] {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let src = std::fs::read(fixture_dir.join("r28_k3_ms.7z")).unwrap();
+        // r28_k3_m2 = [''=one, ''=two, 'real'=R]: two zero-name members
+        // sharing the derived archive-base alias — the zero-vs-zero face.
+        let m2src = std::fs::read(fixture_dir.join("r28_k3_m2.7z")).unwrap();
+        for (name, bytes, needle) in [
+            ("s.002", &src, "a file already exists"),
+            ("s.1", &src, "a file already exists"),
+            ("s.z1", &src, "a file already exists"),
+            ("m2.002", &m2src, "a file already exists"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, bytes).unwrap();
+            let out = dir.path().join("OUT");
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("K1-R: {name} must refuse the collision: {c:?}"),
+                Err(text) => assert!(text.contains(needle), "K1-R: the replace wording: {text}"),
+            }
+            assert!(
+                !out.join("s").exists() && !out.join("m2").exists(),
+                "K1-R: {name} refuses pre-extraction, the claim unlanded (K2 convention; 7zz stops its second write at their prompt)"
+            );
+        }
+        // the parity family: the same-name member `s` against every
+        // true-extension alias form (s.7z/s.zip/s.tar/s.foo) — all one
+        // intra-run collision class. `-f 0` (the zero member itself) has
+        // no second write and still extracts, pinned after the loop.
+        for name in ["s.7z", "s.zip", "s.tar", "s.foo"] {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join(name);
             std::fs::write(&archive, &src).unwrap();
@@ -4345,17 +4418,55 @@ mod tests {
                 member: None,
             });
             match outcome {
-                Ok(c) => panic!("K1-R: {name} must refuse the collision: {c:?}"),
+                Ok(c) => panic!("K1-R: {name} must refuse the parity collision: {c:?}"),
                 Err(text) => assert!(
                     text.contains("a file already exists"),
-                    "K1-R: the replace wording: {text}"
+                    "K1-R: the parity wording: {text}"
                 ),
             }
             assert!(
                 !out.join("s").exists(),
-                "K1-R: {name} refuses pre-extraction, the claim unlanded (K2 convention; 7zz stops its second write at their prompt)"
+                "K1-R: {name} refuses pre-extraction"
             );
         }
+        // the fresh control: no intra-run collision anywhere, both members
+        // land at rc 0 (the ms.7z face = `ms`=`zero` + `s`=`named`); the
+        // `-f 0` probe (the zero member itself, no second write) keeps its
+        // extract face.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("ms.7z");
+        std::fs::write(&archive, &src).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the fresh face stays rc 0");
+        assert_eq!(std::fs::read(out.join("ms")).unwrap(), b"zero");
+        assert_eq!(std::fs::read(out.join("s")).unwrap(), b"named");
+
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("s.7z");
+        std::fs::write(&archive, &src).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: Some(0),
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the -f 0 probe face keeps");
+        assert_eq!(
+            std::fs::read(out.join("s")).unwrap(),
+            b"zero",
+            "the -f 0 face lands the zero member alone"
+        );
     }
 
     #[test]
