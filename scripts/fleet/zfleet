@@ -100,7 +100,9 @@ def survey():
             ok = sorted({r["row"] for r in rows if r.get("counts") and r["counts"][-1] == 0})
             bad = [(r["row"], r.get("counts")) for r in rows if r.get("counts") and r["counts"][-1] != 0]
             miss = [r["row"] for r in rows if r.get("status") == "MISSING"]
-            print(f"  build {hdr.get('build')} rows {len(rows)}: clean={ok or '-'} nonzero={bad or '-'} missing={miss or '-'}")
+            hollow = not rows and not hdr.get("rows")
+            print(f"  build {hdr.get('build')} rows {len(rows)}: clean={ok or '-'} nonzero={bad or '-'} missing={miss or '-'}" +
+                  (" (HOLLOW — 0 rows ran; the receipt is not evidence)" if hollow else ""))
         except Exception as e:
             print(f"  (unparsed: {e})")
     print()
@@ -178,8 +180,12 @@ def run_row(row):
     return rec
 
 def probe(keep=None):
-    build_release()
     rows = [r for r in ROWS if not keep or r[0] in keep]
+    if not rows:
+        print("[probe] no rows match %r — refusing to write a hollow receipt" % (keep,),
+              file=sys.stderr)
+        sys.exit(3)
+    build_release()
     sha = head_sha()
     os.makedirs(DL, exist_ok=True)
     rec = os.path.join(DL, f"{PFX}-{sha}-{int(time.time())}.jsonl")
