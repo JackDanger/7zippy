@@ -13,7 +13,11 @@ format/build/rows, then one JSON line per run: rc, ms, stdout_tail, parsed
 Every "zero-diverging" claim must carry a receipt path + digest — prose does
 not bank.
 
-Rows are the standing disproof scripts living in `/tmp` scratch lanes
-(`/tmp/r14`, `/tmp/e16`, `/tmp/e17`, `/tmp/e19`); see the `ROWS` block
-inside the script for the authoritative inventory. If a `/tmp` row script
-goes missing the row reports `MISSING` instead of dying.
+Rows are the standing disproof scripts living durably in
+`/home/termag/termag/projects/7zippy-tmp-rows/{r14,e16,e17,e19}` (round-25,
+after the second /tmp wipe); the `/tmp/{r14,e16,e17,e19}` names the probe's
+cwd uses are symlinks to those durable dirs — re-link them if `/tmp` is
+wiped again (`ln -sfn ~/.…/7zippy-tmp-rows/r14 /tmp/r14`, one per family).
+See the `ROWS` block inside the script for the authoritative inventory. If
+a row script goes missing from both places the row reports `MISSING`
+instead of dying.

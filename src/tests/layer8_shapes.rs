@@ -991,3 +991,46 @@ fn r24_bcj2_substream_dead_tail_flips_refuse() {
         }
     }
 }
+
+/// The round-25 class: the LZMA1-with-EOS solid final pack byte.
+///
+/// 7zz-authored `-m0=lzma:d=64k:eos -ms=on` two-member solid craft
+/// (`craft_round25_fixtures.py`, 3345 bytes; pack 3171 at [32, 3202)): a
+/// flip in the flush's own final byte decodes byte-perfect output yet
+/// refuses Data Error — both 7zz builds row-for-row, every member's full
+/// span delivered on the refusal — while ours accepted the class rc=0
+/// before the round-25 land (the clean-marker arm returned before the
+/// trailing fold; the sibling ride xzippy#59 runs the drain-fold there
+/// and refuses the nonzero folded register).
+#[test]
+fn r25_eos_solid_final_pack_byte_flips_refuse() {
+    let pristine = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r25_lzma_eos_solid_two_file.7z"),
+    )
+    .expect("the eos solid craft fixture is committed");
+    assert_eq!(pristine.len(), 3345, "the craft geometry is pinned");
+    {
+        let parsed = crate::Archive::parse(&pristine).expect("the craft parses");
+        let decoded = parsed
+            .reader()
+            .extract_all()
+            .expect("the pristine eos solid craft decodes");
+        assert_eq!(decoded.len(), 2, "the solid craft's two members land");
+    }
+    for (label, offset) in [
+        ("the flush's dead final byte", 3202usize),
+        ("the flush's second-to-last byte", 3201),
+    ] {
+        let mut flipped = pristine.clone();
+        flipped[offset] ^= 0x02;
+        let parsed = crate::Archive::parse(&flipped)
+            .unwrap_or_else(|err| panic!("{label}: the flipped craft must still parse: {err}"));
+        match parsed.reader().extract_all() {
+            Err(_) => {} // the measured face: both 7zz builds refuse
+            Ok(_) => panic!(
+                "{label}: the flush's dead byte must refuse (both 7zz builds refuse Data Error)"
+            ),
+        }
+    }
+}
