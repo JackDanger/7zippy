@@ -968,22 +968,33 @@ fn safe_output_path(out_dir: &Path, stored: &str, flatten: bool) -> Option<PathB
         out.push(rel.file_name()?);
         return Some(out);
     }
-    let mut mapped = false;
+    let mut mapped = 0usize;
     for comp in rel.components() {
         match comp {
             Component::Normal(p) => {
                 out.push(p);
-                mapped = true;
+                mapped += 1;
             }
             Component::CurDir => {}
             _ => return None, // ParentDir / RootDir / Prefix — refuse
         }
     }
-    if !mapped {
-        // The pass-25 B1 law (7zz 23/25 row-for-row): an empty (or all-dot)
-        // member name lands on the reference's own `s` alias — a member
-        // never maps onto out_dir itself, where the pre-write cleanup used
-        // to rmtree the extraction root at rc 0.
+    // The K4 zero-name law (7zz 23/25 row-for-row): a member whose final
+    // segment is empty or "." (`d/`, `d/.`, `./`) keeps its leading path,
+    // and its payload lands on the reference's `_` placeholder inside
+    // that directory — never on the directory itself, whose pre-write
+    // cleanup would wipe everything the user's extract had already
+    // written. The whole-name-empty member keeps the B1 `s`-alias rout'
+    // (K1's archive-basename alias rides its own slate).
+    let last = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    let zero_base = last.is_empty() || last == "." || stored.is_empty();
+    if zero_base && mapped > 0 {
+        out.push("_");
+    } else if mapped == 0 {
+        // The pass-25 B1 law: the empty (or all-dot) member name lands on
+        // the reference's own `s` alias — a member never maps onto
+        // out_dir itself, where the pre-write cleanup used to rmtree the
+        // extraction root at rc 0.
         out.push("s");
     }
     Some(out)
@@ -999,6 +1010,16 @@ fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), std::io::E
     if dest == out_dir {
         return Err(std::io::Error::other(
             "a member owns this returned path; the extract would clobber its own out_dir",
+        ));
+    }
+    // The K4 law (7zz 23/25 row-for-row): a non-empty directory is never
+    // deleted — their `-y` face = the canned refusal
+    // `Cannot delete output folder : errno=39 : Directory not empty : <path>`
+    // with the members the user already owns left on disk. Empty
+    // directories keep the standing replace face.
+    if std::fs::read_dir(dest)?.next().is_some() {
+        return Err(std::io::Error::other(
+            "Cannot delete output folder : Directory not empty".to_string(),
         ));
     }
     std::fs::remove_dir_all(dest)
@@ -2980,6 +3001,134 @@ mod tests {
     /// The fix: the zero-name members take the `s` alias in
     /// `safe_output_path`, and every pre-write cleanup site rides
     /// `remove_stale_member_dir`, which refuses out_dir itself.
+
+    // ── Round-28 K4: the dir-safety law on the pre-write cleanup ─────────
+    //
+    // The K4 family (the pass-24 grammar craft, `craft_round28_k4.py`):
+    // a fresh `OUT` seeded with `precious.txt` and `sub/p2` per face.
+    // 7zz 23.01/25.01 row-for-row (the seed minus everything = the data
+    // loss pre-fix):
+    //   `sub/`, `sub/.`, `d/`  → rc 0, the payload rides the `_`
+    //     placeholder inside the named directory (`OUT/sub/_`,
+    //     `OUT/d/_`), `sub/p2` and `precious.txt` stay put;
+    //   the `sub` directory entry → rc 0, nothing deleted;
+    //   the `sub` plain file over the NON-EMPTY `out_dir/sub` → the
+    //     canned `Cannot delete output folder : Directory not empty`
+    //     refusal (theirs rc 2; ours rc 1 at the standing convention) and
+    //     nothing on disk moves. Pre-fix, ours `remove_dir_all`'d the
+    //     directory and wrote a 2-byte `OUT/sub` over it.
+    // The law lives in `safe_output_path`'s `_`-placeholder routing and
+    // `remove_stale_member_dir`'s non-empty-dir refusal (both above).
+    #[test]
+    fn k4_dir_member_name_safety() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let read_fixture = |name: &str| -> Vec<u8> {
+            std::fs::read(fixture_dir.join(name)).expect("the K4 fixture is committed")
+        };
+        let cases: Vec<(&str, Vec<u8>, Face)> = vec![
+            (
+                "r28_k4_sub_slash.7z",
+                read_fixture("r28_k4_sub_slash.7z"),
+                Face::Placeholder,
+            ),
+            (
+                "r28_k4_sub_dot.7z",
+                read_fixture("r28_k4_sub_dot.7z"),
+                Face::Placeholder,
+            ),
+            (
+                "r28_k4_d_slash.7z",
+                read_fixture("r28_k4_d_slash.7z"),
+                Face::Placeholder,
+            ),
+            (
+                "r28_k4_sub_dir.7z",
+                read_fixture("r28_k4_sub_dir.7z"),
+                Face::DirEntry,
+            ),
+            (
+                "r28_k4_sub_file.7z",
+                read_fixture("r28_k4_sub_file.7z"),
+                Face::Refusal,
+            ),
+        ];
+
+        for (name, bytes, face) in cases {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &bytes).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("sub")).unwrap();
+            std::fs::write(out.join("precious.txt"), b"precious\n").unwrap();
+            std::fs::write(out.join("sub/p2"), b"p2\n").unwrap();
+
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match face {
+                Face::Placeholder => {
+                    assert_eq!(
+                        outcome.unwrap(),
+                        ExitCode::SUCCESS,
+                        "{name}: the placeholder face lands rc 0"
+                    );
+                    let member = std::fs::read(out.join("sub/_"))
+                        .or_else(|_| std::fs::read(out.join("d/_")))
+                        .expect("the payload rides the `_` placeholder");
+                    assert_eq!(member, b"hi", "{name}: the placeholder carries the payload");
+                }
+                Face::DirEntry => {
+                    assert_eq!(
+                        outcome.unwrap(),
+                        ExitCode::SUCCESS,
+                        "{name}: the directory entry lands rc 0"
+                    );
+                }
+                Face::Refusal => match outcome {
+                    Err(text) => assert!(
+                        text.contains("Cannot delete output folder")
+                            && text.contains("Directory not empty"),
+                        "{name}: the refusal carries the 7zz wording: {text}"
+                    ),
+                    Ok(code) => {
+                        panic!("{name}: the file-over-nonempty-dir face must refuse: {code:?}")
+                    }
+                },
+            }
+            assert_eq!(
+                std::fs::read(out.join("precious.txt")).expect("precious.txt survives"),
+                b"precious\n",
+                "{name}: the seeded file was removed"
+            );
+            assert_eq!(
+                std::fs::read(out.join("sub/p2")).expect("sub/p2 survives"),
+                b"p2\n",
+                "{name}: the seeded nested file was removed"
+            );
+            assert!(
+                out.is_dir(),
+                "{name}: the extraction root stays a directory"
+            );
+        }
+    }
+
+    /// ── Round-27 B1: the empty-member-name data-loss class closes ─────
+    ///
+    /// `printf hi | 7zz a -si s.7z` writes a normal archive whose only
+    /// member carries an EMPTY stored name. Pre-fix, `x -oOUT` mapped that
+    /// member onto `out_dir` itself, the per-member pre-write
+    /// `remove_dir_all` deleted the whole extraction directory (and
+    /// everything already in it) at rc 0, and the member's bytes landed in
+    /// a FILE named OUT. 7zz 23.01 and 25.01 row-for-row: rc 0, the member
+    /// lands at `OUT/s`, and anything else inside OUT stays untouched.
+    /// The fix: the zero-name members take the `s` alias in
+    /// `safe_output_path`, and every pre-write cleanup site rides
+    /// `remove_stale_member_dir`, which refuses out_dir itself.
     #[test]
     fn b1_empty_member_name_keeps_out_dir() {
         let bytes = std::fs::read(
@@ -3112,6 +3261,12 @@ mod tests {
             .unwrap(),
             ExitCode::SUCCESS
         );
+    }
+
+    enum Face {
+        Placeholder,
+        DirEntry,
+        Refusal,
     }
 
     fn r26_count_files(dir: &std::path::Path) -> usize {
