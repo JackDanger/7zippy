@@ -958,7 +958,12 @@ fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, Strin
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing
 /// absolute paths and `..` components (path traversal).
-fn safe_output_path(out_dir: &Path, stored: &str, flatten: bool) -> Option<PathBuf> {
+fn safe_output_path(
+    out_dir: &Path,
+    stored: &str,
+    flatten: bool,
+    archive: Option<&Path>,
+) -> Option<PathBuf> {
     let rel = Path::new(stored);
     if rel.is_absolute() {
         return None;
@@ -991,11 +996,24 @@ fn safe_output_path(out_dir: &Path, stored: &str, flatten: bool) -> Option<PathB
     if zero_base && mapped > 0 {
         out.push("_");
     } else if mapped == 0 {
-        // The pass-25 B1 law: the empty (or all-dot) member name lands on
-        // the reference's own `s` alias — a member never maps onto
-        // out_dir itself, where the pre-write cleanup used to rmtree the
-        // extraction root at rc 0.
-        out.push("s");
+        // K1+K2 (7zz 23/25 row-for-row): the whole-name-empty member rides
+        // the archive's own basename — `precious_backup.7z` →
+        // `precious_backup` (the last `.7z` stripped), the extensionless
+        // `noext` → `noext~`, and the `.`/`./`/dot-`.7z` basis arrives at
+        // the reference's empty-root placeholder `_` — never a fixed
+        // name, and never out_dir itself.
+        let base = archive
+            .and_then(|a| a.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lower = base.to_lowercase();
+        if base.is_empty() {
+            out.push("_");
+        } else if lower.ends_with(".7z") && base.len() >= 3 {
+            out.push(&base[..base.len() - 3]);
+        } else {
+            out.push(format!("{base}~").as_str());
+        }
     }
     Some(out)
 }
@@ -1065,8 +1083,15 @@ fn cmd_extract(
             Some(_) => return Err("AES support is not compiled in".to_string()),
             None => a.reader().extract_delivered(idx),
         };
-        let dest = safe_output_path(out_dir, &name, flat)
+        let dest = safe_output_path(out_dir, &name, flat, Some(archive))
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
+
+        if name.is_empty() && dest.is_file() {
+            return Err(format!(
+                "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                dest.display()
+            ));
+        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -1105,8 +1130,15 @@ fn cmd_extract(
             if f.is_anti {
                 continue;
             }
-            let dest = safe_output_path(out_dir, &f.name, flat)
+            let dest = safe_output_path(out_dir, &f.name, flat, Some(archive))
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
+
+            if f.name.is_empty() && dest.is_file() {
+                return Err(format!(
+                "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                dest.display()
+            ));
+            }
             if f.is_dir {
                 std::fs::create_dir_all(&dest)
                     .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
@@ -1138,7 +1170,7 @@ fn cmd_extract(
     // at one file descriptor — those keep the collect route (decode all,
     // then write all) with identical semantics, just its old memory shape.
     let files = &a.header().files;
-    let targets = extract_file_targets(&a, out_dir, flat).map_err(|e| e.to_string())?;
+    let targets = extract_file_targets(&a, out_dir, flat, archive).map_err(|e| e.to_string())?;
     // The decode outcome rides with the run so the entry loop below still
     // materializes directors + empty-stream entries on failing archives
     // (the re-break #4's T9: 7zz's failing `x` leaves the directory and
@@ -1184,8 +1216,12 @@ fn cmd_extract(
     // already written through their targets.
     let mut written = 0usize;
     for (i, stored) in files.iter().map(|f| &f.name).enumerate() {
-        let dest = safe_output_path(out_dir, stored, flat)
+        let dest = safe_output_path(out_dir, stored, flat, Some(archive))
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
+
+        // The zero-name alias's collision face itself rides extract_file_targets'
+        // pre-extraction guard; this collect pass sees that route's own
+        // pre-created file and must not re-fire.
         if files[i].is_dir {
             // 7zz overwrite parity: a stored path clash where a file already
             // sits at `dest` (from an archive's own dir entry or a previous
@@ -1296,6 +1332,7 @@ fn extract_file_targets(
     a: &Archive,
     out_dir: &Path,
     flat: bool,
+    archive: &Path,
 ) -> SevenZippyResult<Option<Vec<Option<crate::read::ExtractTarget>>>> {
     use std::collections::HashSet;
     let files = &a.header().files;
@@ -1315,9 +1352,20 @@ fn extract_file_targets(
             continue;
         }
         let stored = &files_meta[i].name;
-        let dest = safe_output_path(out_dir, stored, flat).ok_or_else(|| {
+        let dest = safe_output_path(out_dir, stored, flat, Some(archive)).ok_or_else(|| {
             SevenZippyError::invalid_argument(format!("unsafe path in archive: {stored:?}"))
         })?;
+        // K2: the zero-name alias rides the 7zz replace-prompt rule — a
+        // live file at the alias's destination is never overwritten
+        // silently, and never deleted (their non-interactive face = the
+        // replace prompt at rc 255; their `-y` auto-yes is out of ours'
+        // flag set).
+        if stored.is_empty() && std::path::Path::new(&dest).is_file() {
+            return Err(SevenZippyError::invalid_argument(format!(
+                "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                dest.display()
+            )));
+        }
         if !seen.insert(dest.to_string_lossy().into_owned()) {
             return Ok(None); // duplicate name: the legacy route owns it
         }
@@ -1796,10 +1844,10 @@ mod tests {
     #[test]
     fn extract_rejects_path_escape() {
         // `x` must refuse to write outside the output dir
-        assert!(safe_output_path(Path::new("/out"), "../../../etc/passwd", false).is_none());
-        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false).is_none());
-        assert!(safe_output_path(Path::new("/out"), "sub/dir/file.txt", false).is_some());
-        assert!(safe_output_path(Path::new("/out"), "flat.bin", false).is_some());
+        assert!(safe_output_path(Path::new("/out"), "../../../etc/passwd", false, None).is_none());
+        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false, None).is_none());
+        assert!(safe_output_path(Path::new("/out"), "sub/dir/file.txt", false, None).is_some());
+        assert!(safe_output_path(Path::new("/out"), "flat.bin", false, None).is_some());
     }
 
     #[test]
