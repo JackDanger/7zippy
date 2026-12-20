@@ -427,11 +427,19 @@ fn cmd_add(
                 archive.display()
             ));
         }
-        Ok(md) if md.is_file() && !has_7z_signature(archive) => {
-            return Err(format!(
-                "Cannot open the file as [7z] archive : {} exists and is not a 7z archive (7zz rc 2; ours refuses non-interactively)",
-                archive.display()
-            ));
+        Ok(md) if md.is_file() => {
+            // The round-32 M1-A-2 discriminator: run the real archive open.
+            // A file that merely starts with the signature (the bare 6-byte
+            // header, the truncated real archive) does not parse, and 7zz
+            // answers their rc-2 open error with the bytes intact — ours
+            // mirrors at the standing rc-1 and truncates nothing. A file
+            // that parses keeps the rebuild face (rc 0).
+            if read_archive(archive, None).is_err() {
+                return Err(format!(
+                    "Cannot open the file as [7z] archive : {} exists and does not parse as an archive (7zz rc 2; ours refuses non-interactively)",
+                    archive.display()
+                ));
+            }
         }
         _ => {}
     }
@@ -1311,27 +1319,6 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
         }
     }
     Ok(())
-}
-
-/// The 7z on-disk signature test (`"7z\xBC\xAF\x27\x1C"`): the M1-A
-/// discriminator between "an invalid file in the way" (refuse, 7zz's
-/// measured rc-2 open error keeps the bytes) and ours' own
-/// rebuild-over-a-valid-archive face.
-fn has_7z_signature(path: &Path) -> bool {
-    use crate::container::signature_header::SIGNATURE;
-    let Ok(mut fh) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hdr = [0u8; 6];
-    let mut filled = 0usize;
-    while filled < 6 {
-        match std::io::Read::read(&mut fh, &mut hdr[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => return false,
-        }
-    }
-    filled == 6 && hdr == SIGNATURE
 }
 
 fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -4060,9 +4047,24 @@ mod tests {
         let out_link = dir.path().join("out.7z");
         let dang_link = dir.path().join("dang.7z");
         let plain_arc = dir.path().join("plain.7z");
+        let sig6_arc = dir.path().join("sig6.7z");
+        let head32_arc = dir.path().join("head32.7z");
+        let head100_arc = dir.path().join("head100.7z");
         let dir_arc = dir.path().join("dirarc.7z");
         let newarc = dir.path().join("newarc");
         std::fs::write(&plain_arc, b"VICTIM").unwrap();
+        // the round-32 M1-A-2 class files: a bare 6-byte signature and the
+        // first 32/100 bytes of a real archive — the parse-discriminator
+        // law keeps every byte
+        std::fs::write(&sig6_arc, crate::container::signature_header::SIGNATURE).unwrap();
+        let real = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
+        )
+        .unwrap();
+        let bytes6: [u8; 6] = crate::container::signature_header::SIGNATURE;
+        std::fs::write(&head32_arc, &real[..32]).unwrap();
+        std::fs::write(&head100_arc, &real[..100.min(real.len())]).unwrap();
         std::fs::create_dir_all(&dir_arc).unwrap();
         let fresh = dir.path().join("fresh.7z");
         #[cfg(unix)]
@@ -4074,7 +4076,7 @@ mod tests {
         for (arc, needle) in [
             (&out_link, "is a symlink"),
             (&dang_link, "dangling symlink"),
-            (&plain_arc, "not a 7z archive"),
+            (&plain_arc, "does not parse as an archive"),
         ] {
             let outcome = exec_cmd(Command::Add {
                 archive: arc.to_path_buf(),
@@ -4104,6 +4106,47 @@ mod tests {
             !newarc.exists(),
             "M1-A: nothing lands at the dangling link's target"
         );
+
+        // the round-32 M1-A-2 faces: files that merely start with the
+        // signature refuse like any non-archive (6-byte bare signature,
+        // a 32-byte head — 7zz's rc-2 face with the bytes intact). The
+        // 100-byte truncation parses at BOTH parsers (7zz appends rc 0,
+        // ours rebuilds rc 0) — the boundary-note face, not a refusal.
+        for (arc, bytes) in [(&sig6_arc, bytes6.as_slice()), (&head32_arc, &real[..32])] {
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.to_path_buf(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: {arc:?} must refuse the signature file: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("does not parse as an archive"),
+                    "M1-A: the refusal wording for {arc:?}: {text}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(arc).unwrap(),
+                bytes,
+                "M1-A: {arc:?} byte-intact after the refusal"
+            );
+        }
+        // the head100 boundary note: the truncation parses at ours, so the
+        // rebuild face applies rc 0 (7zz measures the same rc 0 with their
+        // append policy — the parse-discriminator law, not a byte rule).
+        let code = exec_cmd(Command::Add {
+            archive: head100_arc,
+            files: vec![in_file.clone()],
+            method: "copy".to_string(),
+            m0: None,
+            m1: None,
+            password: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the head100 boundary face");
 
         // the dir-in-the-way face keeps its standing failure (os error 21)
         let outcome = exec_cmd(Command::Add {
