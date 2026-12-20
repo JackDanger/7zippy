@@ -13,6 +13,14 @@ format/build/rows, then one JSON line per run: rc, ms, stdout_tail, parsed
 Every "zero-diverging" claim must carry a receipt path + digest — prose does
 not bank.
 
+Receipt notes (pass-23): the `.md` companion lists the rows that RAN (the
+`--rows` filter honors its list, not the full `ROWS` inventory); the
+`counts` extractor anchors the digit to the `bad/flagged/diverging` token's
+separator run, so row-id strings like `bad_11_13_flip190_x.7z` no longer
+bank their own digits as counts; and the receipt's `siblings` field pins
+every path-dep checkout's rev (or the content fingerprint for the 4
+unversioned sibling trees) beside the binary hash.
+
 Rows are the standing disproof scripts living durably in
 `/home/termag/termag/projects/7zippy-tmp-rows/{r14,e16,e17,e19}` (round-25,
 after the second /tmp wipe); the `/tmp/{r14,e16,e17,e19}` names the probe's

@@ -69,10 +69,31 @@ def sibling_state():
             continue
         head = sh(["git", "-C", d, "rev-parse", "--short", "HEAD"]).stdout.strip()
         dirty = sh(["git", "-C", d, "status", "--porcelain"]).stdout.strip()
-        states[os.path.basename(rel)] = {
-            "rev": head or "?",
-            "dirty_files": len(dirty.splitlines()) if dirty else 0,
-        }
+        if head:
+            states[os.path.basename(rel)] = {
+                "rev": head,
+                "dirty_files": len(dirty.splitlines()) if dirty else 0,
+            }
+        else:
+            # pass-23 item 4 (the 4 sibling checkouts are not git repos —
+            # jumpzippier/jumpzippy/lockzippy/pippyzippy ride their file
+            # states unversioned): the content fingerprint pins the tree
+            # instead (sha256 over the sorted relpath+size+file streams).
+            fp = hashlib.sha256()
+            n = 0
+            for root, dirs, filesx in os.walk(d):
+                dirs[:] = sorted(x for x in dirs if x not in
+                                 ("target", ".git", "__pycache__", "node_modules"))
+                for f in sorted(filesx):
+                    p2 = os.path.join(root, f)
+                    b = open(p2, "rb").read()
+                    fp.update(p2[len(d):].encode() + b"\x00" + str(len(b)).encode() + b"\x00" + b)
+                    n += 1
+            states[os.path.basename(rel)] = {
+                "rev": "?",
+                "fingerprint": fp.hexdigest()[:16],
+                "files": n,
+            }
     return states
 
 
@@ -171,7 +192,10 @@ def run_row(row):
            "cwd": cwd, "rc": p.returncode, "ms": int((time.time()-t0)*1000),
            "stdout_tail": (body[-4000:] if p.stdout else "")}
     import re
-    counts = re.findall(r"(?:bad rows?|bad|diverging|diverge|flagged)\D*(\d+)", body)
+    # pass-23 item 4a: the count token must trail a separator run — the
+    # row id strings (bad_11_13_flip190_x.7z) ate "bad" before (the \D*
+    # underscore run) and landed the row id's own digits in the receipt.
+    counts = re.findall(r"(?:bad(?:\s+rows?)?|bad|diverging|diverge|flagged)[\s=:>\-]+(\d+)", body)
     if counts:
         rec["counts"] = [int(x) for x in counts][-4:]
     rec["status"] = "ok" if p.returncode == 0 else "nonzero"
@@ -201,7 +225,7 @@ def probe(keep=None):
         w.write(h + "\n")
     md = rec.replace(".jsonl",".md")
     with open(md, "w") as w:
-        w.write(f"# zfleet DL probe — build {sha}\n\nrows: {[r[0] for r in ROWS]}\nreceipt: {rec}\ndigest: {h}\n")
+        w.write(f"# zfleet DL probe — build {sha}\n\nrows: {[r[0] for r in rows]}\nreceipt: {rec}\ndigest: {h}\n")
     print("receipt:", rec)
     print("digest: ", h)
     return rec
