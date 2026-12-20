@@ -2826,4 +2826,140 @@ mod tests {
         let out = parsed.reader().extract(0).unwrap();
         assert_eq!(out, vec![7u8; 4096]);
     }
+
+    fn r26_count_files(dir: &std::path::Path) -> usize {
+        let mut n = 0usize;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).expect("the run dir reads") {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// ── Round 26: the AES+BCJ+LZMA nosolid pack-flip walk-continuation
+    ///    rows on the committed `r26_aes_bcj_lzma_pack_flip.7z` craft ─────
+    ///
+    /// The round-26 receipt's divergent row (`/tmp/e17/bad_11_137_flip826_x.7z`,
+    /// the comp16 cell on the banked merged-main receipt `zfleet-DL-d1a40c2`
+    /// digest `d9a5ffee939849fb`) measured: both 7zz builds refuse the
+    /// flipped member's encrypted pack with their canned
+    /// `Data Error in encrypted file. Wrong password? : f2` line and keep
+    /// walking (every healthy folder and both 0-byte members land,
+    /// rc 2; 25.01 rc 255 same class), while ours walked the same set at
+    /// rc 1. The measured law both builds share, row-for-row: the refusals
+    /// with member-COUNT parity (the walk continues) at the standing
+    /// rc-1-vs-2 convention; the failing member's delivered span (ours at
+    /// the round-10 C2 full-failing-run shape vs theirs at the dicPos
+    /// write line) and OURS' inner LZMA-family wording (their canned
+    /// encrypted-face line) ride the receipted D60/D65 families — the
+    /// round-26 disposition = wording-family, no decode change.
+    #[test]
+    fn r26_aes_pack_flip_walk_continues() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r26_aes_bcj_lzma_pack_flip.7z");
+        let bytes = std::fs::read(&src).expect("the r26 craft fixture is committed");
+        // pristine geometry: block0 = f0 [32, 144), block1 = f2 [144, 4208);
+        // the mid-block1 probe = 2176 (craft_round26_fixtures.py).
+        assert_eq!(bytes.len(), 4518, "the craft geometry is pinned");
+        let dir = TempDir::new().unwrap();
+        let pristine = dir.path().join("pristine.7z");
+        std::fs::write(&pristine, &bytes).unwrap();
+        let out = dir.path().join("p");
+        let code = exec_cmd(Command::Extract {
+            archive: pristine,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("pw".to_string()),
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the pristine craft extracts");
+        assert_eq!(
+            r26_count_files(&out),
+            4,
+            "the four members land on the pristine run"
+        );
+
+        for (label, offset) in [
+            ("the block0 pack's dead last byte", 143usize),
+            ("the block1 pack's dead last byte", 4207),
+            ("the block1 pack's mid byte", 2176),
+        ] {
+            let mut flipped = bytes.clone();
+            flipped[offset] ^= 0x02;
+            let dir = TempDir::new().unwrap();
+            let corrupt = dir.path().join("bad.7z");
+            std::fs::write(&corrupt, &flipped).unwrap();
+            let out = dir.path().join("p");
+            let outcome = exec_cmd(Command::Extract {
+                archive: corrupt,
+                out_dir: out.clone(),
+                flat: false,
+                password: Some("pw".to_string()),
+                member: None,
+            });
+            match outcome {
+                Ok(code) => assert_ne!(
+                    code,
+                    ExitCode::SUCCESS,
+                    "{label}: the flip must refuse (both 7zz builds refuse their canned encrypted face)"
+                ),
+                Err(text) => assert!(
+                    text.contains("error"),
+                    "{label}: the refusal rides the coder's error text: {text}"
+                ),
+            }
+            assert_eq!(
+                r26_count_files(&out),
+                4,
+                "{label}: the walk keeps going: every healthy folder and both 0-byte members land"
+            );
+        }
+    }
+
+    /// The round-26 wrong-password face on the same craft: a foreign
+    /// password gets both 7zz builds' `Data Error in encrypted file.
+    /// Wrong password?` refusal at every data member with the two
+    /// 0-byte members landing; ours matches the member-count parity at
+    /// rc 1 (the standing convention).
+    #[test]
+    fn r26_foreign_password_refuses_data_members_lands_empties() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("corpora/fixtures/archives/r26_aes_bcj_lzma_pack_flip.7z");
+        let bytes = std::fs::read(&src).unwrap();
+        let dir = TempDir::new().unwrap();
+        let craft = dir.path().join("craft.7z");
+        std::fs::write(&craft, &bytes).unwrap();
+        let out = dir.path().join("p");
+        let outcome = exec_cmd(Command::Extract {
+            archive: craft,
+            out_dir: out.clone(),
+            flat: false,
+            password: Some("foreignpw".to_string()),
+            member: None,
+        });
+        match outcome {
+            Ok(code) => assert_ne!(
+                code,
+                ExitCode::SUCCESS,
+                "the foreign password must refuse both data members"
+            ),
+            Err(text) => assert!(
+                text.contains("error"),
+                "the refusal rides the coder's error text: {text}"
+            ),
+        }
+        assert_eq!(
+            r26_count_files(&out),
+            2,
+            "both 0-byte members land: the folderless members are not gated on the pack"
+        );
+    }
 }
