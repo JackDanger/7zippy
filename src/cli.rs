@@ -958,65 +958,143 @@ fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, Strin
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing
 /// absolute paths and `..` components (path traversal).
-/// The K1 alias law (7zz 23/25 row-for-row) for a whole-name-empty member:
-/// the archive's own basename with its final extension stripped in full
-/// (`x.zip` → `x`, `data.tar.7z` → `data.tar`), the extensionless basis
-/// gains `~` (`noext` → `noext~`), and an empty or all-dot stem arrives at
-/// the reference's empty-root placeholder `_` (the `.`/`./` basis; the
-/// `..7z` escape covered — a dot stem never leaves out_dir).
-/// K1+K1-R (7zz 23/25 row-for-row): the base-alias law for a
-/// whole-name-empty member. The numeric-volume suffixes strip BEFORE the
-/// extension law (a.001/a.0001 → `a` → `a~`, c.zip.001 → `c.zip` → `c`,
-/// a.7z.001 → `a.7z` → `a`); the extension law strips in FULL
-/// (`x.zip` → `x`, `data.tar.7z` → `data.tar`); the extensionless basis
-/// gains `~` (`noext`, `a.001`'s naked base); and an empty or all-dot
-/// stem arrives at the reference's empty-root placeholder `_` (the
-/// `..7z` escape covered — a dot stem never leaves out_dir).
+/// K1/K1-R (7zz 23/25 row-for-row, remeasured in round 31): the alias law
+/// for a whole-name-empty member derives from the archive basename as
+/// (1) the repeated first-volume-index peel — a trailing `.N` suffix whose
+/// digits are at least two and hold the value 0 or 1, any width
+/// (`a.001`/`a.00001` → `a`+`~`, `w.00` → `w~`, repeats like
+/// `a.001.001`), never consuming the whole name (the bare `.001` keeps
+/// itself); (2) one full final-extension strip when an extension remains
+/// (`a.02` → `a`, `b.7z.002` → `b.7z`, `data.tar.7z` → `data.tar`); (3)
+/// the extensionless trail gains `~` (`nzip` → `nzip~`), the bare
+/// first-volume-index dotfile gains two (`.001`/`.0001` → `.001~~` /
+/// `.0001~~` — measured; the non-index dotfile `.002` keeps one,
+/// `.002~`), and an empty or all-dot stem arrives at the reference's
+/// empty-root placeholder `_` (the `.`/`./` basis; the `..7z` escape
+/// covered — a dot stem never leaves out_dir). The `.zNN` names (digits
+/// ≥ 2 after `z`/`Z`, value ≥ 1) are not alias inputs at all: they
+/// refuse the run as a zip-split open — see `split_open_refusal`.
 fn member_alias(archive: Option<&Path>) -> String {
+    zero_alias_parts(archive).0
+}
+
+/// The zero-name member's alias, plus whether the alias derivation
+/// consumed a numeric/`z`-digit suffix of the archive name. That mark
+/// drives the round-31 reverse-collision guard: `s.002`'s alias `s` came
+/// off a numeric strip, so alias-vs-named-member collisions refuse (7zz's
+/// no-`-y` replace prompt stops the run); `mn.7z`'s alias `mn` descends
+/// from the true `.7z` extension, where the standing replace face keeps
+/// the rc-0 overwrite (measured row-for-row, the k3 twin faces).
+fn zero_alias_parts(archive: Option<&Path>) -> (String, bool) {
     let base = archive
         .and_then(|a| a.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let base = match strip_volume_suffix(&base) {
-        Some(rest) => rest,
-        None => base,
+    let mut volume_peeled = false;
+    let mut base = base;
+    while let Some(rest) = peel_first_volume_index(&base) {
+        base = rest.to_string();
+        volume_peeled = true;
+    }
+    // The blocked-index dotfile: a leading-dot name made only of a
+    // first-volume index — the peel cannot consume it without eating the
+    // whole name, so the reference keeps it whole and adds both the
+    // noext ~ and the index face (measured: `.001`/`.01`/`.0001`/`.0000`
+    // → double ~; the non-index `.002` keeps one, `.002~`).
+    if !volume_peeled && is_first_volume_dotfile(&base) {
+        return (format!("{base}~~"), true);
+    }
+    let numeric = volume_peeled || suffix_is_numeric_class(&base);
+    let p = std::path::Path::new(base.as_str());
+    let raw = match p.extension() {
+        Some(_) => p.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        None => Some(base.clone()),
     };
-    let stem = std::path::Path::new(&base)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let has_ext = std::path::Path::new(&base).extension().is_some();
-    if stem.is_empty() || stem.chars().all(|c| c == '.') {
-        "_".to_string()
-    } else if has_ext {
-        stem
-    } else {
-        format!("{stem}~")
+    let Some(raw) = raw else {
+        return ("_".to_string(), numeric);
+    };
+    if raw.is_empty() || raw.chars().all(|c| c == '.') {
+        return ("_".to_string(), numeric);
+    }
+    match p.extension() {
+        Some(_) => (raw, numeric),
+        None => (format!("{raw}~"), numeric),
     }
 }
 
-/// The numeric-volume classes: `.N` where N = 1..=4 digits (`.001`,
-/// `.01`, `.0001`, …) and the zip-split `.zNN` (`.z01`..`.z99`). Returns
-/// the naked base when the archive name carries one of these suffixes.
-/// Measured row-for-row with both 7zz builds on the aliases.
-fn strip_volume_suffix(base: &str) -> Option<String> {
-    let dot = base.rfind('.')?;
-    let (stem, digits) = base.split_at(dot);
-    let digits = &digits[1..];
-    if digits.is_empty() {
+/// Peel one trailing first-volume-index suffix: `.N` with N = at least
+/// two digits holding the value 0 or 1. Returns `None` when the name
+/// carries no such suffix or the peel would consume the whole name.
+fn peel_first_volume_index(name: &str) -> Option<&str> {
+    let dot = name.rfind('.')?;
+    let stem = &name[..dot];
+    let digits = &name[dot + 1..];
+    if stem.is_empty() || digits.len() < 2 || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    if digits.len() <= 4 && digits.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(stem.to_string());
+    let zeros = digits.bytes().all(|c| c == b'0');
+    let one = digits.ends_with('1') && digits[..digits.len() - 1].bytes().all(|c| c == b'0');
+    if zeros || one {
+        Some(stem)
+    } else {
+        None
     }
-    if digits.len() >= 2
-        && digits.len() <= 3
-        && digits.starts_with('z')
-        && digits[1..].bytes().all(|c| c.is_ascii_digit())
-    {
-        return Some(stem.to_string());
+}
+
+/// The value-0/1 leading-dot numeric name (`.001`, `.00`): the peel's
+/// empty-stem fallback, whole, with the double-~ landing.
+fn is_first_volume_dotfile(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let zeros = rest.bytes().all(|c| c == b'0');
+    let one = rest.ends_with('1') && rest[..rest.len() - 1].bytes().all(|c| c == b'0');
+    rest.len() >= 2 && (zeros || one)
+}
+
+/// Whether the name's trailing suffix is a numeric/`z`-digit class
+/// (`.002`, `.1`, `.z1`, `.Z01`) — the collision guard's trigger — as
+/// opposed to a real extension (`.7z`, `.zip`, `.tar`).
+fn suffix_is_numeric_class(name: &str) -> bool {
+    match name.rfind('.') {
+        Some(dot) => {
+            let digits = &name[dot + 1..];
+            if digits.is_empty() {
+                return false;
+            }
+            let nums = digits.bytes().all(|c| c.is_ascii_digit());
+            let znum = (digits.starts_with('z') || digits.starts_with('Z'))
+                && digits.len() >= 2
+                && digits[1..].bytes().all(|c| c.is_ascii_digit());
+            nums || znum
+        }
+        None => false,
     }
-    None
+}
+
+/// The split-stream open rule (7zz 23/25 measured row-for-row, round 31):
+/// an archive named `<stem>.zNN` — two or more digits after `z`/`Z` with
+/// value ≥ 1 — opens as a zip-split volume whose precursor zip is not
+/// here, so the whole run refuses at their rc 2 with no `out_dir` created
+/// (`x`/`e`/`l`/`t` alike; `.z1` and `.z00` are NOT split names). Ours
+/// mirrors at the standing rc-1.
+fn split_open_refusal(archive: &Path) -> Option<String> {
+    let name = archive.file_name()?.to_string_lossy();
+    let dot = name.rfind('.')?;
+    let tail = &name[dot + 1..];
+    if !(tail.starts_with('z') || tail.starts_with('Z')) {
+        return None;
+    }
+    let digits = &tail[1..];
+    if digits.len() < 2 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if digits.bytes().all(|c| c == b'0') {
+        return None; // `.z00` is not a split name (measured rc 0)
+    }
+    Some(format!(
+        "Cannot open the file as [zip] archive : the {tail} name opens as a zip-split volume pending its precursor (7zz rc 2, no out_dir; ours refuses non-interactively)"
+    ))
 }
 
 /// The dot-only members (`.` / `./`) alias to the reference's `_`
@@ -1158,6 +1236,12 @@ fn cmd_extract(
     password: Option<&str>,
     member: Option<usize>,
 ) -> Result<ExitCode, String> {
+    // The split-open refusal fires before ANY filesystem effect — 7zz's rc
+    // 2 comes from its open stage, with no `out_dir` created (measured on
+    // both builds; ours mirrors at the standing rc-1).
+    if let Some(msg) = split_open_refusal(archive) {
+        return Err(msg);
+    }
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let a = read_archive(archive, password)?;
@@ -1215,6 +1299,30 @@ fn cmd_extract(
                     );
                 }
                 return Err(e.to_string());
+            }
+        }
+    }
+
+    // The round-31 reverse-collision law: a zero-name member's alias that
+    // landed via a numeric/`z`-digit suffix strip (s.002 → `s`, measured)
+    // must not take a NAMED member's own path in a single run — 7zz's
+    // replace prompt stops the second write (their no-`-y` rc 255 with EOF;
+    // ours refuses pre-extraction per the K2 convention, nothing lands).
+    // Aliases derived from a true extension (mn.7z → `mn`) keep the
+    // standing rc-0 overwrite (the k3 twin faces). The `-f IDX` probe
+    // walked one member only — no second write exists to refuse.
+    let (alias, alias_numeric) = zero_alias_parts(Some(archive));
+    if alias_numeric && !alias.is_empty() {
+        for f in &a.header().files {
+            if f.name.is_empty() || is_dot_only_member(&f.name) {
+                continue;
+            }
+            if safe_output_path(out_dir, &f.name, flat, Some(archive)) == Some(out_dir.join(&alias))
+            {
+                return Err(format!(
+                    "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                    out_dir.join(&alias).display()
+                ));
             }
         }
     }
@@ -1528,6 +1636,11 @@ fn extract_batch(
 // ── l ────────────────────────────────────────────────────────────────────────
 
 fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
+    // The split-name rule (round-31, measured): 7zz refuses a `.zNN`
+    // volume name at its open stage even for `l` (rc 2 both builds).
+    if let Some(msg) = split_open_refusal(archive) {
+        return Err(msg);
+    }
     let a = read_archive(archive, password)?;
     let files = &a.header().files;
     let ms = a.header().main_streams.as_ref();
@@ -1574,6 +1687,11 @@ fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
 // ── t ────────────────────────────────────────────────────────────────────────
 
 fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> {
+    // The split-name rule (round-31, measured): 7zz refuses a `.zNN`
+    // volume name at its open stage even for `t` (rc 2 both builds).
+    if let Some(msg) = split_open_refusal(archive) {
+        return Err(msg);
+    }
     let debug = debug_extract();
     let t_start = debug.then(Instant::now);
     let a = read_archive(archive, password)?;
@@ -3653,29 +3771,66 @@ mod tests {
         );
     }
 
-    // ── Round-30 K1-R: the numeric-volume suffix classes strip BEFORE the
-    // ext law (7zz 23/25 row-for-row: a.001 → `a~`, a.0001 → `a~`,
-    // c.zip.001 → `c`, v.01 → `v~`, a.7z.001 → `a`). The a.z01 face keeps
-    // the known ours-vs-7zz residual (7zz treats the zip-split name as a
-    // split-stream open, errors and writes nothing at rc 0; ours keeps the
-    // strip law and lands `a~`) — documented residual, not a code change.
+    // ── Round-31 K1-R (removes the round-30 residual misstatement): the
+    // volume law is 7zz's first-volume rule, measured row-for-row on both
+    // builds — strip a `.NNN` suffix only when it is a first-volume index
+    // (≥ 2 digits, value 0 or 1, any width), one full-ext strip else, `~`
+    // when nothing strips. The `.zNN` names (value ≥ 1, ≥ 2 digits, any
+    // z/Z case) are the split-open *refusal* (rc 2, no out_dir, both
+    // builds measured — the round-30 note called this "nothing at rc 0";
+    // that was a misread, corrected here and in STATUS).
     #[test]
     fn k1r_volume_suffix_alias_faces() {
         // The alias law's input is the archive NAME: the ms fixture carries
-        // a zero-name member (its bytes land on the archive-basename
-        // alias), so one source re-extracted under N volume-suffixed names
-        // pins the strip order row-for-row.
+        // a zero-name member (bytes `zero`, lands on the archive-basename
+        // alias) and a named member `s` (bytes `named`), so one source
+        // re-extracted under N names pins the whole law row-for-row.
         let src = std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("corpora/fixtures/archives/r28_k3_ms.7z"),
         )
         .expect("the ms fixture (a zero-name member + a named member) rides the arc");
         for (archname, alias) in [
+            // the first-volume indices (any width, value 0/1)
             ("a.001", "a~"),
             ("a.0001", "a~"),
-            ("c.zip.001", "c"),
+            ("a.00001", "a~"),
+            ("a.000001", "a~"),
+            ("a.001.001", "a~"),
             ("v.01", "v~"),
+            ("v.0001", "v~"),
+            ("u.01", "u~"),
+            ("q.001", "q~"),
+            // c.zip.001: index strip, then the .zip ext strip
+            ("c.zip.001", "c"),
             ("a.7z.001", "a"),
+            ("w.00", "w~"),
+            // non-index suffixes strip under the plain ext law, no `~`
+            ("a.02", "a"),
+            ("a.10", "a"),
+            ("a.99", "a"),
+            ("a.0", "a"),
+            ("a.1", "a"),
+            ("a.0002", "a"),
+            ("a.010", "a"),
+            ("a.z00", "a"),
+            ("a.z1", "a"),
+            // a non-index numeric tail leaves the prior extension alive
+            ("a.7z.002", "a.7z"),
+            ("c.zip.002", "c.zip"),
+            ("a.7z.0", "a.7z"),
+            ("a b.002", "a b"),
+            // the zero-loss faces (7zz lands zero + named; ours dropped zero)
+            ("s.00001", "s~"),
+            ("s.7z.0", "s.7z"),
+            // the blocked-index dotfiles (whole name + double ~) and the
+            // non-index dotfile (single ~)
+            (".001", ".001~~"),
+            (".01", ".01~~"),
+            (".0000", ".0000~~"),
+            (".002", ".002~"),
+            (".7z", ".7z~"),
+            ("nzip", "nzip~"),
         ] {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join(archname);
@@ -3698,6 +3853,95 @@ mod tests {
                 std::fs::read(out.join(alias)).unwrap(),
                 b"zero",
                 "{archname}: the zero-name member's bytes ride the alias"
+            );
+            assert_eq!(
+                std::fs::read(out.join("s")).unwrap(),
+                b"named",
+                "{archname}: the named member keeps its name"
+            );
+        }
+    }
+
+    // ── Round-31: the sloppy `.zNN` acceptance — 7zz treats the name as a
+    // zip-split volume and refuses the whole run at rc 2 (both builds,
+    // no out_dir created). Ours rc 1 at the standing convention.
+    #[test]
+    fn k1r_split_open_refuses() {
+        let src = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
+        )
+        .expect("the ms fixture rides the arc");
+        for name in [
+            "a.z01",
+            "a.z02",
+            "a.z99",
+            "a.z100",
+            "a.Z01",
+            "a.zip.z01",
+            "a.7z.z01",
+            ".z01",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("K1-R: {name} must refuse the split-open: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("[zip] archive"),
+                    "K1-R: the split-open wording: {text}"
+                ),
+            }
+            assert!(
+                !out.exists(),
+                "K1-R: {name} refuses without creating the out_dir"
+            );
+        }
+    }
+
+    // ── Round-31: the reverse-collision faces — when a numeric/`z`-suffix
+    // alias (s.002 → `s`) collides with the named member's own path, 7zz's
+    // no-`-y` replace prompt stops the run; ours refuses pre-extraction.
+    // The true-extension alias (mn.7z → `mn` vs its `mn` named twin) keeps
+    // the standing rc-0 overwrite — its promote face is covered by the
+    // k3 row.
+    #[test]
+    fn k1r_reverse_collision_refuses() {
+        let src = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
+        )
+        .expect("the ms fixture rides the arc");
+        for name in ["s.002", "s.1", "s.z1"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("K1-R: {name} must refuse the collision: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("a file already exists"),
+                    "K1-R: the replace wording: {text}"
+                ),
+            }
+            assert!(
+                !out.join("s").exists(),
+                "K1-R: {name} refuses pre-extraction, the claim unlanded (K2 convention; 7zz stops its second write at their prompt)"
             );
         }
     }
