@@ -213,7 +213,7 @@ if __name__ == "__main__":
         survey()
     elif a[0] == "probe":
         keep = None
-        if len(a) > 2 and a[1] == "--rows":
+        if len(a) > 2 and a[1] == "--rows" and a[2] != "all":
             keep = set(a[2].split(","))
         print("rows:", [r[0] for r in ROWS if not keep or r[0] in keep])
         probe(keep)
