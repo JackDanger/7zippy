@@ -29,3 +29,4 @@ wiped again (`ln -sfn ~/.…/7zippy-tmp-rows/r14 /tmp/r14`, one per family).
 See the `ROWS` block inside the script for the authoritative inventory. If
 a row script goes missing from both places the row reports `MISSING`
 instead of dying.
+cargo: tool26-fleet-fixes CI retrigger (the force-path probe).
