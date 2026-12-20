@@ -20,7 +20,17 @@ import os, subprocess, shutil, struct, zlib, random, sys, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 Z3 = os.path.join(ROOT, "target", "release", "7zippy")
-ZZ = {"23": "/usr/local/bin/7zz", "25": "/tmp/adv/bin25/7zz"}
+# the 25.x build resolves through the portable chain: the dedicated
+# /tmp/adv lane first, then the repo's own vendored 25.01 (round-26
+# tooling: a bare /tmp hardcode breaks on any box whose adv lane is gone);
+# both missing refuses loudly below.
+_Z25 = "/tmp/adv/bin25/7zz"
+if not os.path.exists(_Z25):
+    _Z25 = os.path.join(ROOT, "vendor", "bin", "7zz")
+ZZ = {"23": "/usr/local/bin/7zz", "25": _Z25}
+for _k, _z in ZZ.items():
+    if not os.path.exists(_z):
+        raise SystemExit(f"r20_sweeps: the {_k} build is missing at {_z}")
 W = "/tmp/r20sweep"
 
 

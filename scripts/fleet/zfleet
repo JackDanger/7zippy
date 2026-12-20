@@ -53,6 +53,29 @@ def build_release():
 
 BINARY = os.path.join(LANE,"target","release","7zippy")
 
+def sibling_state():
+    """The path-dep siblings' git state, so a receipt can say which sibling
+    rev the build rode (the stale-binary hazard's own counterweight: the
+    7zippy tree compiles `../lazippier` et al. from whatever these
+    checkouts happen to sit on)."""
+    states = {}
+    cargo = open(os.path.join(LANE, "Cargo.toml"), errors="replace").read()
+    paths = sorted(set(re.findall(r"path\s*=\s*\"(\.\./[a-zA-Z0-9_\-]+)\"", cargo)))
+    base = os.path.dirname(LANE)
+    for rel in paths:
+        d = os.path.join(base, os.path.basename(rel))
+        if not os.path.isdir(d):
+            states[os.path.basename(rel)] = "absent"
+            continue
+        head = sh(["git", "-C", d, "rev-parse", "--short", "HEAD"]).stdout.strip()
+        dirty = sh(["git", "-C", d, "status", "--porcelain"]).stdout.strip()
+        states[os.path.basename(rel)] = {
+            "rev": head or "?",
+            "dirty_files": len(dirty.splitlines()) if dirty else 0,
+        }
+    return states
+
+
 def binary_identity():
     if not os.path.isfile(BINARY):
         return {"note": "no release binary built in the probe lane"}
@@ -161,6 +184,7 @@ def probe(keep=None):
     os.makedirs(DL, exist_ok=True)
     rec = os.path.join(DL, f"{PFX}-{sha}-{int(time.time())}.jsonl")
     hdr = json.dumps({"format":"zfleet-DL","t0":time.time(),"build":sha,
+                      "siblings":sibling_state(),
                       "zz":ZZ,"rows":[r[0] for r in rows],"lanescript":LANE,
                       **binary_identity(),
                       "row_bins": row_bins(rows),
