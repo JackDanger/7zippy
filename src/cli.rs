@@ -958,6 +958,37 @@ fn read_archive(archive: &Path, password: Option<&str>) -> Result<Archive, Strin
 
 /// Map a stored archive name to a filesystem path under `out_dir`, refusing
 /// absolute paths and `..` components (path traversal).
+/// The K1 alias law (7zz 23/25 row-for-row) for a whole-name-empty member:
+/// the archive's own basename with its final extension stripped in full
+/// (`x.zip` → `x`, `data.tar.7z` → `data.tar`), the extensionless basis
+/// gains `~` (`noext` → `noext~`), and an empty or all-dot stem arrives at
+/// the reference's empty-root placeholder `_` (the `.`/`./` basis; the
+/// `..7z` escape covered — a dot stem never leaves out_dir).
+fn member_alias(archive: Option<&Path>) -> String {
+    let base = archive
+        .and_then(|a| a.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = std::path::Path::new(&base)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| base.clone());
+    if stem.is_empty() || stem.chars().all(|c| c == '.') {
+        "_".to_string()
+    } else if std::path::Path::new(&base).extension().is_none() {
+        format!("{stem}~")
+    } else {
+        stem
+    }
+}
+
+/// The dot-only members (`.` / `./`) alias to the reference's `_`
+/// placeholder at the root (measured row-for-row: the dot-named member of
+/// any archive lands `OUT/_`).
+fn is_dot_only_member(stored: &str) -> bool {
+    stored == "." || stored == "./"
+}
+
 fn safe_output_path(
     out_dir: &Path,
     stored: &str,
@@ -969,8 +1000,25 @@ fn safe_output_path(
         return None;
     }
     let mut out = out_dir.to_path_buf();
+    // The alias law runs BEFORE the flatten cut (L3: the `-f` face keeps
+    // the placeholder/alias law — 7zz's `e`/`f` faces land the same names
+    // the `x` face does, measured rc 0/`OUT/x`).
+    if stored.is_empty() {
+        out.push(member_alias(archive).as_str());
+        return Some(out);
+    }
+    if is_dot_only_member(stored) {
+        out.push("_");
+        return Some(out);
+    }
+    let last = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    let zero_base = last.is_empty() || last == ".";
     if flatten {
-        out.push(rel.file_name()?);
+        if zero_base {
+            out.push("_");
+        } else {
+            out.push(last);
+        }
         return Some(out);
     }
     let mut mapped = 0usize;
@@ -984,36 +1032,16 @@ fn safe_output_path(
             _ => return None, // ParentDir / RootDir / Prefix — refuse
         }
     }
-    // The K4 zero-name law (7zz 23/25 row-for-row): a member whose final
-    // segment is empty or "." (`d/`, `d/.`, `./`) keeps its leading path,
-    // and its payload lands on the reference's `_` placeholder inside
-    // that directory — never on the directory itself, whose pre-write
-    // cleanup would wipe everything the user's extract had already
-    // written. The whole-name-empty member keeps the B1 `s`-alias rout'
-    // (K1's archive-basename alias rides its own slate).
-    let last = stored.rsplit(['/', '\\']).next().unwrap_or_default();
-    let zero_base = last.is_empty() || last == "." || stored.is_empty();
+    if mapped == 0 && is_dot_only_member(stored) {
+        out.push("_");
+        return Some(out);
+    }
+    // The K4 zero-basename law: a member whose final segment is empty kept
+    // its leading path and rides the `_` placeholder inside that
+    // directory (measured: `d/`, `d/.` → `OUT/d/_`), never on the
+    // directory itself.
     if zero_base && mapped > 0 {
         out.push("_");
-    } else if mapped == 0 {
-        // K1+K2 (7zz 23/25 row-for-row): the whole-name-empty member rides
-        // the archive's own basename — `precious_backup.7z` →
-        // `precious_backup` (the last `.7z` stripped), the extensionless
-        // `noext` → `noext~`, and the `.`/`./`/dot-`.7z` basis arrives at
-        // the reference's empty-root placeholder `_` — never a fixed
-        // name, and never out_dir itself.
-        let base = archive
-            .and_then(|a| a.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let lower = base.to_lowercase();
-        if base.is_empty() {
-            out.push("_");
-        } else if lower.ends_with(".7z") && base.len() >= 3 {
-            out.push(&base[..base.len() - 3]);
-        } else {
-            out.push(format!("{base}~").as_str());
-        }
     }
     Some(out)
 }
@@ -1086,7 +1114,7 @@ fn cmd_extract(
         let dest = safe_output_path(out_dir, &name, flat, Some(archive))
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
 
-        if name.is_empty() && dest.is_file() {
+        if (name.is_empty() || is_dot_only_member(&name)) && dest.is_file() {
             return Err(format!(
                 "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
                 dest.display()
@@ -1133,13 +1161,19 @@ fn cmd_extract(
             let dest = safe_output_path(out_dir, &f.name, flat, Some(archive))
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
 
-            if f.name.is_empty() && dest.is_file() {
+            if (f.name.is_empty() || is_dot_only_member(&f.name)) && dest.is_file() {
                 return Err(format!(
                 "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
                 dest.display()
             ));
             }
             if f.is_dir {
+                if dest.is_file() {
+                    return Err(format!(
+                        "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+                        dest.display()
+                    ));
+                }
                 std::fs::create_dir_all(&dest)
                     .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
                 println!("  + {} -> {}/ (dir)", f.name, dest.display());
@@ -1223,12 +1257,16 @@ fn cmd_extract(
         // pre-extraction guard; this collect pass sees that route's own
         // pre-created file and must not re-fire.
         if files[i].is_dir {
-            // 7zz overwrite parity: a stored path clash where a file already
-            // sits at `dest` (from an archive's own dir entry or a previous
-            // member) is resolved by replacing it with the directory.
+            // L1 (7zz 23/25 row-for-row): a directory entry NEVER deletes a
+            // user file at its own destination — their canned face =
+            // `ERROR: Cannot create folder : <dest>` (rc 2 at their
+            // convention). Ours refuses at the standing rc-1 convention;
+            // the user file stays byte-exact.
             if dest.is_file() {
-                std::fs::remove_file(&dest)
-                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+                return Err(format!(
+                    "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+                    dest.display()
+                ));
             }
             std::fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
@@ -1360,7 +1398,9 @@ fn extract_file_targets(
         // silently, and never deleted (their non-interactive face = the
         // replace prompt at rc 255; their `-y` auto-yes is out of ours'
         // flag set).
-        if stored.is_empty() && std::path::Path::new(&dest).is_file() {
+        if (stored.is_empty() || is_dot_only_member(stored))
+            && std::path::Path::new(&dest).is_file()
+        {
             return Err(SevenZippyError::invalid_argument(format!(
                 "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
                 dest.display()
@@ -1447,7 +1487,17 @@ fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             .and_then(|s| ms.and_then(|m| m.unpack_stream_crcs.get(s).copied().flatten()))
             .map(|c| format!("{c:08x}"))
             .unwrap_or_else(|| "-".into());
-        println!("{:>13}  {:>8}  {}", size, crc, f.name);
+        // The zero-name members print under the K1 alias (7zz's `l`
+        // shows the archive basename: `c_one` for c_one.7z; the dot rows
+        // alias `_`).
+        let shown = if f.name.is_empty() {
+            member_alias(Some(archive))
+        } else if is_dot_only_member(&f.name) {
+            "_".into()
+        } else {
+            f.name.clone()
+        };
+        println!("{:>13}  {:>8}  {}", size, crc, shown);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -3281,6 +3331,165 @@ mod tests {
     /// The fix: the zero-name members take the `s` alias in
     /// `safe_output_path`, and every pre-write cleanup site rides
     /// `remove_stale_member_dir`, which refuses out_dir itself.
+    #[test]
+    // ── Round-29: the L classes — the dir-safety law at every face ───────
+    //
+    // L1: a directory entry NEVER deletes a same-named user file (7zz's
+    //   canned `ERROR: Cannot create folder : <dest>` refusal, rc 2);
+    // L2: a `.`/`./` member aliases `OUT/_` (measured row-for-row) and a
+    //   live file at the alias refuses per the 7zz replace-prompt rule;
+    // L3: the flattened `e`/`-mf` faces keep the same law (the alias law
+    //   runs before the flatten cut);
+    // the K1 strip-ext closes: `x.zip` → `OUT/x` (the full last-extension
+    //   strip), `x..7z` → `OUT/x.` (the dot-stem kept inside out_dir — the
+    //   `..` escape never leaves out_dir).
+    fn l_classes_dir_safety_and_aliases() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let load = |name: &str| {
+            std::fs::read(fixture_dir.join(name)).expect("the round-29 fixture is committed")
+        };
+
+        // L1: the directory entry over a same-named user file refuses.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dir.7z");
+        std::fs::write(&archive, load("r29_l_dir_entry.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("d"), b"USER\n").unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("L1: the dir entry must refuse, got {c:?}"),
+            Err(text) => assert!(
+                text.contains("Cannot create folder"),
+                "L1: the canned wording: {text}"
+            ),
+        }
+        assert_eq!(
+            std::fs::read(out.join("d")).unwrap(),
+            b"USER\n",
+            "L1: the user file intact"
+        );
+
+        // L2 (a): the `.` member aliases `OUT/_` (7zz row-for-row).
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dotmem.7z");
+        std::fs::write(&archive, load("r29_l_dotmem.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "L2: the dot member aliases `OUT/_`"
+        );
+        assert_eq!(
+            std::fs::read(out.join("_")).expect("the `_` alias lands"),
+            b"hi"
+        );
+
+        // L2 (b): a live file at the alias refuses; bytes stay.
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dotmem.7z");
+        std::fs::write(&archive, load("r29_l_dotmem.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("_"), b"BASEFILE\n").unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("L2: the live file at the alias must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("Cannot replace") && text.contains("a file already exists"),
+                "L2: the replace-prompt refusal: {text}"
+            ),
+        }
+        assert_eq!(
+            std::fs::read(out.join("_")).unwrap(),
+            b"BASEFILE\n",
+            "L2: the live file byte-exact"
+        );
+
+        // L3: the flattened face keeps the law (the `.` member at `_`).
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("dots.7z");
+        std::fs::write(&archive, load("r29_l_dotslash.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: true,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "L3: the flattened dot member lands"
+        );
+        assert!(
+            out.join("_").is_file(),
+            "L3: the `_` placeholder under the flatten"
+        );
+
+        // K1 strip-ext: `x.zip` → `OUT/x` (the full last-extension strip);
+        // `x..7z` → `OUT/x.` (the dot-stem; the `..` never leaves out_dir).
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("x.zip");
+        std::fs::write(&archive, load("r29_k1_xzip.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(out.join("x")).expect("the `x` alias"), b"hi");
+
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("x..7z");
+        std::fs::write(&archive, load("r29_k1_xdotdot.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "the dot-stem face lands rc 0, not an escape"
+        );
+        assert_eq!(
+            std::fs::read(out.join("x.")).expect("`x.` kept in out_dir"),
+            b"hi"
+        );
+    }
+
     #[test]
     fn b1_empty_member_name_keeps_out_dir() {
         let bytes = std::fs::read(
