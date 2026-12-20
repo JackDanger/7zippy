@@ -150,6 +150,43 @@ fn take_value(
     }
 }
 
+/// The bare `-p` add-path prompt (7zz's law: their `-p` alone asks and
+/// re-asks, refusing on an empty or a non-interactive stdin). Ours reads
+/// the confirmation lines plainly (no termios echo suppression) and
+/// refuses the empty-password route outright — the regression class the
+/// bare-`-p`'s row uncovered (ours wrote an empty-password AES archive
+/// at rc 0 where 7zz prompts).
+fn prompt_for_password() -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(
+            "a bare -p prompts for a password (7zz asks interactively); ours needs an interactive terminal - attach the value (-p<password>)".to_string(),
+        );
+    }
+    let mut first = String::new();
+    let mut second = String::new();
+    for (prompt, store) in [
+        (
+            "Enter password (will not be echoed, but visible here): ",
+            &mut first,
+        ),
+        ("Reenter password: ", &mut second),
+    ] {
+        eprint!("{prompt}");
+        std::io::stderr().flush().map_err(|e| e.to_string())?;
+        stdin.lock().read_line(store).map_err(|e| e.to_string())?;
+        let line = store.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            return Err("password entries cannot be empty".to_string());
+        }
+    }
+    if first.trim_end_matches(['\r', '\n']) != second.trim_end_matches(['\r', '\n']) {
+        return Err("the password entries do not match".to_string());
+    }
+    Ok(first.trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// Parse CLI arguments into a [`Command`].
 fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String> {
     let mut it: std::vec::IntoIter<String> = args.into_iter().collect::<Vec<_>>().into_iter();
@@ -384,7 +421,21 @@ fn cmd_add(
     // 7zz writes at `-mx<5 -p…`). The inner coder's dict rides `-mlzma2[:<dict>]`;
     // the chain pairs don't take `-p` yet (their encrypt stage is the
     // aes-over-chain shape, decode-only here).
-    let aes_password: Option<&str> = password;
+    //
+    // The bare `-p` face (round-27 N2, 7zz's own add-path law): `-p` with no
+    // attached value prompts interactively (their `-p` alone asks, then
+    // re-asks; an empty stdin heads to their rc-2 refusal with no archive).
+    // Ours: prompt on a terminal with a confirmed read, refuse when stdin is
+    // not a terminal — an empty password never reaches the archive as if it
+    // were the real one.
+    let aes_password: Option<&str> = match password {
+        None => None,
+        Some("") => {
+            let prompted = prompt_for_password()?;
+            Some(Box::leak(prompted.into_boxed_str()) as &str)
+        }
+        Some(p) => Some(p),
+    };
     if aes_password.is_some() && (m0.is_some() || m1.is_some()) {
         return Err("-p expects the bare LZMA2 route (drop the -m0/-m1 pair)".to_string());
     }
@@ -2896,6 +2947,96 @@ mod tests {
         // decoding our archive through our pipeline must reproduce the bytes
         let out = parsed.reader().extract(0).unwrap();
         assert_eq!(out, vec![7u8; 4096]);
+    }
+
+    /// ── Round-27 N2: the #198 echo — `a` with a bare `-p` cannot write
+    ///    an empty-password AES archive any more ─────────────────────────
+    ///
+    /// 7zz's add-path law: their bare `-p` prompts interactively and
+    /// re-asks; an empty stdin heads to their rc-2 refusal. Our #198 made
+    /// the bare `-p` the empty password, which on `a` kept rc=0 and wrote
+    /// an EMPTY-password AES archive (the x-empty roundtrip landed the
+    /// members with no password at all) — a silent accept where 7zz asks.
+    /// Ours now prompts on a terminal, refuses on a non-interactive stdin
+    /// (the rc-parity convention), and only an attached `-p<value>` writes
+    /// the AES route.
+    #[test]
+    fn n2_bare_p_on_add_refuses_empty_password_archive() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"the quick brown fox jumps over the lazy dog\n").unwrap();
+        let src2 = dir.path().join("b.bin");
+        std::fs::write(&src2, vec![5u8; 1200]).unwrap();
+        let archive = dir.path().join("out.7z");
+
+        // the bare `-p` face: the empty-stdin route refuses (7zz prompts
+        // and errors on EOF)
+        let bare = exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src.clone(), src2.clone()],
+            method: "lzma2:1m".to_string(),
+            m0: None,
+            m1: None,
+            password: Some(String::new()),
+        });
+        match bare {
+            Err(text) => assert!(
+                text.contains("prompts for a password"),
+                "the bare -p refusal names its law: {text}"
+            ),
+            Ok(code) => panic!("the bare -p add must refuse: {code:?}"),
+        }
+        assert!(
+            !archive.exists(),
+            "no archive was written on the bare -p refusal"
+        );
+
+        // the attached `-ppw3` face: the real password route still lands
+        let attached = exec_cmd(Command::Add {
+            archive: archive.clone(),
+            files: vec![src.clone(), src2.clone()],
+            method: "lzma2:1m".to_string(),
+            m0: None,
+            m1: None,
+            password: Some("pw3-2026".to_string()),
+        })
+        .unwrap();
+        assert_eq!(attached, ExitCode::SUCCESS);
+        let bytes = std::fs::read(&archive).unwrap();
+        let parsed = Archive::parse(&bytes).unwrap();
+        assert!(
+            parsed
+                .header()
+                .main_streams
+                .as_ref()
+                .unwrap()
+                .folders
+                .iter()
+                .any(|f| f
+                    .coders
+                    .iter()
+                    .any(|c| c.method_id == MethodId::aes_sha256())),
+            "the attached -p writes the AES route"
+        );
+        // and the empty-password face CANNOT open it (the archive's real
+        // password is not the empty string!)
+        let empty_try = exec_cmd(Command::Test {
+            archive: archive.clone(),
+            password: Some(String::new()),
+        });
+        assert!(
+            !matches!(empty_try, Ok(ExitCode::SUCCESS)),
+            "the empty password must not open the attached-pw archive: {empty_try:?}"
+        );
+        // the real password roundtrips
+        assert_eq!(
+            exec_cmd(Command::Test {
+                archive: archive.clone(),
+                password: Some("pw3-2026".to_string()),
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
     }
 
     fn r26_count_files(dir: &std::path::Path) -> usize {
