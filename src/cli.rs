@@ -968,14 +968,40 @@ fn safe_output_path(out_dir: &Path, stored: &str, flatten: bool) -> Option<PathB
         out.push(rel.file_name()?);
         return Some(out);
     }
+    let mut mapped = false;
     for comp in rel.components() {
         match comp {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => {
+                out.push(p);
+                mapped = true;
+            }
             Component::CurDir => {}
             _ => return None, // ParentDir / RootDir / Prefix — refuse
         }
     }
+    if !mapped {
+        // The pass-25 B1 law (7zz 23/25 row-for-row): an empty (or all-dot)
+        // member name lands on the reference's own `s` alias — a member
+        // never maps onto out_dir itself, where the pre-write cleanup used
+        // to rmtree the extraction root at rc 0.
+        out.push("s");
+    }
     Some(out)
+}
+
+/// The pass-25 B1 belt: the per-member pre-write cleanup never removes the
+/// extraction root itself (an empty-name member used to map there and
+/// `remove_dir_all` deleted the whole out dir with everything in it).
+fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), std::io::Error> {
+    if !dest.is_dir() {
+        return Ok(());
+    }
+    if dest == out_dir {
+        return Err(std::io::Error::other(
+            "a member owns this returned path; the extract would clobber its own out_dir",
+        ));
+    }
+    std::fs::remove_dir_all(dest)
 }
 
 fn write_extracted_file(dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -1156,10 +1182,8 @@ fn cmd_extract(
         if files[i].is_empty || files[i].is_anti {
             // No packed data: write the zero-byte file the collect route
             // handed over (directory children and anti entries alike).
-            if dest.is_dir() {
-                std::fs::remove_dir_all(&dest)
-                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            }
+            remove_stale_member_dir(&dest, out_dir)
+                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
             write_extracted_file(&dest, b"")?;
             println!("  + {stored} -> {}", dest.display());
             written += 1;
@@ -1177,10 +1201,8 @@ fn cmd_extract(
             // bytes stay 7zz-internal).
             match a.reader().extract_delivered(i).0 {
                 Ok(bytes) => {
-                    if dest.is_dir() {
-                        std::fs::remove_dir_all(&dest)
-                            .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-                    }
+                    remove_stale_member_dir(&dest, out_dir)
+                        .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
                     write_extracted_file(&dest, &bytes)?;
                     println!("  + {stored} -> {}", dest.display());
                     written += 1;
@@ -1195,10 +1217,8 @@ fn cmd_extract(
         }
         if let Some(pairs) = &pairs {
             // Fallback route: pairs carries content for every entry.
-            if dest.is_dir() {
-                std::fs::remove_dir_all(&dest)
-                    .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            }
+            remove_stale_member_dir(&dest, out_dir)
+                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
             write_extracted_file(&dest, &pairs[i].1)?;
         }
         if decode_err.is_none() {
@@ -1284,10 +1304,9 @@ fn extract_file_targets(
             std::fs::create_dir_all(parent).map_err(SevenZippyError::Io)?;
         }
         // File over directory: replace the real dir with the file's tree
-        // slot (7zz overwrites the earlier entry in the same way).
-        if dest.is_dir() {
-            std::fs::remove_dir_all(&dest).map_err(SevenZippyError::Io)?;
-        }
+        // slot (7zz overwrites the earlier entry in the same way). The
+        // pre-write cleanup rides the pass-25 belt: never out_dir itself.
+        remove_stale_member_dir(&dest, out_dir).map_err(SevenZippyError::Io)?;
         // No File::create here: destinations open lazily at their first
         // write through the shared fd pool (cap 64) — a 2000-member
         // extract used to hold 2004 open descriptors and die at
@@ -2947,6 +2966,62 @@ mod tests {
         // decoding our archive through our pipeline must reproduce the bytes
         let out = parsed.reader().extract(0).unwrap();
         assert_eq!(out, vec![7u8; 4096]);
+    }
+
+    /// ── Round-27 B1: the empty-member-name data-loss class closes ─────
+    ///
+    /// `printf hi | 7zz a -si s.7z` writes a normal archive whose only
+    /// member carries an EMPTY stored name. Pre-fix, `x -oOUT` mapped that
+    /// member onto `out_dir` itself, the per-member pre-write
+    /// `remove_dir_all` deleted the whole extraction directory (and
+    /// everything already in it) at rc 0, and the member's bytes landed in
+    /// a FILE named OUT. 7zz 23.01 and 25.01 row-for-row: rc 0, the member
+    /// lands at `OUT/s`, and anything else inside OUT stays untouched.
+    /// The fix: the zero-name members take the `s` alias in
+    /// `safe_output_path`, and every pre-write cleanup site rides
+    /// `remove_stale_member_dir`, which refuses out_dir itself.
+    #[test]
+    fn b1_empty_member_name_keeps_out_dir() {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r27_empty_member_name.7z"),
+        )
+        .expect("the empty-name craft fixture is committed");
+        assert_eq!(bytes.len(), 96, "the craft geometry is pinned");
+
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("s.7z");
+        std::fs::write(&archive, &bytes).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("precious.txt"), b"precious\n").unwrap();
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub/p2"), b"p2\n").unwrap();
+
+        let code = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the empty-name extract lands rc 0");
+
+        // the mapped alias: the member's own two bytes at OUT/s
+        let member = std::fs::read(out.join("s")).expect("the member lands at OUT/s");
+        assert_eq!(member, b"hi", "the member's payload rides the s alias");
+        // the extraction root survives as a directory, with everything that
+        // was already there
+        assert!(out.is_dir(), "OUT stays a directory");
+        assert_eq!(
+            std::fs::read(out.join("precious.txt")).expect("precious.txt intact"),
+            b"precious\n"
+        );
+        assert_eq!(
+            std::fs::read(out.join("sub/p2")).expect("sub/p2 intact"),
+            b"p2\n"
+        );
     }
 
     /// ── Round-27 N2: the #198 echo — `a` with a bare `-p` cannot write
