@@ -191,7 +191,14 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
             match flag {
                 'm' => method = take_value("m", inline, &mut it)?,
                 'o' => out_dir = Some(PathBuf::from(take_value("o", inline, &mut it)?)),
-                'p' => password = Some(take_value("p", inline, &mut it)?),
+                'p' => {
+                    // The bare `-p` face (round-26 N1, 7zz's own CLI law):
+                    // `-p` with no attached value is the EMPTY password
+                    // (their `-y -p -oDIR` row keeps `-oDIR` for itself) —
+                    // a split `-p pw` form treats `pw` as an argument,
+                    // exactly like 7zz does.
+                    password = Some(inline.unwrap_or_default().to_owned())
+                }
                 'f' => {
                     member = Some(
                         take_value("f", inline, &mut it)?
@@ -1529,6 +1536,70 @@ mod tests {
         archive
     }
 
+    #[test]
+    fn n1_bare_p_keeps_itself_and_its_neighbors() {
+        let it: Vec<String> = vec!["x".into(), "-p".into(), "-oDIR".into(), "arc.7z".into()];
+        let cmd = parse_args(it).expect("the reviewer's row parses");
+        match cmd {
+            Command::Extract {
+                archive, out_dir, ..
+            } => {
+                assert_eq!(
+                    archive,
+                    PathBuf::from("arc.7z"),
+                    "the archive stays the archive"
+                );
+                assert_eq!(
+                    out_dir,
+                    PathBuf::from("DIR"),
+                    "-oDIR belongs to the extract, not to the bare -p"
+                );
+            }
+            _ => panic!("the row must parse as an extract"),
+        }
+        // the attached face keeps working
+        let cmd = parse_args(vec!["x".to_string(), "-ppw".to_string(), "arc".to_string()])
+            .expect("the attached -pw face parses");
+        assert!(
+            matches!(cmd, Command::Extract { password: Some(ref p), .. } if p == "pw"),
+            "the attached -ppw keeps its value"
+        );
+        // a split `-p pw` treats `pw` as an argument (the empty password, 7zz's law)
+        let cmd = parse_args(vec!["x".to_string(), "-p".to_string(), "pw".to_string()])
+            .expect("the split -p face parses like 7zz");
+        match cmd {
+            Command::Extract {
+                archive, password, ..
+            } => {
+                assert_eq!(
+                    archive,
+                    PathBuf::from("pw"),
+                    "the split value becomes the archive argument"
+                );
+                assert_eq!(
+                    password,
+                    Some(String::new()),
+                    "the bare -p = the empty password"
+                );
+            }
+            _ => panic!("the split -p row must parse as an extract"),
+        }
+        // the split -o DIR form keeps the older permissive consume
+        let cmd = parse_args(vec![
+            "x".to_string(),
+            "-o".to_string(),
+            "DIR2".to_string(),
+            "arc.7z".to_string(),
+        ])
+        .expect("the split -o face still consumes");
+        assert!(
+            matches!(cmd, Command::Extract { ref out_dir, .. } if out_dir == &PathBuf::from("DIR2")),
+            "the split -o DIR form keeps the older permissive face"
+        );
+    }
+
+    /// ── The AES `-p` route: the password lands an AES coder on the
+    ///    written folder (the add shape's own gate).
     #[test]
     fn add_password_uses_aes_route() {
         let dir = TempDir::new().unwrap();
