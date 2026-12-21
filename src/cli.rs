@@ -1657,6 +1657,30 @@ fn cmd_extract(
     // at one file descriptor — those keep the collect route (decode all,
     // then write all) with identical semantics, just its old memory shape.
     let files = &a.header().files;
+    // Round-34 M1-P-4 (the dir-entry APPLY ORDER, 7zz's measured law):
+    // their walk fchmods EVERY dir entry in entry order BEFORE any member
+    // write descends into them (the m755 strace on the PRE=000 face:
+    // five fchmodat calls in entry order, the first file openat after
+    // the last one). Ours' streamed route pre-created the member files
+    // first and applied dir modes only in the post-extract loop, so a
+    // pre-existing unsearchable dir (mode 000, the round-33 C2 class)
+    // failed the member opens (EACCES) before any chmod could reopen
+    // them. The pre-pass rides the formula over PRE-EXISTING REAL-DIR
+    // dests only, in entry order: missing dirs stay for the write pass's
+    // create+apply (the fresh faces), and symlink/file dests stay
+    // untouched here so the dir-entry law's own refusal faces ride their
+    // standing post-loop positions unchanged.
+    for f in files.iter().filter(|f| f.is_dir) {
+        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
+            continue;
+        };
+        if std::fs::symlink_metadata(&dest)
+            .map(|md| md.is_dir())
+            .unwrap_or(false)
+        {
+            let _ = apply_dir_entry_mode(&dest, f.attributes, extract_umask());
+        }
+    }
     let targets = extract_file_targets(&a, out_dir, flat, archive).map_err(|e| e.to_string())?;
     // The decode outcome rides with the run so the entry loop below still
     // materializes directors + empty-stream entries on failing archives
@@ -2495,6 +2519,153 @@ mod tests {
                 !victim.join("x").exists(),
                 "M1-P-3: nothing lands at the outside dir"
             );
+        }
+
+        // ── Round-34 M1-P-4 (C2, the dir-entry APPLY ORDER): the
+        // PRE=000-unsearchable pre-existing dirs re-applied BEFORE the
+        // member writes descend into them. 7zz 23/25 measured row-for-row
+        // (the m755 PRE=000 strace: every dir-entry fchmodat in entry
+        // order first, the first member openat after the last one; the
+        // run lands rc 0 with everything inside): ours pre-fix failed
+        // the member opens with EACCES (rc 1, the wording lying
+        // 'invalid header: extract write: Permission denied') and lost
+        // the run. The pre-pass over PRE-EXISTING REAL dirs rides
+        // apply_dir_entry_mode in entry order before the targets build.
+        // The faces here in the ambient umask (the formula's own law):
+        // f1 (OUT/e 000, holds e/f), f2 (OUT/a 000, the ancestor of
+        // a/b/c/g), the nested keep (the fresh a/b/c chain inside a
+        // re-applied OUT/a), and f3 (OUT/d 000 alone). The EPERM
+        // boundary — a dir whose chmod cannot succeed — is not
+        // measurable on this box (no privilege drop available); the
+        // honest-wording half is fixed in code: the writer path's
+        // 'invalid header: extract write' wraps the read route carried
+        // are real IO errors now, so a chmod-refused face reads
+        // 'IO error: ... (os error …)' and never 'invalid header'.
+        let m755 = load("r34_m755.7z");
+        let m000 = load("r34_m000.7z");
+        // the round-33 formula, evaluated against the ambient umask —
+        // every landed dir comparison below is umask-exact
+        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        #[cfg(unix)]
+        let mode = |p: &Path| -> u32 {
+            std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
+        };
+
+        // f1: OUT/e pre-existing 000 (holds e/f after the extract)
+        {
+            #[cfg(unix)]
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("m755.7z");
+                std::fs::write(&archive, &m755).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(out.join("e")).unwrap();
+                std::fs::set_permissions(
+                    out.join("e"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o000),
+                )
+                .unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive,
+                    out_dir: out.clone(),
+                    flat: false,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS, "C2 f1: the 000 OUT/e face");
+                assert_eq!(
+                    mode(&out.join("e")),
+                    expected(0o755),
+                    "C2 f1: e re-applied by the formula"
+                );
+                assert_eq!(
+                    std::fs::read(out.join("e/f")).unwrap(),
+                    b"FFFF\n",
+                    "C2 f1: the member lands through the re-applied dir"
+                );
+                assert_eq!(
+                    mode(&out.join("a")),
+                    expected(0o755),
+                    "C2 f1: the fresh dirs carry the formula"
+                );
+            }
+        }
+
+        // f2: OUT/a pre-existing 000 as the ANCESTOR of a/b/c/g —
+        // 7zz lands everything rc 0; ours pre-fix failed rc 1
+        // ('IO error: Permission denied') with nothing landed.
+        {
+            #[cfg(unix)]
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("m755.7z");
+                std::fs::write(&archive, &m755).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(out.join("a")).unwrap();
+                std::fs::set_permissions(
+                    out.join("a"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o000),
+                )
+                .unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive,
+                    out_dir: out.clone(),
+                    flat: false,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS, "C2 f2: the 000 ancestor face");
+                assert_eq!(mode(&out.join("a")), expected(0o755));
+                assert_eq!(
+                    std::fs::read(out.join("a/b/c/g")).unwrap(),
+                    b"CCCC\n",
+                    "C2 f2: the nested member lands through the ancestor"
+                );
+            }
+        }
+
+        // f3 + the nested face: the m000 craft over the all-000 pre-out
+        // (every archived dir at mode 0 → the formula (0|0700) = 0700
+        // re-applied everywhere, both files land rc 0; the fresh a/b/c
+        // chain rides the same formula through an unsearchable OUT/a)
+        {
+            #[cfg(unix)]
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("m000.7z");
+                std::fs::write(&archive, &m000).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(out.join("a/b/c")).unwrap();
+                std::fs::create_dir_all(out.join("d")).unwrap();
+                std::fs::create_dir_all(out.join("e")).unwrap();
+                for p in ["a/b/c", "a/b", "a", "d", "e"] {
+                    std::fs::set_permissions(
+                        out.join(p),
+                        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+                    )
+                    .unwrap();
+                }
+                let code = exec_cmd(Command::Extract {
+                    archive,
+                    out_dir: out.clone(),
+                    flat: false,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS, "C2 f3: the all-000 m000 face");
+                for p in ["a", "a/b", "a/b/c", "d", "e"] {
+                    assert_eq!(
+                        mode(&out.join(p)),
+                        expected(0o700),
+                        "C2 f3: {p} re-applied to the m000 formula"
+                    );
+                }
+                assert_eq!(std::fs::read(out.join("e/f")).unwrap(), b"FFFF\n");
+                assert_eq!(std::fs::read(out.join("a/b/c/g")).unwrap(), b"CCCC\n");
+            }
         }
     }
 

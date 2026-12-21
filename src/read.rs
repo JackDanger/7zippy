@@ -2021,9 +2021,7 @@ fn stream_span_pread(
 ) -> SevenZippyResult<()> {
     const SCRATCH: usize = 1 << 20;
     if len == 0 {
-        return target
-            .write_at(0, &[])
-            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")));
+        return target.write_at(0, &[]).map_err(SevenZippyError::Io);
     }
     let mut scratch = vec![0u8; SCRATCH];
     let mut pos = 0u64;
@@ -2036,7 +2034,7 @@ fn stream_span_pread(
         }
         target
             .write_at(pos, &scratch[..n])
-            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
+            .map_err(SevenZippyError::Io)?;
         pos += n as u64;
     }
     Ok(())
@@ -2068,7 +2066,7 @@ fn fan_spans(
         let slice = &data[(start - span_start) as usize..(end - span_start) as usize];
         target
             .write_at(start - offset, slice)
-            .map_err(|e| SevenZippyError::invalid_header(format!("extract write: {e}")))?;
+            .map_err(SevenZippyError::Io)?;
     }
     Ok(())
 }
