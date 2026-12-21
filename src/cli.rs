@@ -1232,6 +1232,25 @@ fn is_dot_only_member(stored: &str) -> bool {
     stored == "." || stored == "./"
 }
 
+/// Round-41 M1-P-16: the aliased/placeholder anti-DIR resolution. A
+/// BLANK-name anti dir (the archive-basename alias) or an anti dir whose
+/// name maps to the `_` placeholder (`.`, `./`, `d/.`, `d/`) applies
+/// NOTHING on any route — 7zz keeps the alias/placeholder node there
+/// (the measured al5/zz, D1-D4 and NS1/NS2 faces, both builds, x/e/-f).
+/// The anti-FILE kind keeps its measured alias-delete law at the alias
+/// (the `.` seeded `_=OLD` row deletes, matching). Only the anti-DIR
+/// kind + these name shapes resolve to "no delete".
+fn alias_placeholder_anti_dir(name: &str, is_dir: bool) -> bool {
+    if !is_dir {
+        return false; // the anti-FILE kind keeps the alias-delete law
+    }
+    if name.is_empty() {
+        return true; // the archive-basename alias (the al5/zz faces)
+    }
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    name == "." || name == "./" || last.is_empty() || last == "."
+}
+
 fn safe_output_path(
     out_dir: &Path,
     stored: &str,
@@ -1758,6 +1777,23 @@ fn cmd_extract(
             ));
         }
         let name = a.header().files[idx].name.clone();
+        // The no-streams boundary (all -f member routes; no bytes are lost
+        // either way): the probe keeps its standing face where 7zz
+        // deletes — the library's own refusal wording stays.
+        if a.header().main_streams.is_none() {
+            return Err("invalid header: archive has no main-streams info".to_string());
+        }
+        // Round-41 M1-P-16 (R40-B1 + the R40-B3'-byte-loss note): the
+        // aliased/placeholder anti-DIR faces skip (the measured al5/zz
+        // `-f 7` face: 7zz keeps the alias dir, ours deleted it), and a
+        // DIRECTORY entry probes through the L1 law — the pre-fix shape
+        // wrote a 0-byte file OVER the user's seeded file at rc 0
+        // (`- -> OUT/zz`, the OLDP truncation): the probe face now
+        // refuses the dir-entry landing on a user file and realizes the
+        // dir like the entry loop does on a clear path.
+        if alias_placeholder_anti_dir(&name, a.header().files[idx].is_dir) {
+            return Ok(ExitCode::SUCCESS); // applies nothing (7zz keeps the node, rc 0)
+        }
         // Round-40 M1-P-15 (R38-B4, the -f fold): an ANTI member under
         // `-f IDX` realizes the measured DELETE law, not a write — the
         // pre-fix shape created a 0-byte file or truncated the user's row,
@@ -1767,12 +1803,6 @@ fn cmd_extract(
         // rules the entry-loop anti branch runs (the escape law ahead,
         // the dir-kind-aware realize).
         if a.header().files[idx].is_anti {
-            if a.header().main_streams.is_none() {
-                // the recorded boundary (no bytes are lost either way):
-                // the no-streams probe keeps its standing face where 7zz
-                // deletes — the library's own refusal wording stays.
-                return Err("invalid header: archive has no main-streams info".to_string());
-            }
             let dest = safe_output_path(out_dir, &name, flat, Some(archive))
                 .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
             refuse_traversing_parent_links(out_dir, &dest)
@@ -1799,6 +1829,38 @@ fn cmd_extract(
                     return Ok(ExitCode::SUCCESS);
                 }
             }
+        }
+        // Round-41 M1-P-16: the -f DIRECTORY-entry face — the pre-fix shape
+        // wrote a 0-byte file OVER the user's seeded file at rc 0 behind a
+        // `+` line (the fd -f 0 face: `p=OLDP` truncated). The L1 law holds
+        // on the probe route: refuse on a user file (byte-exact), the
+        // symlink twin keeps its errno=17 intent face, and a clear path
+        // realizes the dir like the entry loop does.
+        if a.header().files[idx].is_dir {
+            let dest = safe_output_path(out_dir, &name, flat, Some(archive))
+                .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
+            refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
+            if dest.is_file() {
+                return Err(format!(
+                    "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+                    dest.display()
+                ));
+            }
+            if dest
+                .symlink_metadata()
+                .map(|md| md.is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Cannot create folder : errno=17 : File exists : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
+                    dest.display()
+                ));
+            }
+            std::fs::create_dir_all(&dest)
+                .map_err(|e| format!("Cannot create folder : {} : {e}", dest.display()))?;
+            apply_dir_entry(&dest, a.header().files[idx].attributes, umask)?;
+            println!("  + {name} -> {}/ (dir) (member {idx})", dest.display());
+            return Ok(ExitCode::SUCCESS);
         }
         let (bytes, prefix) = match password {
             #[cfg(feature = "aes")]
@@ -1920,9 +1982,12 @@ fn cmd_extract(
                 // stays the run's own outcome here (no io_errors
                 // collection in this route; the non-empty-dir face is
                 // the measured silent keep above — no line, no failure).
-                // Round-40 M1-P-15 (R39-B1): a BLANK-name anti DIR applies
-                // nothing anywhere (the measured ns1/zz + ns2/k faces).
-                if f.name.is_empty() && f.is_dir {
+                // Round-40 M1-P-15 (R39-B1) / Round-41 M1-P-16 (R40-B2):
+                // a BLANK-NAME or a PLACEHOLDER (`.`, `./`, `d/.`, `d/` →
+                // the `_` mapping) anti DIR applies nothing on any route
+                // (the measured ns1/zz + ns2/k + D1-D4 faces — 7zz keeps
+                // the alias/placeholder node).
+                if alias_placeholder_anti_dir(&f.name, f.is_dir) {
                     n_created += 1;
                     continue;
                 }
@@ -2124,13 +2189,16 @@ fn cmd_extract(
             // streamed route reached this loop only after the whole
             // decode, where the anti unlinked a just-landed member's
             // file (the measured rc-0 byte loss behind a false `+`).
-            // Round-40 M1-P-15 (R39-B1): a BLANK-name anti DIR applies
-            // nothing anywhere — the zero-name alias is the archive's
-            // own landing path and 7zz keeps it (the measured al5/zz +
-            // al2/q rows: rc 0, no line, nothing removed, both builds,
-            // x and e); the delete law has no resolvable path here. The
-            // anti-FILE twin keeps its alias law (the al4 row).
-            if files[i].name.is_empty() && files[i].is_dir {
+            // Round-40 M1-P-15 (R39-B1) + Round-41 M1-P-16 (R40-B2): a
+            // BLANK-NAME or a PLACEHOLDER (`.`, `./`, `d/.`, `d/` → the
+            // `_` mapping) anti DIR applies nothing on any route — the
+            // zero-name alias is the archive's own landing path, the
+            // dot/placeholder names ride the `_` node, and 7zz keeps them
+            // (the measured al5/zz + al2/q + D1-D4 rows: rc 0, no line,
+            // nothing removed, both builds, x and e); the delete law has
+            // no resolvable path here. The anti-FILE twin keeps its alias
+            // law (the al4 row).
+            if alias_placeholder_anti_dir(&files[i].name, files[i].is_dir) {
                 written += 1;
                 continue;
             }
@@ -5522,6 +5590,183 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ── Round-41 M1-P-16: the aliased/placeholder anti-DIR law on every
+    // route + the -f dir-entry refusals.
+    //
+    // Both 7zz builds measured row-for-row (the D1/D5/NS1 crafts and the
+    // fd.7z stock diff, x/e/-f):
+    // (a) a BLANK-name anti dir (`-f IDX` lane, the al5/zz.7z `-f 7`
+    //     face) and a PLACEHOLDER anti dir (`.`, `./`, `x/.`, `x/` —
+    //     safe_output_path's `_` mapping) apply NOTHING on any route:
+    //     7zz keeps the user's empty alias dir (rc 0, no line; the
+    //     round-40 shapes deleted it with a false `- (removed)` line);
+    // (b) a NON-EMPTY placeholder dir keeps silently (the round-39 law,
+    //     verified on the `_/u` cell);
+    // (c) the anti-FILE kind at the placeholder keeps its measured
+    //     alias-delete law (the D5 `.` row: the seeded `_` file is
+    //     deleted, matching 7zz);
+    // (d) `-f IDX` on a DIRECTORY entry refuses on a user file (the L1
+    //     law on the probe route: the pre-fix shape wrote a 0-byte file
+    //     OVER `p=OLDP` at rc 0) and realizes the dir on a clear path
+    //     (7zz's own create face), the symlink twin keeping its errno=17
+    //     intent face.
+    #[test]
+    fn r41_alias_anti_faces() {
+        // D1 (the anti dir named `.` → the `_` placeholder), x and e: the
+        // user's `OUT/_` stays rc 0 on every route
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d1.7z");
+            std::fs::write(&archive, load_r37_fixture("r41_D1.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("_")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-16: the D1 face lands rc 0");
+            assert!(
+                out.join("_").is_dir(),
+                "M1-P-16: the user's placeholder dir is KEPT (the anti-dir applies nothing)"
+            );
+            // D1 -f 7: the probe face applies nothing on the placeholder
+            let out2 = dir.path().join("OUT2");
+            std::fs::create_dir_all(out2.join("_")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out2.clone(),
+                flat,
+                password: None,
+                member: Some(7),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-16: the D1 -f face rc 0");
+            assert!(
+                out2.join("_").is_dir(),
+                "M1-P-16: the placeholder dir survives the probe face"
+            );
+        }
+        // the no-streams `_` placeholder face rides the same law
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("ns1.7z");
+            std::fs::write(&archive, load_r37_fixture("r41_NS1.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("_")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(out.join("_").is_dir(), "M1-P-16: the NS1 placeholder kept");
+            assert!(out.join("k").is_dir(), "M1-P-16: the real dir entry lands");
+        }
+        // the blank-name anti dir under `-f` (al5/zz.7z -f 7: the alias
+        // zz.7z, OUT/zz seeded): zz kept rc 0
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("zz.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_hd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("zz")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(7),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join("zz").is_dir(),
+                "M1-P-16: the alias dir kept under -f"
+            );
+        }
+        // D5: the anti-FILE placeholder keeps the alias-DELETE law (the
+        // seeded `_` file is deleted, matching 7zz)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d5.7z");
+            std::fs::write(&archive, load_r37_fixture("r41_D5.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                !out.join("_").exists(),
+                "M1-P-16: the anti-FILE placeholder deletes (their measured law, unchanged)"
+            );
+        }
+        // fd -f 0: a DIRECTORY entry refuses on the user's file (the
+        // pre-fix truncation is gone) and realizes the dir on a clear path
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fd.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_fd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("p"), b"OLDP").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-16: the fd -f dir face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create folder")
+                            && text.contains("a file already exists"),
+                        "M1-P-16: the L1 wording on the probe route: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("p")).unwrap(),
+                b"OLDP",
+                "M1-P-16: the user's file stays byte-exact (no 0-byte truncation)"
+            );
+            let out2 = dir.path().join("OUT2");
+            std::fs::create_dir_all(&out2).unwrap();
+            let code2 = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap();
+            assert_eq!(
+                code2,
+                ExitCode::SUCCESS,
+                "M1-P-16: the clear-path face realizes the dir"
+            );
+            assert!(
+                out2.join("p").is_dir(),
+                "M1-P-16: the dir entry lands as a dir"
+            );
         }
     }
 
