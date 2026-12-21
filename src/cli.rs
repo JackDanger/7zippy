@@ -1656,6 +1656,7 @@ fn cmd_extract(
             n_created += 1;
         }
         println!("Extracted {n_created} empty/directory entr(y/ies).");
+        warn_if_trailing_bytes(archive);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1708,7 +1709,13 @@ fn cmd_extract(
             let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
         }
     }
-    let targets = extract_file_targets(&a, out_dir, flat, archive).map_err(|e| e.to_string())?;
+    // The keep-going law's per-member IO record (round-35 M1-P-6): the
+    // streamed route's per-member create/cleanup failures collect here
+    // instead of aborting; the laws (unsafe path, escape, replace/collision)
+    // keep aborting at their standing positions.
+    let mut io_errors: Vec<(usize, String)> = Vec::new();
+    let targets = extract_file_targets(&a, out_dir, flat, archive, &mut io_errors)
+        .map_err(|e| e.to_string())?;
     // The decode outcome rides with the run so the entry loop below still
     // materializes directors + empty-stream entries on failing archives
     // (the re-break #4's T9: 7zz's failing `x` leaves the directory and
@@ -1772,7 +1779,49 @@ fn cmd_extract(
                     dest.display()
                 ));
             }
-            apply_dir_entry(&dest, files[i].attributes, umask)?;
+            // The dir-entry symlink law (the r5 face): the dest itself is a
+            // symlink. INTENT refusal — the whole run refuses there (the
+            // round-35 item-2 boundary: only the IO class keeps going).
+            if dest
+                .symlink_metadata()
+                .map(|md| md.is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Cannot create folder : errno=17 : File exists : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
+                    dest.display()
+                ));
+            }
+            // The keep-going law (round-35 M1-P-6): the dir-entry's own
+            // IO faces (an unsearchable ancestor below the chmoddable
+            // shape, EACCES on the create chain) fail THIS entry only —
+            // 7zz prints `Cannot create folder : <dest>` and continues.
+            // The escape chain never reaches here (its dest carries the
+            // refuse_traversing_parent_links error from apply_dir_entry's
+            // own pre-check, riding the same law wording — intent).
+            match std::fs::create_dir_all(&dest) {
+                Err(e) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot create folder : {} : {e} : the entry is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                    continue;
+                }
+                Ok(()) => {
+                    if let Err(e) = apply_dir_entry_mode(&dest, files[i].attributes, umask) {
+                        io_errors.push((
+                            i,
+                            format!(
+                                "Cannot set dir mode : {} : {e} : the mode is skipped (7zz keeps going: the unaffected members land)",
+                                dest.display()
+                            ),
+                        ));
+                    }
+                }
+            }
             println!("  + {stored} -> {}/ (dir)", dest.display());
             written += 1;
             continue;
@@ -1820,27 +1869,35 @@ fn cmd_extract(
             write_extracted_file(out_dir, &dest, &pairs[i].1)?;
         }
         if decode_err.is_none() {
-            // The zero-length slot class (round-18 B5): a member whose
-            // sub-stream exists but carries 0 bytes (the BCJ2 empty member
-            // the builder writes) still lands on disk as a 0-byte file —
-            // 7zz's own extract creates it, and the streamed fd pool
-            // opens destinations lazily at their first write, which never
-            // comes for a zero span.
-            if targets_route {
-                let slots = a
-                    .header()
-                    .file_substream_slots()
-                    .map_err(|e| e.to_string())?;
-                let ms = a.header().main_streams.as_ref();
-                if let Some(Some(slot)) = slots.get(i) {
-                    let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
-                    if zero {
-                        write_extracted_file(out_dir, &dest, b"")?;
+            // The keep-going members (their create chain failed, the digest
+            // sink carries the decoded bytes) print nothing and land
+            // nothing — 7zz's own face prints the per-member error and
+            // skips the file creation (round-35 M1-P-6). The rescue
+            // branch above handled the decode-error survivors; the
+            // damaged set only exists on the streamed route.
+            if !io_errors.iter().any(|(idx, _)| *idx == i) {
+                // The zero-length slot class (round-18 B5): a member whose
+                // sub-stream exists but carries 0 bytes (the BCJ2 empty
+                // member the builder writes) still lands on disk as a
+                // 0-byte file — 7zz's own extract creates it, and the
+                // streamed fd pool opens destinations lazily at their
+                // first write, which never comes for a zero span.
+                if targets_route {
+                    let slots = a
+                        .header()
+                        .file_substream_slots()
+                        .map_err(|e| e.to_string())?;
+                    let ms = a.header().main_streams.as_ref();
+                    if let Some(Some(slot)) = slots.get(i) {
+                        let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
+                        if zero {
+                            write_extracted_file(out_dir, &dest, b"")?;
+                        }
                     }
                 }
+                println!("  + {stored} -> {}", dest.display());
+                written += 1;
             }
-            println!("  + {stored} -> {}", dest.display());
-            written += 1;
         }
     }
     if decode_err.is_none() {
@@ -1856,10 +1913,62 @@ fn cmd_extract(
             println!("Unsupported Method : {name}");
         }
     }
+    // The keep-going law's tail (round-35 M1-P-6): the per-member IO
+    // faces print per member (7zz's `ERROR: ...`/`Sub items Errors: N`
+    // shape) after the run's landings; a decode failure keeps its place
+    // as the run's first refusal. The run's exit rides ours' standing
+    // per-face convention (their rc 2 with warnings ↔ ours rc 1).
+    if !io_errors.is_empty() {
+        for (_idx, msg) in &io_errors {
+            eprintln!("{msg}");
+        }
+    }
     if let Some(err) = decode_err {
         return Err(err);
     }
+    if let Some((_idx, first)) = io_errors.first() {
+        return Err(first.clone());
+    }
+    warn_if_trailing_bytes(archive);
     Ok(ExitCode::SUCCESS)
+}
+
+/// The read-face trailing-bytes warning (7zz 23/25 measured, the
+/// offset-0 empty archive with trailing data faces): x/l/t answer rc 0
+/// with `WARNINGS:` + `There are data after the end of archive` — a
+/// non-fatal note (the a-face REFUSES the same shape per the round-33
+/// M1-A-3 gate; that gate stays the refusal law). Ours prints the same
+/// semantic note on the read faces after a successful run. Bounded:
+/// metadata length + the 32-byte signature header, never a whole-file
+/// read (the M1-A-4 memory law holds here too).
+fn warn_if_trailing_bytes(archive: &Path) {
+    let Ok(md) = std::fs::metadata(archive) else {
+        return;
+    };
+    let len = md.len();
+    if len < 32 {
+        return;
+    }
+    let mut head = [0u8; 32];
+    let Ok(mut f) = std::fs::File::open(archive) else {
+        return;
+    };
+    use std::io::Read as _;
+    if f.read_exact(&mut head).is_err() {
+        return;
+    }
+    let Ok(sh) = crate::container::SignatureHeader::parse(&head) else {
+        return;
+    };
+    if let Some(eh_end) = 32u64
+        .checked_add(sh.next_header_offset)
+        .and_then(|v| v.checked_add(sh.next_header_size))
+    {
+        if eh_end < len {
+            eprintln!("WARNINGS:");
+            eprintln!("There are data after the end of archive");
+        }
+    }
 }
 
 /// Build the per-member targets for a streamed extract: pre-create (or
@@ -1874,6 +1983,7 @@ fn extract_file_targets(
     out_dir: &Path,
     flat: bool,
     archive: &Path,
+    io_errors: &mut Vec<(usize, String)>,
 ) -> SevenZippyResult<Option<Vec<Option<crate::read::ExtractTarget>>>> {
     use std::collections::HashSet;
     let files = &a.header().files;
@@ -1898,7 +2008,9 @@ fn extract_file_targets(
         })?;
         // M1-P: a parent-directory symlink that escapes out_dir refuses
         // before any decode write (7zz's no-`-y` replace-prompt face; the
-        // inside-pointing link keeps the measured rc-0 face).
+        // inside-pointing link keeps the measured rc-0 face). These are
+        // INTENT refusals — the whole run refuses (the K2 pre-fire law,
+        // round-35 item 2 keeps only the IO class going).
         refuse_traversing_parent_links(out_dir, &dest)
             .map_err(SevenZippyError::invalid_argument)?;
         // K2: the zero-name alias rides the 7zz replace-prompt rule — a
@@ -1917,22 +2029,51 @@ fn extract_file_targets(
         if !seen.insert(dest.to_string_lossy().into_owned()) {
             return Ok(None); // duplicate name: the legacy route owns it
         }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(SevenZippyError::Io)?;
+        // The keep-going law (round-35 M1-P-6, 7zz 23/25 measured
+        // row-for-row on the rev/fonly faces): a per-member IO failure
+        // (unsearchable ancestors below a chmoddable-but-000 dir, a
+        // full disk, EACCES anywhere in the member's own create chain)
+        // fails THAT member only — 7zz keeps going, prints its
+        // per-member error line, lands the unaffected members and
+        // answers rc 2 with warnings. Ours mirrors the landing set:
+        // the member skips the streamed write route (a digest sink
+        // keeps the decode walk honest), the error line prints at the
+        // run tail, the exit rides the standing rc-1-with-landings.
+        // The law refusals keep aborting (intent-different): the
+        // K4/K2 collision faces (a live non-empty dir at the alias, the
+        // out_dir-clobber guard) ride Error::other(text) — they stay
+        // whole-run refusals exactly as wired pre-rewire.
+        let parent_made = dest.parent().map(std::fs::create_dir_all).unwrap_or(Ok(()));
+        let prepared = parent_made.and_then(|()| remove_stale_member_dir(&dest, out_dir));
+        match prepared {
+            Ok(()) => {
+                // No File::create here: destinations open lazily at their
+                // first write through the shared fd pool (cap 64).
+                targets[i] = Some(crate::read::ExtractTarget::File {
+                    dest: dest.clone(),
+                    pool: std::sync::Arc::clone(&pool),
+                    lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+                });
+            }
+            Err(e) => {
+                let is_law_face = e.kind() == std::io::ErrorKind::Other
+                    && (e.to_string().contains("Cannot delete output folder")
+                        || e.to_string().contains("out_dir"));
+                if is_law_face {
+                    return Err(SevenZippyError::Io(e));
+                }
+                io_errors.push((
+                    i,
+                    format!(
+                        "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land, their rc 2 with warnings; ours rc 1)",
+                        dest.display()
+                    ),
+                ));
+                targets[i] = Some(crate::read::ExtractTarget::Digest(std::sync::Arc::new(
+                    std::sync::Mutex::new(crate::read::DigestAcc::default()),
+                )));
+            }
         }
-        // File over directory: replace the real dir with the file's tree
-        // slot (7zz overwrites the earlier entry in the same way). The
-        // pre-write cleanup rides the pass-25 belt: never out_dir itself.
-        remove_stale_member_dir(&dest, out_dir).map_err(SevenZippyError::Io)?;
-        // No File::create here: destinations open lazily at their first
-        // write through the shared fd pool (cap 64) — a 2000-member
-        // extract used to hold 2004 open descriptors and die at
-        // `ulimit -n` 1024 while 7zz succeeded.
-        targets[i] = Some(crate::read::ExtractTarget::File {
-            dest: dest.clone(),
-            pool: std::sync::Arc::clone(&pool),
-            lock: std::sync::Arc::new(std::sync::Mutex::new(())),
-        });
     }
     Ok(Some(targets))
 }
@@ -2012,6 +2153,7 @@ fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
         };
         println!("{:>13}  {:>8}  {}", size, crc, shown);
     }
+    warn_if_trailing_bytes(archive);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2036,6 +2178,7 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             println!("File(s): {}", a.file_count());
         }
         let _t = t_start.map(|t| t.elapsed());
+        warn_if_trailing_bytes(archive);
         return Ok(ExitCode::SUCCESS);
     }
     let t_extract = t_start.map(|t| t.elapsed());
@@ -2071,6 +2214,7 @@ fn cmd_test(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
     let decode_err = decode_result.err();
     if decode_err.is_none() && failed == 0 {
         println!("\nEverything is Ok ({} file(s)).", a.file_count());
+        warn_if_trailing_bytes(archive);
         return Ok(ExitCode::SUCCESS);
     }
     // The props-refusal class (round-15 H2): a decode error raised before
@@ -2875,6 +3019,164 @@ mod tests {
                     std::fs::read(out.join("x")).unwrap(),
                     b"XXXX\n",
                     "the de777x keep: the in-OUT file lands"
+                );
+            }
+        }
+    }
+
+    // ── Round-35 M1-P-6: the keep-going law — a pre-existing
+    // unsearchable dir on a member's path fails THAT member only; the
+    // run lands every member whose path is reachable (7zz 23/25
+    // measured row-for-row on the rev/fonly faces: their rc 2 with
+    // `ERROR:` lines + `Sub items Errors: N`, the unaffected members
+    // landed). Ours pre-fix aborted at the first EACCES (rc 1, the
+    // later members lost); post-fix the per-member IO faces collect
+    // (the digest sink keeps the streamed decode walk honest), the
+    // error lines print per member, and the run answers rc 1 at the
+    // standing convention with the same landed bytes. The intent
+    // refusals (escape/symlink laws, collisions, split-open) KEEP
+    // aborting the whole run — only IO keeps going.
+    //
+    // The op-order boundary (recorded, both builds measured): rev's
+    // a/b entry re-apply EACCES'd on THEIR walk (a/b stays 0, their own
+    // a chmod happened after); ours' pre-pass chmods a first, so our
+    // a/b re-apply goes through and reads the formula (755) — the
+    // landed BYTES (e/f yes; a/b/c/g no) match exactly at both builds.
+    #[test]
+    fn m1p_unsearchable_continue_faces() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let load = |name: &str| {
+            std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
+        };
+        #[cfg(unix)]
+        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        #[cfg(unix)]
+        let mode = |p: &Path| -> u32 {
+            std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
+        };
+
+        // rev: the child-before-parent dir order with OUT/a + OUT/a/b 000
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("rev.7z");
+            std::fs::write(&archive, load("r35_rev.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("a/b")).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                out.join("a/b"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                out.join("a"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-6: the rev keep-going face stays a refusal shape: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create") && text.contains("Permission denied"),
+                        "M1-P-6: the keep-going wording: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-6: the keep-going semantic line: {text}"
+                    );
+                    assert!(
+                        !text.contains("invalid header"),
+                        "M1-P-6: never the header-error disguise: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-6: the keep-going semantic line: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("e/f")).unwrap(),
+                b"FFFF",
+                "M1-P-6: the unaffected member lands (the bytes kept)"
+            );
+            #[cfg(unix)]
+            {
+                assert!(
+                    !out.join("a/b/c/g").exists(),
+                    "the unreachable member stays unlanded"
+                );
+                assert_eq!(mode(&out.join("a")), expected(0o755));
+                assert_eq!(
+                    mode(&out.join("a/b")),
+                    expected(0o755),
+                    "the re-applied a/b (ours' mid-run reachability shape; theirs stays 0)"
+                );
+                assert_eq!(mode(&out.join("e")), expected(0o755));
+            }
+        }
+
+        // fonly: the stock no-dir-entry craft with OUT/a at 000 — 7zz lands
+        // e/f and ours keeps the same bytes
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fonly.7z");
+            std::fs::write(&archive, load("r35_fonly.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("a")).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                out.join("a"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-6: the fonly keep-going face stays a refusal shape: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create") && text.contains("Permission denied"),
+                        "M1-P-6: the fonly wording: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-6: the keep-going semantic line: {text}"
+                    );
+                    assert!(
+                        !text.contains("invalid header"),
+                        "M1-P-6: never the header-error disguise: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("e/f")).unwrap(),
+                b"FFFF",
+                "M1-P-6: fonly's e/f lands"
+            );
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    mode(&out.join("e")),
+                    0o777 & !extract_umask(),
+                    "the fresh parent rides the umask (no dir entry = no formula)"
+                );
+                assert!(
+                    !out.join("a/b/c/g").exists(),
+                    "the unreachable member stays unlanded"
                 );
             }
         }
