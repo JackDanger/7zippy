@@ -1622,6 +1622,54 @@ fn replace_readonly_file(dest: &Path, err: std::io::Error, content: &[u8]) -> st
     std::fs::write(dest, content)
 }
 
+/// The measured 7zz delete law (round-38 M1-P-11 = B-2): an anti-item is
+/// a DELETE at the member's destination — 7zz 23/25 (the diff/d2 seed
+/// matrix, x and e) mark the entry Anti and remove the destination: an
+/// existing regular file (any mode, the dir being writable) is deleted
+/// at rc 0, a FIFO/socket/chardev node is deleted with NOTHING
+/// re-materialized (the net effect is the node gone — the #237 replace
+/// helper does not apply to the anti face), a SYMLINK at the dest has
+/// the link itself deleted with the target's bytes intact (the anti's
+/// delete semantics override the M1 replace-refusal at the final
+/// component; both builds rc 0, the VIC stayed byte-exact), an ABSENT
+/// dest stays absent, and the DIRECTORY faces ride their standing K4
+/// helper (an empty dir is removed, a NON-EMPTY dir keeps the canned
+/// `Cannot delete output folder : Directory not empty` refusal with
+/// their run CONTINUING past it — the streamed caller records that
+/// `Law(Dir(_))` kind per member; the caller's escape law stays ahead
+/// of this, deleting must never run through an escaping chain).
+/// Returns whether a node was actually removed (the caller counts the
+/// realized entries); `Ok(false)` = the absent-dest nothing face.
+fn realize_anti_item(out_dir: &Path, dest: &Path) -> Result<bool, ExtractWriteFailure> {
+    let Ok(md) = std::fs::symlink_metadata(dest) else {
+        return Ok(false); // absent dest: the measured nothing face
+    };
+    if md.is_symlink() || !md.is_dir() {
+        return std::fs::remove_file(dest).map(|()| true).map_err(|e| {
+            ExtractWriteFailure::Io(format!("cannot delete {}: {e}", dest.display()))
+        });
+    }
+    // The dir faces (empty-dir removal / non-empty K4 / own-root)
+    remove_stale_member_dir(dest, out_dir).map(|()| true)
+}
+
+/// The mid-run law aborts still owe the user the skip tail (round-38
+/// M1-P-11 = B-3): a law refusal reached after earlier members were
+/// skipped (the keep-going law recorded their lines) exits via
+/// `return Err`, which bypasses the run tail — the user learned the law
+/// error without being told which members never landed. The composed
+/// error carries the recorded skip lines first, then the law's own line
+/// (the `+` landings print live, as before).
+fn law_abort_with_skips(law_text: String, io_errors: &[(usize, String)]) -> String {
+    let mut full = String::new();
+    for (_idx, msg) in io_errors {
+        full.push_str(msg);
+        full.push('\n');
+    }
+    full.push_str(&law_text);
+    full
+}
+
 fn write_extracted_file(
     out_dir: &Path,
     dest: &Path,
@@ -1706,7 +1754,13 @@ fn cmd_extract(
         replace_nonregular_dest(&dest).map_err(|e| e.text())?;
         match bytes {
             Ok(bytes) => {
+                // Round-38 M1-P-11: the probe face rides the same readonly
+                // replace the write faces do (7zz `x arc y` replaces a
+                // 444 dest rc 0 — the rebreak's boundary note; the
+                // writable-dir face only, a failing remove keeps the
+                // error).
                 std::fs::write(&dest, &bytes)
+                    .or_else(|e| replace_readonly_file(&dest, e, &bytes))
                     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                 println!("  + {name} -> {} (member {idx})", dest.display());
                 return Ok(ExitCode::SUCCESS);
@@ -1717,6 +1771,7 @@ fn cmd_extract(
             Err(e) => {
                 if !prefix.is_empty() {
                     std::fs::write(&dest, &prefix)
+                        .or_else(|e| replace_readonly_file(&dest, e, &prefix))
                         .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                     println!(
                         "  + {name} -> {} (member {idx}, delivered prefix)",
@@ -1777,12 +1832,35 @@ fn cmd_extract(
     // matching 7zz.
     if a.header().main_streams.is_none() {
         let mut n_created = 0usize;
+        let mut n_removed = 0usize;
         for f in &a.header().files {
-            if f.is_anti {
-                continue;
-            }
             let dest = safe_output_path(out_dir, &f.name, flat, Some(archive))
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
+            if f.is_anti {
+                // Round-38 M1-P-11 = B-2: the anti delete law rides the
+                // no-streams route too (the d2.7z measured face — an
+                // anti-only archive deletes the dest rc 0; ours used to
+                // skip the entry silently). The K4 `Dir` face is the
+                // run's own outcome here (no io_errors collection in
+                // this route; their rc 2 stays ours rc 1).
+                refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
+                match realize_anti_item(out_dir, &dest) {
+                    Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
+                        return Err(format!("{text} : {}", dest.display()));
+                    }
+                    Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                    Err(ExtractWriteFailure::Io(e)) => {
+                        return Err(format!("Cannot delete {} : {e}", dest.display()));
+                    }
+                    Ok(removed) => {
+                        if removed {
+                            println!("  - {} -> {} (removed)", f.name, dest.display());
+                        }
+                        n_removed += 1;
+                    }
+                }
+                continue;
+            }
 
             if (f.name.is_empty() || is_dot_only_member(&f.name)) && dest.is_file() {
                 return Err(format!(
@@ -1808,7 +1886,13 @@ fn cmd_extract(
             }
             n_created += 1;
         }
-        println!("Extracted {n_created} empty/directory entr(y/ies).");
+        // The count = the realized entries (creations + the anti deletes —
+        // 7zz's own anti face answers `Files: N` with the same member
+        // total, deletes included).
+        println!(
+            "Extracted {} empty/directory entr(y/ies).",
+            n_created + n_removed
+        );
         warn_if_trailing_bytes(archive);
         return Ok(ExitCode::SUCCESS);
     }
@@ -1927,9 +2011,12 @@ fn cmd_extract(
             // convention). Ours refuses at the standing rc-1 convention;
             // the user file stays byte-exact.
             if dest.is_file() {
-                return Err(format!(
-                    "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
-                    dest.display()
+                return Err(law_abort_with_skips(
+                    format!(
+                        "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+                        dest.display()
+                    ),
+                    &io_errors,
                 ));
             }
             // The dir-entry symlink law (the r5 face): the dest itself is a
@@ -1940,9 +2027,12 @@ fn cmd_extract(
                 .map(|md| md.is_symlink())
                 .unwrap_or(false)
             {
-                return Err(format!(
-                    "Cannot create folder : errno=17 : File exists : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
-                    dest.display()
+                return Err(law_abort_with_skips(
+                    format!(
+                        "Cannot create folder : errno=17 : File exists : {} is a symlink (7zz rc 2; ours refuses non-interactively)",
+                        dest.display()
+                    ),
+                    &io_errors,
                 ));
             }
             // The keep-going law (round-35 M1-P-6): the dir-entry's own
@@ -1979,9 +2069,54 @@ fn cmd_extract(
             written += 1;
             continue;
         }
-        if files[i].is_empty || files[i].is_anti {
+        if files[i].is_anti {
+            // Round-38 M1-P-11 = B-2: the measured 7zz delete law — an
+            // anti-item DELETES the destination (the diff/d2 seed matrix
+            // row-for-row: file/444/fifo/symlink all deleted rc 0 by
+            // both builds, nothing re-materialized, the VIC bytes stay
+            // intact through the symlink face) — ours used to write a
+            // 0-byte file here (or skip the member in the no-streams
+            // route). The escape law stays ahead of the delete (nothing
+            // escapes OUT — typed intent); the K4 `Dir` kind records
+            // per-member (their run continues past its K4 line); the
+            // other laws stay whole-run aborts.
+            refuse_traversing_parent_links(out_dir, &dest)
+                .map_err(|l| law_abort_with_skips(l.text(), &io_errors))?;
+            match realize_anti_item(out_dir, &dest) {
+                Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "{text} : {} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                }
+                Err(ExtractWriteFailure::Law(l)) => {
+                    return Err(law_abort_with_skips(l.text(), &io_errors));
+                }
+                Err(ExtractWriteFailure::Io(e)) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot delete {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                }
+                Ok(removed) => {
+                    if removed {
+                        println!("  - {stored} -> {} (removed)", dest.display());
+                    }
+                    written += 1;
+                }
+            }
+            continue;
+        }
+        if files[i].is_empty {
             // No packed data: write the zero-byte file the collect route
-            // handed over (directory children and anti entries alike).
+            // handed over (directory children; anti entries take the
+            // delete branch above).
             // The keep-going law rides the empty faces too (round-37
             // M1-P-10 = B-3): an unsearchable dir on the empty member's
             // path fails THAT member — 7zz keeps going and lands the
@@ -1989,7 +2124,10 @@ fn cmd_extract(
             // aborting.
             match remove_stale_member_dir(&dest, out_dir) {
                 Err(ExtractWriteFailure::Law(l)) => {
-                    return Err(format!("cannot replace {}: {}", dest.display(), l.text()));
+                    return Err(law_abort_with_skips(
+                        format!("cannot replace {}: {}", dest.display(), l.text()),
+                        &io_errors,
+                    ));
                 }
                 Err(ExtractWriteFailure::Io(e)) => {
                     io_errors.push((
@@ -2004,7 +2142,9 @@ fn cmd_extract(
                 Ok(()) => {}
             }
             match write_extracted_file(out_dir, &dest, b"") {
-                Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                Err(ExtractWriteFailure::Law(l)) => {
+                    return Err(law_abort_with_skips(l.text(), &io_errors));
+                }
                 Err(ExtractWriteFailure::Io(e)) => {
                     io_errors.push((
                         i,
@@ -2045,7 +2185,10 @@ fn cmd_extract(
                     match remove_stale_member_dir(&dest, out_dir) {
                         Err(ExtractWriteFailure::Law(l)) => {
                             // the K4/K2 intent faces keep aborting the run
-                            return Err(format!("cannot replace {}: {}", dest.display(), l.text()));
+                            return Err(law_abort_with_skips(
+                                format!("cannot replace {}: {}", dest.display(), l.text()),
+                                &io_errors,
+                            ));
                         }
                         Err(ExtractWriteFailure::Io(e)) => {
                             io_errors.push((
@@ -2060,7 +2203,9 @@ fn cmd_extract(
                         Ok(()) => {}
                     }
                     match write_extracted_file(out_dir, &dest, &bytes) {
-                        Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                        Err(ExtractWriteFailure::Law(l)) => {
+                            return Err(law_abort_with_skips(l.text(), &io_errors));
+                        }
                         Err(ExtractWriteFailure::Io(text)) => {
                             io_errors.push((
                                 i,
@@ -2113,17 +2258,30 @@ fn cmd_extract(
                     if let Some(Some(slot)) = slots.get(i) {
                         let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
                         if zero {
-                            if let Err(ExtractWriteFailure::Io(e)) =
-                                write_extracted_file(out_dir, &dest, b"")
-                            {
-                                io_errors.push((
-                                    i,
-                                    format!(
-                                        "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
-                                        dest.display()
-                                    ),
-                                ));
-                                continue;
+                            match write_extracted_file(out_dir, &dest, b"") {
+                                // Round-38 M1-P-11 = B-1: the link laws keep
+                                // their abort at the zero-span landing face
+                                // — the old `if let Err(Io(e))` let a
+                                // `Law(Link|HardLink)` fall through to the
+                                // `+` print and rc 0 (the zb measured set:
+                                // the symlink/hardlink dest stayed, a
+                                // landing was reported that never
+                                // happened). The law wording here is the
+                                // streamed link law's own.
+                                Err(ExtractWriteFailure::Law(l)) => {
+                                    return Err(law_abort_with_skips(l.text(), &io_errors));
+                                }
+                                Err(ExtractWriteFailure::Io(e)) => {
+                                    io_errors.push((
+                                        i,
+                                        format!(
+                                            "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                                            dest.display()
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                Ok(()) => {}
                             }
                         }
                     }
@@ -3983,6 +4141,443 @@ mod tests {
         // keep the fd open only as long as the bind lasts; the node
         // itself stays on disk after the listener drops
         drop(sock);
+    }
+
+    // ── Round-38 M1-P-11: the anti-item delete law (B-2), the
+    // zero-length-slot law leak (B-1) and the skip-tail flush (B-3).
+    //
+    // Both 7zz builds measured row-for-row over the seed matrices
+    // (diff.7z / d2.7z / zb.7z, the rebreak's crafts committed as
+    // r38_anti / r38_anti_only / r38_zb): an anti-item DELETES the
+    // destination — absent stays absent, a regular file (any mode, the
+    // dir being writable) is removed rc 0 with nothing re-materialized,
+    // a FIFO at the dest is GONE (never replaced — the net effect is the
+    // node itself removed), a SYMLINK/HARDLINK at the dest loses the
+    // link with the VIC bytes intact, an empty dir is removed, and a
+    // NON-EMPTY dir keeps their K4 canned refusal with the run
+    // CONTINUING (their rc 2 keeps going: the members after the anti
+    // still land — ours records the same kind as the per-member skip).
+    // The B-1 face: the M1 link laws ABORT at the zero-span landing
+    // (the pre-#237 shape; the typed rewrite let Law fall through to a
+    // false `+` at rc 0). The B-3 shape: a law abort reached after
+    // earlier members were skipped must carry their recorded skip lines
+    // in the composed error.
+    #[test]
+    fn r38_anti_delete_faces() {
+        for flat in [false, true] {
+            // file/444/fifo/link/dir seeds assert their end-state and
+            // the later members' landings
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let y = out.join("y");
+                std::fs::write(&y, b"OLDY").unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(
+                    code,
+                    ExitCode::SUCCESS,
+                    "M1-P-11: the OLDY anti delete face lands rc 0"
+                );
+                assert!(
+                    !y.exists(),
+                    "M1-P-11: the OLDY dest is DELETED (7zz's rc-0 face)"
+                );
+            }
+            // the absent dest: nothing and nothing printed (no y lands)
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert!(
+                    !out.join("y").exists(),
+                    "M1-P-11: the absent dest stays absent (the old shape created a 0-byte y)"
+                );
+            }
+            // the FIFO at the dest: the node is GONE — nothing bytes-write
+            // re-creates it (the raw listing uses P for pipes; here the
+            // metadata is_file/is_fifo via lstat)
+            #[cfg(unix)]
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                nix_fifo(&out.join("y"));
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert!(
+                    std::fs::symlink_metadata(out.join("y")).is_err(),
+                    "M1-P-11: the fifo dest is deleted outright (nothing re-materialized)"
+                );
+            }
+            // the symlink face: the LINK is deleted, the VIC bytes intact —
+            // the anti delete law overrides the M1 replace-refusal here
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let vic = dir.path().join("vic");
+                std::fs::create_dir_all(&vic).unwrap();
+                std::fs::write(vic.join("vfile"), b"VICTIM").unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(vic.join("vfile"), out.join("y")).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                #[cfg(unix)]
+                assert!(
+                    std::fs::symlink_metadata(out.join("y")).is_err(),
+                    "M1-P-11: the anti deletes the link itself"
+                );
+                assert_eq!(
+                    std::fs::read(vic.join("vfile")).unwrap(),
+                    b"VICTIM",
+                    "M1-P-11: the VIC bytes stay intact through the anti link face"
+                );
+            }
+            // the hardlink face: the name is deleted, the VIC (its other
+            // name) keeps its bytes
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let vic = dir.path().join("vic");
+                std::fs::create_dir_all(&vic).unwrap();
+                std::fs::write(vic.join("vfile"), b"VICTIM").unwrap();
+                #[cfg(unix)]
+                std::fs::hard_link(vic.join("vfile"), out.join("y")).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let vic_md = std::fs::metadata(vic.join("vfile")).unwrap();
+                    assert!(
+                        std::fs::symlink_metadata(out.join("y")).is_err(),
+                        "M1-P-11: the anti deletes the hardlink name"
+                    );
+                    assert_eq!(
+                        vic_md.nlink(),
+                        1,
+                        "M1-P-11: the vic name keeps its own link"
+                    );
+                }
+                assert_eq!(std::fs::read(vic.join("vfile")).unwrap(), b"VICTIM");
+            }
+            // the empty dir: removed; the non-empty dir: the K4 kind rides
+            // per-member (7zz's rc-2 keep-going face) — the dir and its
+            // inner file stay, the later members land
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::create_dir_all(out.join("y")).unwrap();
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                assert_eq!(outcome.unwrap(), ExitCode::SUCCESS);
+                assert!(
+                    std::fs::symlink_metadata(out.join("y")).is_err(),
+                    "M1-P-11: the empty-dir dest is removed"
+                );
+            }
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("anti.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_anti.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(out.join("y")).unwrap();
+                std::fs::write(out.join("y/inner"), b"inner").unwrap();
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                match outcome {
+                    Ok(c) => panic!("M1-P-11: the non-empty-dir anti face skips, not lands: {c:?}"),
+                    Err(text) => {
+                        assert!(
+                            text.contains("Cannot delete output folder")
+                                && text.contains("Directory not empty"),
+                            "M1-P-11: the K4 wording rides the anti dir face: {text}"
+                        );
+                    }
+                }
+                assert_eq!(std::fs::read(out.join("y/inner")).unwrap(), b"inner");
+                assert_eq!(std::fs::read(out.join("a")).unwrap(), b"AA\n");
+                assert_eq!(std::fs::read(out.join("z")).unwrap(), b"ZZ2\n");
+            }
+        }
+        // the anti-only archive (no-streams route): the same delete law —
+        // d2.7z deletes the dest rc 0 (the old shape kept OLDY silently)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("anti_only.7z");
+            std::fs::write(&archive, load_r37_fixture("r38_anti_only.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("y"), b"OLDY").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(!out.join("y").exists(), "M1-P-11: the d2 face deletes OLDY");
+        }
+        // and its K4 face: the dir stays, the run answers rc 1 (their rc 2)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("anti_only.7z");
+            std::fs::write(&archive, load_r37_fixture("r38_anti_only.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("y")).unwrap();
+            std::fs::write(out.join("y/inner"), b"inner").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-11: the d2 non-empty face refuses: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Cannot delete output folder")
+                        && text.contains("Directory not empty"),
+                    "M1-P-11: the d2 K4 wording: {text}"
+                ),
+            }
+            assert_eq!(std::fs::read(out.join("y/inner")).unwrap(), b"inner");
+        }
+    }
+
+    #[test]
+    fn r38_b1_zero_slot_law_faces() {
+        for flat in [false, true] {
+            for hard in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("zb.7z");
+                std::fs::write(&archive, load_r37_fixture("r38_zb.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let vic = dir.path().join("vic");
+                std::fs::create_dir_all(&vic).unwrap();
+                std::fs::write(vic.join("vfile"), b"VICTIM").unwrap();
+                let w0 = out.join("w0");
+                #[cfg(unix)]
+                {
+                    if hard {
+                        std::fs::hard_link(vic.join("vfile"), &w0).unwrap();
+                    } else {
+                        std::os::unix::fs::symlink(vic.join("vfile"), &w0).unwrap();
+                    }
+                }
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                match outcome {
+                    Ok(c) => panic!("M1-P-11: the zero-span link law refuses: {c:?}"),
+                    Err(text) => {
+                        let kind_word = if hard { "hardlink" } else { "symlink" };
+                        assert!(
+                            text.contains(&format!("the destination is a {kind_word}"))
+                                && text.contains(
+                                    "7zz prompts for the replace; ours refuses non-interactively"
+                                ),
+                            "M1-P-11: the law wording rides the zero-span face: {text}"
+                        );
+                    }
+                }
+                // no landing: the dest keeps its link shape and the vic
+                // stays byte-exact; the streamed sibling z still landed
+                #[cfg(unix)]
+                assert!(
+                    std::fs::symlink_metadata(&w0)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                        || hard,
+                    "M1-P-11: the w0 dest is untouched"
+                );
+                assert_eq!(
+                    std::fs::read(out.join("z")).unwrap(),
+                    b"NEWZ\n",
+                    "M1-P-11: the copy sibling still lands before the abort"
+                );
+                assert_eq!(
+                    std::fs::read(vic.join("vfile")).unwrap(),
+                    b"VICTIM",
+                    "M1-P-11: the VIC bytes stay intact"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r38_b3_skip_tail_face() {
+        // emp2 with the ro/y 444 skip recorded, a LATER member's symlink law
+        // aborts: the composed error carries the skip line AND the law line
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("emp2.7z");
+            std::fs::write(&archive, load_r37_fixture("r37_emp2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("ro")).unwrap();
+            std::fs::write(out.join("ro/y"), b"OLDY").unwrap();
+            std::fs::set_permissions(
+                out.join("ro/y"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o444),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                out.join("ro"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o555),
+            )
+            .unwrap();
+            let vic = dir.path().join("vic");
+            std::fs::create_dir_all(&vic).unwrap();
+            std::fs::write(vic.join("vfile"), b"VICTIM").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(vic.join("vfile"), out.join("z")).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-11: the law aborts the run: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create") && text.contains("the member is skipped"),
+                        "M1-P-11: the recorded skip line rides the abort: {text}"
+                    );
+                    assert!(
+                        text.contains("the destination is a symlink"),
+                        "M1-P-11: the law line closes the composed error: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("ro/y")).unwrap(),
+                b"OLDY",
+                "M1-P-11: the skipped member keeps its bytes"
+            );
+            assert_eq!(std::fs::read(vic.join("vfile")).unwrap(), b"VICTIM");
+        }
+        // the n_symlinkdir twin: the skip line of the unsearchable path
+        // member prints before the z-symlink law line
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("n.7z");
+            std::fs::write(&archive, load_r37_fixture("r37_n_symlinkdir.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("symlinkdir")).unwrap();
+            std::fs::write(out.join("symlinkdir/x"), b"OLDX").unwrap();
+            std::fs::set_permissions(
+                out.join("symlinkdir/x"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o444),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                out.join("symlinkdir"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o555),
+            )
+            .unwrap();
+            let vic = dir.path().join("vic");
+            std::fs::create_dir_all(&vic).unwrap();
+            std::fs::write(vic.join("vfile"), b"VICTIM").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(vic.join("vfile"), out.join("z")).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-11: the law aborts the run: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("symlinkdir/x") && text.contains("the member is skipped"),
+                        "M1-P-11: the recorded skip line carries the member name: {text}"
+                    );
+                    assert!(
+                        text.contains("the destination is a symlink"),
+                        "M1-P-11: the law line closes the composed error: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("symlinkdir/x")).unwrap(),
+                b"OLDX",
+                "M1-P-11: the skipped member keeps its bytes"
+            );
+        }
     }
 
     fn load_r36() -> Vec<u8> {
