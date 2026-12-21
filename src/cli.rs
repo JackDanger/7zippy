@@ -1758,6 +1758,48 @@ fn cmd_extract(
             ));
         }
         let name = a.header().files[idx].name.clone();
+        // Round-40 M1-P-15 (R38-B4, the -f fold): an ANTI member under
+        // `-f IDX` realizes the measured DELETE law, not a write — the
+        // pre-fix shape created a 0-byte file or truncated the user's row,
+        // and worded the link/hardlink laws over a delete (a delete is not
+        // a landing — the anti law is kind-aware, the M1 landing refusals
+        // do not apply to it). The streamed realization runs the same
+        // rules the entry-loop anti branch runs (the escape law ahead,
+        // the dir-kind-aware realize).
+        if a.header().files[idx].is_anti {
+            if a.header().main_streams.is_none() {
+                // the recorded boundary (no bytes are lost either way):
+                // the no-streams probe keeps its standing face where 7zz
+                // deletes — the library's own refusal wording stays.
+                return Err("invalid header: archive has no main-streams info".to_string());
+            }
+            let dest = safe_output_path(out_dir, &name, flat, Some(archive))
+                .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
+            refuse_traversing_parent_links(out_dir, &dest)
+                .map_err(|l| match l {
+                    LawRefusal::Escape(_) => LawRefusal::Escape(format!(
+                        "Cannot delete {} : a parent directory symlink escapes out_dir (7zz's -y face deletes the files behind the link; ours never escapes out_dir)",
+                        dest.display()
+                    )),
+                    other => other,
+                })
+                .map_err(LawRefusal::text)?;
+            match realize_anti_item(out_dir, &dest, a.header().files[idx].is_dir) {
+                Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
+                    return Err(format!("{text} : {}", dest.display()));
+                }
+                Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                Err(ExtractWriteFailure::Io(e)) => {
+                    return Err(format!("Cannot delete {} : {e}", dest.display()));
+                }
+                Ok(removed) => {
+                    if removed {
+                        println!("  - {name} -> {} (removed)", dest.display());
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+        }
         let (bytes, prefix) = match password {
             #[cfg(feature = "aes")]
             Some(pw) => a.reader().extract_delivered_with_password(idx, pw),
@@ -1878,6 +1920,12 @@ fn cmd_extract(
                 // stays the run's own outcome here (no io_errors
                 // collection in this route; the non-empty-dir face is
                 // the measured silent keep above — no line, no failure).
+                // Round-40 M1-P-15 (R39-B1): a BLANK-name anti DIR applies
+                // nothing anywhere (the measured ns1/zz + ns2/k faces).
+                if f.name.is_empty() && f.is_dir {
+                    n_created += 1;
+                    continue;
+                }
                 refuse_traversing_parent_links(out_dir, &dest)
                     .map_err(|l| match l {
                         // Round-39 M1-P-13: the anti faces reword the
@@ -2076,6 +2124,16 @@ fn cmd_extract(
             // streamed route reached this loop only after the whole
             // decode, where the anti unlinked a just-landed member's
             // file (the measured rc-0 byte loss behind a false `+`).
+            // Round-40 M1-P-15 (R39-B1): a BLANK-name anti DIR applies
+            // nothing anywhere — the zero-name alias is the archive's
+            // own landing path and 7zz keeps it (the measured al5/zz +
+            // al2/q rows: rc 0, no line, nothing removed, both builds,
+            // x and e); the delete law has no resolvable path here. The
+            // anti-FILE twin keeps its alias law (the al4 row).
+            if files[i].name.is_empty() && files[i].is_dir {
+                written += 1;
+                continue;
+            }
             refuse_traversing_parent_links(out_dir, &dest)
                 .map_err(|l| match l {
                     // Round-39 M1-P-13: the anti faces reword the
@@ -5217,6 +5275,253 @@ mod tests {
                 "M1-P-14: p/a lands under the fresh parent (the claimed byte loss is gone)"
             );
             assert_eq!(std::fs::read(out2.join("p/a")).unwrap(), b"A\n");
+        }
+    }
+
+    // ── Round-40 M1-P-15 (= R39-B1 + the -f fold).
+    //
+    // R39-B1 (both 7zz builds, x and e): a BLANK-name anti DIR applies
+    // NOTHING anywhere — the zero-name alias is the archive's own
+    // landing path and 7zz keeps it (the al5/zz.7z + al2/q.7z rows:
+    // rc 0, no line, nothing removed; the round-39 shape deleted the
+    // user's empty `zz/` and even the run's own landed `q/`). The
+    // anti-FILE twin keeps its alias law (the al4/q.7z row: theirs
+    // applies the delete at the alias, ours matched already).
+    //
+    // The -f fold (R38-B4, the last route): `-f IDX` on an ANTI member
+    // realizes the measured DELETE law — the pre-fix shape created a
+    // 0-byte file or truncated the user's row and worded the
+    // link/hardlink laws over a delete (a delete is not a landing).
+    // Faces measured on both builds (`7zz x arc y`):
+    // absent → nothing (rc 0); OLDY → deleted (the user's file, rc 0 —
+    // their own law); a symlink → the LINK deleted, the VIC bytes
+    // intact (the anti law overrides the M1 landing refusals); an
+    // empty dir → removed (rc 0); a non-empty dir → the standing K4
+    // kind line (theirs rc 2 ↔ ours rc 1, tree kept). `-f 1` on a
+    // landing member keeps landing row-for-row. The no-streams probe
+    // (r39b_d3) keeps its recorded boundary refusal (no bytes lost).
+    #[test]
+    fn r40_blank_anti_faces() {
+        // the blank-name anti DIR: the user's `OUT/zz/` stays on both the
+        // x and e routes (the fixture rides under a name matching the
+        // al5 copy's basename so the alias = zz)
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("zz.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_hd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("zz")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-15: the zz face lands rc 0");
+            assert!(
+                out.join("zz").is_dir(),
+                "M1-P-15: the user's zz dir is KEPT (the blank anti-dir applies nothing)"
+            );
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A\n");
+            // the anti-FILE twin at the alias (al2's q/.7z shape: the run's
+            // own q/ never deleted)
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("q.7z");
+            std::fs::write(&archive2, load_r37_fixture("r40_al2.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(&out2).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out2.join("q").is_dir(),
+                "M1-P-15: the run's own q/ lands and stays"
+            );
+        }
+        // the anti-FILE twin at the alias (al4): theirs applies the
+        // delete at the alias — the seeded `OUT/q` is GONE after the run
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("q.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_al4.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("q"), b"OLDF").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-15: the al4 face keeps the rc-Err parity: {c:?}"),
+                Err(text) => {
+                    // the measured set: the dir entry q is refused on the
+                    // seeded file (the per-entry face), the anti-FILE blank
+                    // alias delete runs at its position (the tree loses q),
+                    // and the landing members continue
+                    assert!(
+                        text.contains("Cannot create folder"),
+                        "M1-P-15: the al4 seeded face wording: {text}"
+                    );
+                }
+            }
+            assert!(
+                !out.join("q").exists(),
+                "M1-P-15: the anti-FILE twin applies the alias delete (matches 7zz)"
+            );
+        }
+        // the -f fold on diffy (y = the anti member, IDX 0)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("diffy.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_diffy.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            // absent → nothing
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-15: -f 0 absent = nothing");
+            assert!(
+                !out.join("y").exists(),
+                "M1-P-15: no phantom 0-byte y is created"
+            );
+            // OLDY → deleted (their measured rc-0 law)
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("diffy.7z");
+            std::fs::write(&archive2, load_r37_fixture("r40_diffy.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(&out2).unwrap();
+            std::fs::write(out2.join("y"), b"OLDY").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-15: -f 0 OLDY = deleted rc 0");
+            assert!(!out2.join("y").exists(), "M1-P-15: the OLDY row is deleted");
+            // symlink → the LINK deleted, the VIC intact (the anti law
+            // overrides the M1 landing refusals at a delete)
+            let vic = TempDir::new().unwrap();
+            std::fs::write(vic.path().join("vfile"), b"VICTIM").unwrap();
+            let dir3 = TempDir::new().unwrap();
+            let archive3 = dir3.path().join("diffy.7z");
+            std::fs::write(&archive3, load_r37_fixture("r40_diffy.7z")).unwrap();
+            let out3 = dir3.path().join("OUT");
+            std::fs::create_dir_all(&out3).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(vic.path().join("vfile"), out3.join("y")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive3,
+                out_dir: out3.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap();
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "M1-P-15: -f 0 symlink = the link deleted"
+            );
+            #[cfg(unix)]
+            {
+                assert!(
+                    std::fs::symlink_metadata(out3.join("y")).is_err(),
+                    "M1-P-15: the link itself is deleted (the anti law, not the landing law)"
+                );
+                assert_eq!(
+                    std::fs::read(vic.path().join("vfile")).unwrap(),
+                    b"VICTIM",
+                    "M1-P-15: the VIC bytes stay intact"
+                );
+            }
+            // a non-empty dir → the K4 kind line (theirs rc 2 ↔ ours rc 1,
+            // the tree kept)
+            let dir4 = TempDir::new().unwrap();
+            let archive4 = dir4.path().join("diffy.7z");
+            std::fs::write(&archive4, load_r37_fixture("r40_diffy.7z")).unwrap();
+            let out4 = dir4.path().join("OUT");
+            std::fs::create_dir_all(out4.join("y")).unwrap();
+            std::fs::write(out4.join("y/inner"), b"inner").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive4,
+                out_dir: out4.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-15: the -f K4 face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot delete output folder"),
+                        "M1-P-15: the K4 kind wording rides the probe face: {text}"
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(out4.join("y/inner")).unwrap(), b"inner");
+            // -f 1: the landing member z (the anti y is not selected)
+            let dir5 = TempDir::new().unwrap();
+            let archive5 = dir5.path().join("diffy.7z");
+            std::fs::write(&archive5, load_r37_fixture("r40_diffy.7z")).unwrap();
+            let out5 = dir5.path().join("OUT");
+            std::fs::create_dir_all(&out5).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive5,
+                out_dir: out5.clone(),
+                flat: false,
+                password: None,
+                member: Some(1),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out5.join("z")).unwrap(), b"Z\n");
+            assert!(
+                !out5.join("y").exists(),
+                "M1-P-15: the anti y (not selected) applies nothing on the -f 1 face"
+            );
+        }
+        // the no-streams boundary: -f on r39b_d3 keeps the standing
+        // refusal (no bytes lost either way)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d3.7z");
+            std::fs::write(&archive, load_r37_fixture("r39b_d3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-15: the no-streams probe keeps its boundary: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("no main-streams info"),
+                        "M1-P-15: the recorded boundary wording: {text}"
+                    );
+                }
+            }
         }
     }
 
