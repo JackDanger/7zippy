@@ -1965,6 +1965,15 @@ impl FdPool {
                     dest.display()
                 )));
             }
+            // The B-4 gate (round-37 M1-P-10, the measured 7zz rule): a
+            // NON-REGULAR destination (FIFO/socket/chardev/block) is
+            // REPLACED with the member file — their rc-0 row-for-row
+            // (the old shape opened the node O_WRONLY and a FIFO BLOCKED
+            // the whole run: rc 124 face). unlink it — never open the
+            // node — and the fresh create below lands.
+            if !md.is_file() && !md.is_dir() {
+                std::fs::remove_file(dest)?;
+            }
         }
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         // Refresh recency.
