@@ -1331,7 +1331,7 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
 /// mode (7zz lands `d`=700 and `d/nd`=750 verbatim; the R3_DIR-MODE
 /// general fidelity face), falling back to the created shape when the
 /// attributes carry no unix mode.
-fn apply_dir_entry(dest: &Path, attrs: Option<u32>) -> Result<(), String> {
+fn apply_dir_entry(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(), String> {
     if dest.is_file() {
         // the standing L1 face: the dir entry never deletes a user file
         return Err(format!(
@@ -1351,30 +1351,47 @@ fn apply_dir_entry(dest: &Path, attrs: Option<u32>) -> Result<(), String> {
     }
     std::fs::create_dir_all(dest)
         .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
-    apply_dir_entry_mode(dest, attrs)
+    apply_dir_entry_mode(dest, attrs, umask)
 }
 
-/// Land the header's posix dir mode when carried (mode << 16 with the
-/// FILE_ATTRIBUTE_UNIX_EXTENSION 0x8000 flag set; 7zz applies the landed
-/// modes verbatim on plain dirs and through links alike).
-fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>) -> Result<(), String> {
+/// Land the header's posix dir mode with the round-33 B2 formula
+/// `(mode | 0o700) & 0o777 & ~umask` (the measured 7zz law: a 777 dir
+/// lands 775 under umask 002; the nested 750 lands 700 under umask 077;
+/// mode 0 lands 700; no setuid/setgid/sticky survive; the EXISTING dirs
+/// re-applied). The no-unix-attr craft keeps the created shape; chmod
+/// never follows a link (apply_dir_entry refuses the symlink dest
+/// above).
+fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(), String> {
     if let Some(attrs) = attrs {
-        if attrs & 0x8000 != 0 {
-            let mut mode = (attrs >> 16) & 0xFFFF;
-            if mode & 0xF000 != 0 {
-                // apply the permission bits verbatim (the S_IFxx-typed word)
-                mode &= 0o7777;
-                if mode != 0 {
-                    std::fs::set_permissions(
-                        dest,
-                        std::os::unix::fs::PermissionsExt::from_mode(mode),
-                    )
-                    .map_err(|e| format!("cannot chmod {}: {e}", dest.display()))?;
-                }
-            }
+        if attrs & 0x8000 == 0 {
+            return Ok(());
         }
+        let word = (attrs >> 16) & 0xFFFF;
+        if word & 0xF000 == 0 {
+            return Ok(());
+        }
+        let mode = ((word | 0o700) & 0o777) & !umask;
+        std::fs::set_permissions(dest, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .map_err(|e| format!("cannot chmod {}: {e}", dest.display()))
+    } else {
+        Ok(())
     }
-    Ok(())
+}
+
+/// The process umask, measured once per run the std-only way: a mode-777
+/// temp dir lands `0o777 & ~umask`, so `umask = 0o777 & !created`. The
+/// probe creation/deletion touches nothing else.
+fn extract_umask() -> u32 {
+    let probe = std::env::temp_dir().join(format!("7zippy-umask-probe-{}", std::process::id()));
+    let created = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o777).create(&probe).ok()
+    }
+    .and_then(|()| std::fs::metadata(&probe).ok())
+    .map(|md| std::os::unix::fs::MetadataExt::mode(&md) & 0o7777)
+    .unwrap_or(0o755);
+    let _ = std::fs::remove_dir(&probe);
+    0o777 & !created
 }
 
 fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -1535,7 +1552,7 @@ fn cmd_extract(
                         dest.display()
                     ));
                 }
-                apply_dir_entry(&dest, f.attributes)?;
+                apply_dir_entry(&dest, f.attributes, extract_umask())?;
                 println!("  + {} -> {}/ (dir)", f.name, dest.display());
             } else {
                 // M1: the same link law at the empty-entry face — an empty
@@ -1626,9 +1643,7 @@ fn cmd_extract(
                     dest.display()
                 ));
             }
-            std::fs::create_dir_all(&dest)
-                .map_err(|e| format!("cannot create dir {}: {e}", dest.display()))?;
-            apply_dir_entry_mode(&dest, files[i].attributes)?;
+            apply_dir_entry(&dest, files[i].attributes, extract_umask())?;
             println!("  + {stored} -> {}/ (dir)", dest.display());
             written += 1;
             continue;
@@ -2246,6 +2261,9 @@ mod tests {
     fn m1p_directory_entry_faces() {
         let fixture_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let load = |name: &str| {
+            std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
+        };
         let dirs_bytes = std::fs::read(fixture_dir.join("r32d_dirs.7z")).unwrap();
         let dentry_bytes = std::fs::read(fixture_dir.join("r32d_dentry.7z")).unwrap();
 
@@ -2331,6 +2349,75 @@ mod tests {
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS, "the plain-dir keep face");
         assert!(out.join("d").exists(), "the entry keeps its landing");
+
+        // B2: the dir-mode = the (mode|0700)&0777&~umask formula — the
+        // committed dirs/crafts faces re-measure: the nd2-750 face landed
+        // verbatim pre-fix (the nd2 = 0o750 under a 0o077 umask would pin
+        // 750 instead of the formula's 0o700). The ro500 face: the
+        // 0o500-carrying dir entry keeps its landing AND its empty child
+        // rc 0 (0o500|0o700 = 0o700 → the walk proceeds) — the face ours
+        // rc-1-refused pre-fix.
+        let ro500_arc = dir.path().join("ro500.7z");
+        std::fs::write(&ro500_arc, load("r33_ro500empty.7z")).unwrap();
+        let out2 = dir.path().join("OUT2");
+        let code = exec_cmd(Command::Extract {
+            archive: ro500_arc,
+            out_dir: out2.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        })
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS, "the ro500 empty-child face");
+        assert!(
+            out2.join("d/e").exists(),
+            "the empty child lands through the formula dir"
+        );
+
+        // B1: the streamed dir-entry over an escaping link refuses before
+        // ANY chmod (the pre-fix face = ours rc-0 chmods the outside victim
+        // through the symlink: V touched). 7zz's face = its rc-2 canned
+        // errno=17 with the victim untouched; ours at the standing rc-1.
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victimdir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("f"), b"V").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&victim, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        let archive = dir.path().join("b777.7z");
+        std::fs::write(&archive, load("r33_b777stream.7z")).unwrap();
+        let out = dir.path().join("OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, out.join("d")).unwrap();
+        let outcome = exec_cmd(Command::Extract {
+            archive,
+            out_dir: out.clone(),
+            flat: false,
+            password: None,
+            member: None,
+        });
+        match outcome {
+            Ok(c) => panic!("M1-P-3: the streamed dir-entry face must refuse: {c:?}"),
+            Err(text) => assert!(
+                text.contains("Cannot create folder") || text.contains("escapes out_dir"),
+                "M1-P-3: the streamed-entry refusal wording: {text}"
+            ),
+        }
+        #[cfg(unix)]
+        {
+            let victim_mode =
+                std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&victim).unwrap()) & 0o7777;
+            assert_eq!(
+                victim_mode, 0o777,
+                "M1-P-3: the outside victim's mode untouched (no chmod-through)"
+            );
+            assert!(
+                !victim.join("x").exists(),
+                "M1-P-3: nothing lands at the outside dir"
+            );
+        }
     }
 
     #[test]
