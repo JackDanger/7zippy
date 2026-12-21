@@ -432,13 +432,58 @@ fn cmd_add(
             // A file that merely starts with the signature (the bare 6-byte
             // header, the truncated real archive) does not parse, and 7zz
             // answers their rc-2 open error with the bytes intact — ours
-            // mirrors at the standing rc-1 and truncates nothing. A file
-            // that parses keeps the rebuild face (rc 0).
-            if read_archive(archive, None).is_err() {
-                return Err(format!(
-                    "Cannot open the file as [7z] archive : {} exists and does not parse as an archive (7zz rc 2; ours refuses non-interactively)",
-                    archive.display()
-                ));
+            // mirrors at the standing rc-1 and truncates nothing. The
+            // round-33 M1-A-3 gate: a file that PARSES but carries
+            // TRAILING DATA (the end-header's last byte lands before EOF)
+            // is refused the same way — the round-32 sonnet's faces: one
+            // trailing byte destroyed five members at our rc 0. The
+            // header-encrypted craft (the encrypted-head in the way):
+            // ours' parser bails on the capability gap — the wording
+            // cites THEIR PROMPT face (the password ask at rc 255 with
+            // the empty stdin; they append with the right password),
+            // never a false 7zz-rc-2 cite.
+            match read_archive(archive, None) {
+                Err(e) => {
+                    let e_text = e.to_string();
+                    if e_text.contains("encrypted") || e_text.contains("AES") {
+                        return Err(format!(
+                            "Cannot append : {} is header-encrypted and ours cannot rebuild onto it non-interactively (7zz prompts for the password; ours refuses without one)",
+                            archive.display()
+                        ));
+                    }
+                    return Err(format!(
+                        "Cannot open the file as [7z] archive : {} exists and does not parse as an archive (7zz rc 2; ours refuses non-interactively)",
+                        archive.display()
+                    ));
+                }
+                Ok(parc) => {
+                    // The trailing-data faces (7zz rc 2 `There is some data
+                    // block after the end of the archive`; the bytes kept):
+                    // the end-header's last byte = 32+next_header_offset+
+                    // next_header_size; anything past it is trailing data.
+                    // (An empty-stream-only archive has no signature-end
+                    // relation? NO — every 7z carries the signature header,
+                    // the check is universal.)
+                    let bytes = std::fs::read(archive)
+                        .map_err(|e| format!("re-read {} failed: {e}", archive.display()))?;
+                    if bytes.len() >= 32 {
+                        if let Ok(sh) = crate::container::SignatureHeader::parse(
+                            bytes[..32].try_into().unwrap(),
+                        ) {
+                            let end_header_end = 32usize
+                                + sh.next_header_offset as usize
+                                + sh.next_header_size as usize;
+                            if end_header_end < bytes.len() {
+                                return Err(format!(
+                                    "There is some data block after the end of the archive : {} carries {} trailing bytes (7zz rc 2; ours refuses non-interactively)",
+                                    archive.display(),
+                                    bytes.len() - end_header_end
+                                ));
+                            }
+                        }
+                    }
+                    let _ = parc;
+                }
             }
         }
         _ => {}
@@ -4290,9 +4335,20 @@ mod tests {
     // non-archive file = the open error; their `-y` answers the same).
     // Ours mirrors at the standing rc-1: the victim keeps its bytes,
     // nothing lands outside. The fresh path keeps the create face and an
-    // existing valid archive keeps the rebuild face.
+    // existing valid archive keeps the rebuild face. Round-33 M1-A-3
+    // rides the same gate: a file that parses but carries bytes after the
+    // end header refuses (the trailing-data family; 7zz rc 2
+    // `There is some data block after the end of the archive`), and the
+    // header-encrypted craft refuses with the honest capability wording
+    // (7zz prompts for the password; ours cannot rebuild onto it
+    // non-interactively).
     #[test]
     fn m1a_add_face_link_refusals() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let load = |name: &str| {
+            std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
+        };
         let dir = TempDir::new().unwrap();
         let victim = dir.path().join("victim");
         std::fs::write(&victim, b"VICTIM").unwrap();
@@ -4401,6 +4457,75 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS, "the head100 boundary face");
+
+        // ── Round-33 M1-A-3: the TRAILING-DATA family — a file that
+        // parses but carries bytes after the end header refuses (7zz rc 2
+        // `There is some data block after the end of the archive`, the
+        // bytes kept; ours rebuilt/destroyed at rc 0 pre-fix — one
+        // trailing byte destroyed five members). The byte-exactness is
+        // the assertion: the in-way file survives the refusal verbatim.
+        for (name, expected_len) in [
+            ("r33a_pad.7z", 9296usize),
+            ("r33a_pad1.7z", 9227),
+            ("r33a_padz1.7z", 9227),
+            ("r33a_padz512.7z", 9738),
+            ("r33a_cat2.7z", 18472),
+        ] {
+            let arc = dir.path().join(name);
+            let original = load(name);
+            assert_eq!(original.len(), expected_len, "{name}: the fixture geometry");
+            std::fs::write(&arc, &original).unwrap();
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.clone(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: {name} must refuse the trailing data: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("data block after the end of the archive"),
+                    "M1-A: the trailing wording for {name}: {text}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(&arc).unwrap(),
+                original,
+                "M1-A: {name} byte-exact after the refusal"
+            );
+        }
+
+        // the header-encrypted craft in the way: the honest capability face
+        // (7zz prompts for the password at rc 255 with the empty stdin and
+        // appends with the right one; ours' parse bails on the head — the
+        // refusal never cites a false 7zz-rc-2).
+        {
+            let arc = dir.path().join("hep.7z");
+            let original = load("r33a_hep.7z");
+            std::fs::write(&arc, &original).unwrap();
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.clone(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: the header-encrypted face must refuse: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("header-encrypted") && text.contains("prompts for the password"),
+                    "M1-A: the honest encrypted wording: {text}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(&arc).unwrap(),
+                original,
+                "M1-A: the encrypted craft byte-exact after the refusal"
+            );
+        }
 
         // the dir-in-the-way face keeps its standing failure (os error 21)
         let outcome = exec_cmd(Command::Add {
