@@ -1409,7 +1409,7 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
 /// mode (7zz lands `d`=700 and `d/nd`=750 verbatim; the R3_DIR-MODE
 /// general fidelity face), falling back to the created shape when the
 /// attributes carry no unix mode.
-fn apply_dir_entry(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(), String> {
+fn apply_dir_entry(dest: &Path, attrs: Option<u32>, umask: Option<u32>) -> Result<(), String> {
     if dest.is_file() {
         // the standing L1 face: the dir entry never deletes a user file
         return Err(format!(
@@ -1438,8 +1438,17 @@ fn apply_dir_entry(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(), St
 /// mode 0 lands 700; no setuid/setgid/sticky survive; the EXISTING dirs
 /// re-applied). The no-unix-attr craft keeps the created shape; chmod
 /// never follows a link (apply_dir_entry refuses the symlink dest
-/// above).
-fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(), String> {
+/// above). The unknown-umask last resort (round-35 item-2's `None`):
+/// NO chmod at all — the created shape is the kernel's own
+/// `~umask`-shaped landing, never wider than the user's mask; the
+/// old 0o755-constant fallback is gone (a 077 user must never land a
+/// world-readable dir).
+fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: Option<u32>) -> Result<(), String> {
+    let Some(umask) = umask else {
+        // the unknown mask: keep the created shape (the kernel already
+        // applied the real one); no formula, no widening
+        return Ok(());
+    };
     if let Some(attrs) = attrs {
         if attrs & 0x8000 == 0 {
             return Ok(());
@@ -1456,29 +1465,56 @@ fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(
     }
 }
 
-/// The process umask, measured once per run the std-only way: a mode-777
-/// temp dir lands `0o777 & ~umask`, so `umask = 0o777 & !created`. The
-/// probe creation/deletion touches nothing else. The probe name is
-/// per-call unique (pid + a counter): the in-process extract harness runs
-/// tests concurrently, and a shared name raced two callers' probe
-/// create/stat/remove — the loser then read the 0o755 fallback instead
-/// of the real mask (the round-35 lane's flake).
-fn extract_umask() -> u32 {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let probe = std::env::temp_dir().join(format!(
-        "7zippy-umask-probe-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let created = {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new().mode(0o777).create(&probe).ok()
+/// The process umask, read WITHOUT a filesystem probe (the round-35
+/// rebreak's B-1: the old `7zippy-umask-probe-<pid>-<n>` shape had two
+/// defects — a broken/unwritable `$TMPDIR` made the 0o755 fallback
+/// promise a 022-world to a 077 user (their dirs landed world-readable),
+/// and the predictable shared-/tmp name let another account plant the
+/// probe dir, which ours then `remove_dir`'d — deleting a directory it
+/// did not create). The surfaces now:
+/// 1. Linux: the `Umask:` line of `/proc/self/status` — cheap, exact,
+///    no names, no removals.
+/// 2. Other unix (macOS, or a procfs-hidden Linux): the classic
+///    `umask(0)` + restore dance — two calls, exact, no names.
+/// 3. Last resort: `None` — the callers KEEP THE CREATED SHAPE (the
+///    kernel's own umask application) instead of ever guessing a
+///    constant; the extract never widens a landing beyond what the
+///    user's own mask produces.
+///
+/// The value is measured ONCE per extract run (the round-35 cache) and
+/// threaded through the dir-mode sites.
+fn extract_umask() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Some(mask) = procfs_umask() {
+        return Some(mask);
     }
-    .and_then(|()| std::fs::metadata(&probe).ok())
-    .map(|md| std::os::unix::fs::MetadataExt::mode(&md) & 0o7777)
-    .unwrap_or(0o755);
-    let _ = std::fs::remove_dir(&probe);
-    0o777 & !created
+    #[cfg(unix)]
+    unsafe {
+        // The classic dance: read the mask, put it back. The pair is the
+        // only effect and it is thread-hostile only transiently (the set
+        // window is two instructions wide); the callers hold it once per
+        // run, before any decode threads spawn. mode_t is u32 on Linux,
+        // u16 on macOS — from() covers both.
+        let old = libc::umask(0o000);
+        libc::umask(old);
+        Some((old as u32) & 0o777)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Linux: the `Umask:` line of /proc/self/status (octal, no leading 0o).
+#[cfg(target_os = "linux")]
+fn procfs_umask() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Umask:") {
+            if let Ok(mask) = u32::from_str_radix(rest.trim(), 8) {
+                return Some(mask & 0o777);
+            }
+        }
+    }
+    None
 }
 
 fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -2716,7 +2752,11 @@ mod tests {
         let m000 = load("r34_m000.7z");
         // the round-33 formula, evaluated against the ambient umask —
         // every landed dir comparison below is umask-exact
-        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        let expected = |m: u32| {
+            (m | 0o700)
+                & 0o777
+                & !extract_umask().expect("the process mask (linux/procfs or the unix dance)")
+        };
         #[cfg(unix)]
         let mode = |p: &Path| -> u32 {
             std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
@@ -2860,7 +2900,11 @@ mod tests {
         let load = |name: &str| {
             std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
         };
-        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        let expected = |m: u32| {
+            (m | 0o700)
+                & 0o777
+                & !extract_umask().expect("the process mask (linux/procfs or the unix dance)")
+        };
         #[cfg(unix)]
         let mode = |p: &Path| -> u32 {
             std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
@@ -3050,7 +3094,11 @@ mod tests {
             std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
         };
         #[cfg(unix)]
-        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        let expected = |m: u32| {
+            (m | 0o700)
+                & 0o777
+                & !extract_umask().expect("the process mask (linux/procfs or the unix dance)")
+        };
         #[cfg(unix)]
         let mode = |p: &Path| -> u32 {
             std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
@@ -3171,7 +3219,9 @@ mod tests {
             {
                 assert_eq!(
                     mode(&out.join("e")),
-                    0o777 & !extract_umask(),
+                    0o777
+                        & !extract_umask()
+                            .expect("the process mask (linux/procfs or the unix dance)"),
                     "the fresh parent rides the umask (no dir entry = no formula)"
                 );
                 assert!(
@@ -3180,6 +3230,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── Round-36 M1-P-7 (B-1): the umask surfaces are probeless —
+    // the old `7zippy-umask-probe-<pid>-<n>` shape carried two defects
+    // (the rebreak's planted face: a shared-/tmp adversary pre-empts the
+    // predictable name and ours `remove_dir`'d a dir it did not create,
+    // then promised a 022-world to a 077 user — their dirs landed 755
+    // where 7zz 25 measures 700 at the broken-TMPDIR/umask-077 face, and
+    // 755-vs-777 at the 000 face). The mechanism now: the Linux
+    // `/proc/self/status` Umask line, the classic `umask(0)`+restore
+    // dance elsewhere on unix, and `None` last — the extract keeps the
+    // kernel's own `~umask`-shaped landing instead of ever guessing a
+    // constant. The wall witnesses (both 7zz builds + ours, the live
+    // matrix at umask 077/000 x TMPDIR=/nonexistent|/proc on m777.7z):
+    // d=700 under 077 and d=777 under 000 row-for-row — measured
+    // post-fix (the pre-fix ours measured 755 in those cells).
+    #[test]
+    fn m1p7_umask_probe_faces() {
+        // the planted-dir witness: the legacy probe's exact first-call
+        // name under our pid, planted in temp_dir — the run must neither
+        // remove it nor create/remove-sweep any other probe-named path
+        // (the new mechanism never names a probe at all)
+        {
+            let plant =
+                std::env::temp_dir().join(format!("7zippy-umask-probe-{}-0", std::process::id()));
+            let planted_by_us = !plant.exists();
+            std::fs::create_dir_all(&plant).unwrap();
+            std::fs::write(plant.join("keep"), b"sentinel").unwrap();
+            let names_before: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains("umask-probe"))
+                .collect();
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m777.7z");
+            std::fs::write(&archive, load_r36()).unwrap();
+            let out = dir.path().join("OUT");
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "the planted-witness face lands rc 0"
+            );
+            assert!(
+                plant.join("keep").is_file(),
+                "M1-P-7: the planted dir survives the run (we never delete what we did not create)"
+            );
+            let names_after: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains("umask-probe"))
+                .collect();
+            assert_eq!(
+                names_before, names_after,
+                "M1-P-7: no probe-named entity appears or disappears under temp_dir"
+            );
+            if planted_by_us {
+                let _ = std::fs::remove_dir_all(&plant);
+            }
+        }
+
+        // the mechanism reads the REAL mask: on Linux the helper agrees
+        // with /proc/self/status's Umask line (the exact value, never a
+        // fallback constant)
+        #[cfg(unix)]
+        {
+            let got = extract_umask().expect("the unix mask reads exact");
+            #[cfg(target_os = "linux")]
+            {
+                let status = std::fs::read_to_string("/proc/self/status").unwrap();
+                let line = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Umask:"))
+                    .expect("the Umask line");
+                let real = u32::from_str_radix(line.trim(), 8).unwrap() & 0o777;
+                assert_eq!(got, real, "the mask is the process's own, not a guess");
+            }
+            let _ = got;
+        }
+
+        // the m777 landing faces: the fresh dirs ride the formula (a dir
+        // can never land wider than the kernel's ~mask lets the create
+        // face produce, and the formula input reads exact)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m777.7z");
+            std::fs::write(&archive, load_r36()).unwrap();
+            let out = dir.path().join("OUT");
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "the m777 face lands rc 0");
+            #[cfg(unix)]
+            {
+                let expected_mode = |m: u32| (m | 0o700) & 0o777 & !extract_umask().unwrap();
+                let mode = |p: &Path| -> u32 {
+                    std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap())
+                        & 0o7777
+                };
+                assert_eq!(mode(&out.join("d")), expected_mode(0o777));
+                assert_eq!(mode(&out.join("a")), expected_mode(0o777));
+                assert_eq!(std::fs::read(out.join("e/f")).unwrap(), b"FFFF\n");
+            }
+        }
+    }
+
+    fn load_r36() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r36_m777.7z"),
+        )
+        .expect("the m777 fixture rides the arc")
     }
 
     #[test]
