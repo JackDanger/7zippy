@@ -1163,10 +1163,14 @@ fn suffix_is_numeric_class(name: &str) -> bool {
 /// from the name FIRST, then evaluates the split rule on the remainder —
 /// `a.z01.001` peels to `a.z01` and refuses; the non-index tails keep
 /// the unpeeled remainder, so `a.z01.002` still lands `a.z01` at rc 0.
-/// A base named `.zNN` — two or more digits after `z`/`Z` with value ≥ 1 —
+/// A base named `.zNN` — two or more digits after `z`/`Z` with value in
+/// 1..=1048577, any leading-zero width —
 /// opens as a zip-split volume whose precursor zip is not here, so the
 /// whole run refuses at their rc 2 with no `out_dir` created (`x`/`e`/
-/// `l`/`t`/`-f IDX` alike; `.z1` and `.z00` are NOT split names). Ours
+/// `l`/`t`/`-f IDX` alike; `.z1` and `.z00` are NOT split names). Past
+/// the 1048577 cap the `.zNN` tail is an ordinary name and lands at the
+/// standing alias law (the round-33 K1-R-4 measured cap: a.z1048578
+/// and beyond extract rc 0, no mod-2^64 wrap). Ours
 /// mirrors at the standing rc-1, and the refusal names the peeled base
 /// the way their log prints it.
 fn split_open_refusal(archive: &Path) -> Option<String> {
@@ -1186,6 +1190,19 @@ fn split_open_refusal(archive: &Path) -> Option<String> {
     }
     if digits.bytes().all(|c| c == b'0') {
         return None; // `.z00` is not a split name (measured rc 0)
+    }
+    // the measured value cap (7zz 23/25 row-for-row): the split-open rule
+    // holds only for values 1..=1048577 — past the cap the `.zNN` tail is
+    // an ordinary name that extracts at the standing alias law (a.z1048578
+    // and the a.z1048578.001 cascade land `a`; the u64-max+ and 30-digit
+    // faces too — no mod-2^64 wrap back into the band). The fold
+    // early-outs, so no digit run ever overflows.
+    let mut value: u128 = 0;
+    for d in digits.bytes() {
+        value = value * 10 + u128::from(d - b'0');
+        if value > 1_048_577 {
+            return None;
+        }
     }
     Some(format!(
         "Cannot open the file as [zip] archive : the peeled base {peeled} opens as a zip-split volume pending its precursor (7zz rc 2, no out_dir; ours refuses non-interactively)"
@@ -4770,6 +4787,99 @@ mod tests {
                 std::fs::read(out.join("a.z01")).unwrap(),
                 b"zero",
                 "{name}: the alias lands the zero member"
+            );
+            assert_eq!(
+                std::fs::read(out.join("s")).unwrap(),
+                b"named",
+                "{name}: the named member keeps its name"
+            );
+        }
+    }
+
+    // ── Round-33 K1-R-4: the `.zN` split-open rule carries a measured
+    // UPPER VALUE CAP (7zz 23/25 row-for-row): the split refusal holds
+    // only for values 1..=1048577 (any leading-zero width — a.z0001048577
+    // refuses the same as a.z1048577, and the a.z1048577.001 cascade
+    // refuses too); past the cap the `.zNN` tail is an ordinary name and
+    // extracts at the standing alias law — 7zz rc 0, zero lands `a` and
+    // the named member keeps `s` (a.z1048578, the a.z1048578.001 cascade,
+    // a.z4294967296, the u64-max+ faces and 30-digit faces — no mod-2^64
+    // wrap back into the band). Ours over-refused every out-of-band size
+    // pre-fix (value ≥ 1 unbounded).
+    #[test]
+    fn k1r_z_value_cap() {
+        let src = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives/r28_k3_ms.7z"),
+        )
+        .expect("the ms fixture rides the arc");
+        // the refuse band (7zz rc 2, no out_dir; ours rc 1 at the standing
+        // convention) — 1048577 itself is still a split-open name
+        for name in [
+            "a.z1000000",
+            "a.z1048576",
+            "a.z1048577",
+            "a.z0001048577",
+            "a.z01048577",
+            "a.z1048577.001",
+            "a.zip.z1048577",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("K1-R-4: {name} must refuse the split-open: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("[zip] archive"),
+                    "K1-R-4: the split-open wording: {text}"
+                ),
+            }
+            assert!(
+                !out.exists(),
+                "K1-R-4: {name} refuses without creating the out_dir"
+            );
+        }
+        // the land band (7zz rc 0 both builds; zero lands `a`, named lands
+        // `s`) — the cap+1 face, the leading-zero over-cap form, the peel
+        // cascade past the cap, and the large-value faces (u64-max class
+        // and up) land as ordinary names
+        for name in [
+            "a.z1048578",
+            "a.z01048578",
+            "a.z1048579",
+            "a.z1048578.001",
+            "a.z4294967296",
+            "a.z18446744073709551615",
+            "a.z18446744073709551616",
+            "a.z18446744073709551617",
+            "a.z200000000000000000000",
+            "a.z999999999999999999999999999999",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &src).unwrap();
+            let out = dir.path().join("OUT");
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{name}: the over-cap name lands");
+            assert_eq!(
+                std::fs::read(out.join("a")).unwrap(),
+                b"zero",
+                "{name}: the zero member lands the `a` alias"
             );
             assert_eq!(
                 std::fs::read(out.join("s")).unwrap(),
