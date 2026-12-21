@@ -1458,9 +1458,18 @@ fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: u32) -> Result<(
 
 /// The process umask, measured once per run the std-only way: a mode-777
 /// temp dir lands `0o777 & ~umask`, so `umask = 0o777 & !created`. The
-/// probe creation/deletion touches nothing else.
+/// probe creation/deletion touches nothing else. The probe name is
+/// per-call unique (pid + a counter): the in-process extract harness runs
+/// tests concurrently, and a shared name raced two callers' probe
+/// create/stat/remove — the loser then read the 0o755 fallback instead
+/// of the real mask (the round-35 lane's flake).
 fn extract_umask() -> u32 {
-    let probe = std::env::temp_dir().join(format!("7zippy-umask-probe-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let probe = std::env::temp_dir().join(format!(
+        "7zippy-umask-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let created = {
         use std::os::unix::fs::DirBuilderExt as _;
         std::fs::DirBuilder::new().mode(0o777).create(&probe).ok()
@@ -1500,6 +1509,11 @@ fn cmd_extract(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let a = read_archive(archive, password)?;
+    // The umask is a constant for the whole run (the std-probe reads it
+    // once): measuring it per dir turned the two dir-modes passes into
+    // 2N probe mkdirat/rmdir pairs on the 5k-dirs shapes (the round-35
+    // lane note — re-extract walls ~40% over the round-33 profile).
+    let umask = extract_umask();
 
     // The `-f IDX` probe surface (the round-9 mission's CLI gap): run the
     // LIBRARY's per-member extract(idx) path for exactly that member and
@@ -1630,7 +1644,7 @@ fn cmd_extract(
                         dest.display()
                     ));
                 }
-                apply_dir_entry(&dest, f.attributes, extract_umask())?;
+                apply_dir_entry(&dest, f.attributes, umask)?;
                 println!("  + {} -> {}/ (dir)", f.name, dest.display());
             } else {
                 // M1: the same link law at the empty-entry face — an empty
@@ -1674,11 +1688,24 @@ fn cmd_extract(
         let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
             continue;
         };
+        // Round-35 M1-P-5: the escape law gates FIRST. The dest path's
+        // parent chain routes through refuse_traversing_parent_links (the
+        // same law the write path enforces — a bare symlink_metadata only
+        // sees the FINAL component, so the #229 pre-pass resolved OUT/L/
+        // sub through OUT/L -> VIC and fchmodatted the outside dir before
+        // the run refused: an outside side effect the ae9602c face never
+        // carried). A discovering-escape entry is skipped without any fs
+        // effect; the run's dir-entry loop refuses it later at its
+        // standing position with its own wording. Inside-pointing and
+        // plain chains keep the chmod (the measured rc-0 mirrored faces).
+        if refuse_traversing_parent_links(out_dir, &dest).is_err() {
+            continue;
+        }
         if std::fs::symlink_metadata(&dest)
             .map(|md| md.is_dir())
             .unwrap_or(false)
         {
-            let _ = apply_dir_entry_mode(&dest, f.attributes, extract_umask());
+            let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
         }
     }
     let targets = extract_file_targets(&a, out_dir, flat, archive).map_err(|e| e.to_string())?;
@@ -1745,7 +1772,7 @@ fn cmd_extract(
                     dest.display()
                 ));
             }
-            apply_dir_entry(&dest, files[i].attributes, extract_umask())?;
+            apply_dir_entry(&dest, files[i].attributes, umask)?;
             println!("  + {stored} -> {}/ (dir)", dest.display());
             written += 1;
             continue;
@@ -2665,6 +2692,190 @@ mod tests {
                 }
                 assert_eq!(std::fs::read(out.join("e/f")).unwrap(), b"FFFF\n");
                 assert_eq!(std::fs::read(out.join("a/b/c/g")).unwrap(), b"CCCC\n");
+            }
+        }
+    }
+
+    // ── Round-35 M1-P-5: the pre-pass's own escape gate — the
+    // discovering-escape dir entry is skipped WITHOUT any fs effect
+    // (the #229 pre-pass fchmodatted the outside dir THROUGH the link
+    // before the run refused: VIC/sub 700 -> 777/755 outside -oOUT was
+    // a side effect the ae9602c face never carried). The pre-pass now
+    // routes every dest through refuse_traversing_parent_links (the
+    // same law the write path enforces; a bare symlink_metadata only
+    // sees the final component) and the umask rides the once-per-run
+    // cache. 7zz 23/25 measured row-for-row (the pv/lnk panels): the
+    // refusal faces leave the outside dir exactly as found (7zz itself
+    // follows the link, so the mirrored-landings rows — the searchable
+    // pre-existing V/e at rc 0 777 — keep matching; only the escape
+    // refusal faces must lose the outside side effect).
+    #[test]
+    fn m1p_prepass_escape_faces() {
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora/fixtures/archives");
+        let load = |name: &str| {
+            std::fs::read(fixture_dir.join(name)).expect("the committed fixture rides the arc")
+        };
+        let expected = |m: u32| (m | 0o700) & 0o777 & !extract_umask();
+        #[cfg(unix)]
+        let mode = |p: &Path| -> u32 {
+            std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
+        };
+
+        // the lsub chain: OUT/L -> VIC (outside), VIC/sub pre-existing 700;
+        // the run refuses (the parent-escape wording) and VIC/sub stays 700
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("lsub.7z");
+            std::fs::write(&archive, load("r35_lsub.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            let vic = dir.path().join("VIC/sub");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(&vic).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(dir.path().join("VIC"), out.join("L")).unwrap();
+                // VIC and VIC/sub pre-exist at 0o700 (the sonnet's face):
+                // the refusing run must leave them exactly as found
+                for p in ["VIC", "VIC/sub"] {
+                    std::fs::set_permissions(
+                        dir.path().join(p),
+                        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+                    )
+                    .unwrap();
+                }
+            }
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-5: the lsub escape face must refuse: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("escapes out_dir"),
+                    "M1-P-5: the lsub wording: {text}"
+                ),
+            }
+            #[cfg(unix)]
+            assert_eq!(
+                mode(&vic),
+                0o700,
+                "M1-P-5: VIC/sub stays exactly as found (no chmod through the link)"
+            );
+            assert!(
+                !vic.join("f").exists(),
+                "M1-P-5: nothing lands at the outside dir"
+            );
+        }
+
+        // the de777y face: OUT/d -> V, V/e pre-existing 700; the run
+        // refuses the file-through-link write and V/e stays 700
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("de777y.7z");
+            std::fs::write(&archive, load("r35_de777y.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            let v = dir.path().join("V");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(v.join("e")).unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(
+                    v.join("e"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o000),
+                )
+                .unwrap();
+                std::os::unix::fs::symlink(&v, out.join("d")).unwrap();
+            }
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-5: the de777y escape face must refuse: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("escapes out_dir"),
+                    "M1-P-5: the de777y wording: {text}"
+                ),
+            }
+            #[cfg(unix)]
+            assert_eq!(
+                mode(&v.join("e")),
+                0o000,
+                "M1-P-5: V/e stays exactly as found after the refusing run"
+            );
+            #[cfg(unix)]
+            assert!(!v.join("e/y").exists(), "M1-P-5: no file lands outside");
+        }
+
+        // the keeps: the searchable pre-existing V/e with NO file member
+        // through the link (r35_de777, the no-stream route) and with the
+        // in-OUT file (r35_de777x) — 7zz follows the link and re-applies
+        // the formula, ours mirrors (these faces UNTOUCHED by the gate);
+        // the in-OUT file lands once.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("de777.7z");
+            std::fs::write(&archive, load("r35_de777.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            let v = dir.path().join("V");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(v.join("e")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&v, out.join("d")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "the de777 keep face");
+            #[cfg(unix)]
+            assert_eq!(
+                mode(&v.join("e")),
+                expected(0o777),
+                "the de777 keep: V/e re-applied through the link"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("de777x.7z");
+            std::fs::write(&archive, load("r35_de777x.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            let v = dir.path().join("V");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(v.join("e")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&v, out.join("d")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "the de777x keep face");
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    mode(&v.join("e")),
+                    expected(0o777),
+                    "the de777x keep: V/e re-applied through the link"
+                );
+                assert_eq!(
+                    std::fs::read(out.join("x")).unwrap(),
+                    b"XXXX\n",
+                    "the de777x keep: the in-OUT file lands"
+                );
             }
         }
     }
