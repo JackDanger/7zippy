@@ -1581,6 +1581,47 @@ fn procfs_umask() -> Option<u32> {
 /// `Law(...)` — the whole run refuses wherever it is read — and the real
 /// os failures as `Io(...)`, which the keep-going skipper handles per
 /// member. The text never decides anything.
+/// The B-4 gate (round-37 M1-P-10, the measured 7zz rule): a NON-REGULAR
+/// destination (FIFO/socket/chardev/block) is REPLACED with the member
+/// file — their rc-0 row-for-row (the old shape opened the node O_WRONLY
+/// and a FIFO BLOCKED the whole run: the rc-124 face). unlink it — never
+/// open the node — and the fresh create below lands. The M1 symlink /
+/// hardlink laws run before every caller of this helper, so the gate only
+/// ever sees the replace-class node types; a dir keeps its own stale-dir
+/// law.
+fn replace_nonregular_dest(dest: &Path) -> Result<(), ExtractWriteFailure> {
+    let nonregular = std::fs::symlink_metadata(dest)
+        .map(|md| !md.is_file() && !md.is_dir() && !md.is_symlink())
+        .unwrap_or(false);
+    if nonregular {
+        std::fs::remove_file(dest).map_err(|e| {
+            ExtractWriteFailure::Io(format!("cannot replace {}: {e}", dest.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// The measured 7zz replace face (round-37 M1-P-10, the emp2 writable-dir
+/// row): a read-only FILE inside a WRITABLE dir is deleted + recreated by
+/// 7zz at rc 0 (their recreated mode 644@022 / 664@000 = the landed-file
+/// formula, not a replace-specific rule). `remove_file` itself needs the
+/// dir writable, so a failing remove is the unsearchable/ro-dir face —
+/// the original EACCES keeps riding and the keep-going law skips the
+/// member with its bytes intact.
+fn replace_readonly_file(dest: &Path, err: std::io::Error, content: &[u8]) -> std::io::Result<()> {
+    if err.kind() != std::io::ErrorKind::PermissionDenied {
+        return Err(err);
+    }
+    let plain_file = std::fs::symlink_metadata(dest)
+        .map(|md| md.is_file() && !md.is_symlink())
+        .unwrap_or(false);
+    if !plain_file {
+        return Err(err);
+    }
+    std::fs::remove_file(dest)?;
+    std::fs::write(dest, content)
+}
+
 fn write_extracted_file(
     out_dir: &Path,
     dest: &Path,
@@ -1593,7 +1634,9 @@ fn write_extracted_file(
             ExtractWriteFailure::Io(format!("cannot create dir {}: {e}", parent.display()))
         })?;
     }
+    replace_nonregular_dest(dest)?;
     std::fs::write(dest, content)
+        .or_else(|e| replace_readonly_file(dest, e, content))
         .map_err(|e| ExtractWriteFailure::Io(format!("cannot write {}: {e}", dest.display())))
 }
 
@@ -1657,6 +1700,10 @@ fn cmd_extract(
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         refuse_stale_link_dest(&dest).map_err(LawRefusal::text)?;
+        // B-4: the probe face never opens a non-regular node either — a
+        // FIFO dest here BLOCKED the run forever (their face: the node is
+        // replaced rc 0). Same measured replace as write_extracted_file.
+        replace_nonregular_dest(&dest).map_err(|e| e.text())?;
         match bytes {
             Ok(bytes) => {
                 std::fs::write(&dest, &bytes)
@@ -1935,11 +1982,43 @@ fn cmd_extract(
         if files[i].is_empty || files[i].is_anti {
             // No packed data: write the zero-byte file the collect route
             // handed over (directory children and anti entries alike).
-            remove_stale_member_dir(&dest, out_dir)
-                .map_err(|e| format!("cannot replace {}: {e}", dest.display(), e = e.text()))?;
-            write_extracted_file(out_dir, &dest, b"").map_err(ExtractWriteFailure::text)?;
-            println!("  + {stored} -> {}", dest.display());
-            written += 1;
+            // The keep-going law rides the empty faces too (round-37
+            // M1-P-10 = B-3): an unsearchable dir on the empty member's
+            // path fails THAT member — 7zz keeps going and lands the
+            // rest (the emp2 measured set); the intent laws keep
+            // aborting.
+            match remove_stale_member_dir(&dest, out_dir) {
+                Err(ExtractWriteFailure::Law(l)) => {
+                    return Err(format!("cannot replace {}: {}", dest.display(), l.text()));
+                }
+                Err(ExtractWriteFailure::Io(e)) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot replace {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                    continue;
+                }
+                Ok(()) => {}
+            }
+            match write_extracted_file(out_dir, &dest, b"") {
+                Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                Err(ExtractWriteFailure::Io(e)) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                }
+                Ok(()) => {
+                    println!("  + {stored} -> {}", dest.display());
+                    written += 1;
+                }
+            }
             continue;
         }
         if decode_err.is_some() && targets_route {
@@ -2034,8 +2113,18 @@ fn cmd_extract(
                     if let Some(Some(slot)) = slots.get(i) {
                         let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
                         if zero {
-                            write_extracted_file(out_dir, &dest, b"")
-                                .map_err(ExtractWriteFailure::text)?;
+                            if let Err(ExtractWriteFailure::Io(e)) =
+                                write_extracted_file(out_dir, &dest, b"")
+                            {
+                                io_errors.push((
+                                    i,
+                                    format!(
+                                        "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                                        dest.display()
+                                    ),
+                                ));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -3702,6 +3791,198 @@ mod tests {
                 "M1-P-9: the law aborts the run (their prompt face stops mid-walk too)"
             );
         }
+    }
+
+    // ── Round-37 M1-P-10 (B-3 + B-4): the empty-file write faces ride
+    // the keep-going law, and the NON-REGULAR destinations never block.
+    //
+    // B-3 (the rebreak's emp2 face measured row-for-row both builds):
+    // 7zz 23/25 keep going on an unsearchable dir under an empty member
+    // (their rc 2 with the per-member `ERROR:` lines) — the empty-file
+    // branch (`is_empty`/`is_anti`) and the zero-length slot guard now
+    // route the per-member skipper like the streamed faces do, so
+    // w2/zz/f/z all land and the offending member keeps its bytes.
+    // The writable-dir face: 7zz REPLACES the read-only empty file
+    // (delete+recreate) landing rc 0 — the write_extracted_file
+    // fallback mirrors it; their recreated mode 644@022 / 664@000 =
+    // their landed-FILE-mode formula (the round-33 recorded residual).
+    //
+    // B-4: a FIFO or a UNIX socket at the member's destination = 7zz
+    // REPLACES the node with the regular member file rc 0 (both
+    // builds, both the LZMA2 archive and the Copy one) — the old shape
+    // O_WRONLY-opened the node: a FIFO BLOCKED the run forever (rc
+    // 124) and the socket ENXIO'd. The dest gate now unlinks the
+    // non-regular node (never opens it for write) — the M1
+    // symlink/hardlink refusals keep riding typed law faces above it.
+    // The Hang-Impossible witness: the X routes must always return
+    // here — no extraction may wait on a FIFO reader forever.
+    #[test]
+    fn m1p_nonregular_dest_faces() {
+        // B-3: emp2 with OUT/ro at 555 + ro/y a 444 OLDY empty member —
+        // ours keeps going: y keeps OLDY, w2/zz/f/z land, rc 1 with
+        // the honest per-member wording
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("emp2.7z");
+            std::fs::write(&archive, load_r37_fixture("r37_emp2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("ro")).unwrap();
+            std::fs::write(out.join("ro/y"), b"OLDY").unwrap();
+            {
+                std::fs::set_permissions(
+                    out.join("ro/y"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o444),
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    out.join("ro"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o555),
+                )
+                .unwrap();
+            }
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-10: the emp2 face stays ours' rc-1 shape: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create") && text.contains("Permission denied"),
+                        "M1-P-10: the empty-member wording: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-10: the keep-going decision: {text}"
+                    );
+                    assert!(
+                        !text.contains("invalid header"),
+                        "M1-P-10: never the header-error disguise: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("ro/y")).unwrap(),
+                b"OLDY",
+                "M1-P-10: the read-only empty dest keeps its bytes"
+            );
+            for name in ["w2", "zz", "f", "z"] {
+                assert!(
+                    out.join(name).exists(),
+                    "M1-P-10: {name} lands (the empty faces keep going)"
+                );
+            }
+        }
+
+        // B-3: the writable-dir face — 7zz replaces the 444 empty file
+        // (delete+recreate) landing rc 0 row-for-row
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("emp2.7z");
+            std::fs::write(&archive, load_r37_fixture("r37_emp2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("ro")).unwrap();
+            std::fs::write(out.join("ro/y"), b"OLDY").unwrap();
+            std::fs::set_permissions(
+                out.join("ro/y"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o444),
+            )
+            .unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "M1-P-10: the writable replace face"
+            );
+            assert_eq!(
+                std::fs::read(out.join("ro/y")).unwrap(),
+                b"",
+                "M1-P-10: y replaced with the empty member"
+            );
+            assert_eq!(std::fs::read(out.join("z")).unwrap(), b"ZZZZ\n");
+            assert_eq!(std::fs::read(out.join("f")).unwrap(), b"FFFF\n");
+        }
+
+        // B-4: the FIFO + socket faces on the LZMA2 archive — the run
+        // returns (the Hang-Impossible witness), the node is replaced
+        // with the regular member file, z lands. x- and e-routes both
+        // face the dest (the measured e-mode row rides the same writer).
+        for kind in ["fifo", "socket"] {
+            for flat in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("ro_lzma2.7z");
+                std::fs::write(&archive, load_r37_fixture("r36_ro_lzma2.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let y = out.join("y");
+                #[cfg(unix)]
+                {
+                    if kind == "fifo" {
+                        nix_fifo(&y);
+                    } else {
+                        make_unix_socket(&y);
+                    }
+                }
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                let code = match outcome {
+                    Ok(c) => c,
+                    Err(text) => panic!("M1-P-10: the {kind} face must land rc 0: {text}"),
+                };
+                assert_eq!(
+                    code,
+                    ExitCode::SUCCESS,
+                    "M1-P-10: the {kind} face lands rc 0"
+                );
+                let md = std::fs::metadata(out.join("y")).unwrap();
+                #[cfg(unix)]
+                assert!(
+                    md.is_file(),
+                    "M1-P-10: the {kind} node replaced with the regular member file"
+                );
+                assert_eq!(
+                    std::fs::read(out.join("y")).unwrap(),
+                    b"NEWY\n",
+                    "M1-P-10: the {kind} node replaced with the member bytes"
+                );
+                assert_eq!(std::fs::read(out.join("z")).unwrap(), b"ZZZZ\n");
+            }
+        }
+    }
+
+    /// Plant a FIFO node exactly (std has no mkfifo).
+    #[cfg(unix)]
+    fn nix_fifo(path: &Path) {
+        use std::process::Command as PCommand;
+        PCommand::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo rides the test env");
+    }
+
+    /// Plant a UNIX socket node exactly.
+    #[cfg(unix)]
+    fn make_unix_socket(path: &Path) {
+        std::fs::remove_file(path).ok();
+        let sock = std::os::unix::net::UnixListener::bind(path).expect("bind rides the env");
+        // keep the fd open only as long as the bind lasts; the node
+        // itself stays on disk after the listener drops
+        drop(sock);
     }
 
     fn load_r36() -> Vec<u8> {
