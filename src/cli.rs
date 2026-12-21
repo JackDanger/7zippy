@@ -1649,6 +1649,16 @@ fn replace_readonly_file(dest: &Path, err: std::io::Error, content: &[u8]) -> st
 /// `realize_anti_item` deleted the user's node there. An anti FILE
 /// keeps the round-38 delete law (file/fifo/symlink all removed, the
 /// link's target untouched).
+///
+/// Round-39 M1-P-13 (= R38-B2's close): the anti-DIR kind is the
+/// measured EMPTY-ONLY rule — a NON-EMPTY dir at an anti-dir path is
+/// LEFT IN PLACE SILENTLY (their rc 0 `Everything is Ok` face with no
+/// line at all: the d3 `d/x` seeds, row-for-row both builds) — the K4
+/// canned `Cannot delete output folder` kind belongs to the anti-FILE
+/// face only. The empty-value faces keep standing: dest == out_dir
+/// keeps the strategic refusal (never deletes our own root), an
+/// unsearchable dir cannot be probed and is treated non-empty (kept,
+/// no failure).
 fn realize_anti_item(
     out_dir: &Path,
     dest: &Path,
@@ -1657,15 +1667,23 @@ fn realize_anti_item(
     let Ok(md) = std::fs::symlink_metadata(dest) else {
         return Ok(false); // absent dest: the measured nothing face
     };
-    if member_is_dir && !md.is_dir() {
-        return Ok(false); // the anti-dir kind keeps a non-dir node (measured)
+    if member_is_dir {
+        if !md.is_dir() {
+            return Ok(false); // the anti-dir kind keeps a non-dir node (measured)
+        }
+        let non_empty = std::fs::read_dir(dest)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true); // unprobeable: treat non-empty, keep silently
+        if non_empty {
+            return Ok(false); // the measured silent keep (7zz rc 0, no line)
+        }
     }
     if md.is_symlink() || !md.is_dir() {
         return std::fs::remove_file(dest).map(|()| true).map_err(|e| {
             ExtractWriteFailure::Io(format!("cannot delete {}: {e}", dest.display()))
         });
     }
-    // The dir faces (empty-dir removal / non-empty K4 / own-root)
+    // The dir faces (empty-dir removal / anti-FILE non-empty K4 / own-root)
     remove_stale_member_dir(dest, out_dir).map(|()| true)
 }
 
@@ -1856,10 +1874,25 @@ fn cmd_extract(
                 // Round-38 M1-P-11 = B-2: the anti delete law rides the
                 // no-streams route too (the d2.7z measured face — an
                 // anti-only archive deletes the dest rc 0; ours used to
-                // skip the entry silently). The K4 `Dir` face is the
-                // run's own outcome here (no io_errors collection in
-                // this route; their rc 2 stays ours rc 1).
-                refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
+                // skip the entry silently). The strategic own-root face
+                // stays the run's own outcome here (no io_errors
+                // collection in this route; the non-empty-dir face is
+                // the measured silent keep above — no line, no failure).
+                refuse_traversing_parent_links(out_dir, &dest)
+                    .map_err(|l| match l {
+                        // Round-39 M1-P-13: the anti faces reword the
+                        // parent-escape law honestly for a delete — 7zz's
+                        // measured face deletes the files BEHIND the link
+                        // (-y, rc 0) and keeps the link; ours never escapes
+                        // out_dir. The landing wording's "7zz prompts for
+                        // the replace" is false for a delete.
+                        LawRefusal::Escape(_) => LawRefusal::Escape(format!(
+                            "Cannot delete {} : a parent directory symlink escapes out_dir (7zz's -y face deletes the files behind the link; ours never escapes out_dir)",
+                            dest.display()
+                        )),
+                        other => other,
+                    })
+                    .map_err(LawRefusal::text)?;
                 match realize_anti_item(out_dir, &dest, f.is_dir) {
                     Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
                         return Err(format!("{text} : {}", dest.display()));
@@ -2044,6 +2077,19 @@ fn cmd_extract(
             // decode, where the anti unlinked a just-landed member's
             // file (the measured rc-0 byte loss behind a false `+`).
             refuse_traversing_parent_links(out_dir, &dest)
+                .map_err(|l| match l {
+                    // Round-39 M1-P-13: the anti faces reword the
+                    // parent-escape law honestly for a delete — 7zz's
+                    // measured face deletes the files BEHIND the link
+                    // (-y, rc 0) and keeps the link; ours never escapes
+                    // out_dir. The landing wording's "7zz prompts for the
+                    // replace" is false for a delete.
+                    LawRefusal::Escape(_) => LawRefusal::Escape(format!(
+                        "Cannot delete {} : a parent directory symlink escapes out_dir (7zz's -y face deletes the files behind the link; ours never escapes out_dir)",
+                        dest.display()
+                    )),
+                    other => other,
+                })
                 .map_err(|l| law_abort_with_skips(l.text(), &io_errors))?;
             match realize_anti_item(out_dir, &dest, files[i].is_dir) {
                 Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
@@ -4792,6 +4838,233 @@ mod tests {
                 "M1-P-12: the alias anti deleted the live file and the real member re-created it"
             );
             assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A2\n");
+        }
+    }
+
+    // ── Round-39 M1-P-13 (= R38-B2 + B3): the anti-DIR routes.
+    //
+    // Both 7zz builds measured row-for-row (d3.7z the anti-only craft and
+    // diff.7z the streamed craft, x/e): an anti DIRECTORY
+    // (a) NEVER deletes a NON-DIR node at its path (the d3 `DFILE` face:
+    // rc 0, kept; the round-38 shape deleted the user's file),
+    // (b) keeps a NON-EMPTY dir at its path SILENTLY — no line, no rc
+    // divergence (the d3 `d/x` stray-inner and the `d/e=EF` faces: theirs
+    // rc 0 `Everything is Ok`; the round-38 shape answered the K4 line at
+    // rc 1),
+    // (c) removes an EMPTY dir at its path (the diff.7z pre-seeded
+    // `d/`, `d/e/` faces row-for-row),
+    // (d) is NEVER materialized by the streamed route (the empty-OUT
+    // diff.7z face: theirs lands `a a2/ z` with no `d` — ours used to
+    // create `d/ d/e/`; `#241`'s entry-order flip carries it, and an
+    // OUT/d pre-seeded as a FILE stays kept at rc 0 where the
+    // round-38 face refused "cannot create folder"),
+    // (e) the in-OUT parent-link face: the anti-FILE members delete the
+    // files BEHIND the inside-pointing link (the measured
+    // empty-after-run `real/` row-for-row) and the anti-DIR at the link
+    // keeps the LINK itself,
+    // and the parent-ESCAGPE anti face rewords the law honestly for a
+    // delete (7zz's -y face deletes the files behind the link; ours never
+    // escapes out_dir — the "7zz prompts for the replace" landing wording
+    // was false there).
+    #[test]
+    fn r39b_anti_dir_faces() {
+        // the streamed route (diff.7z): the empty-OUT face lands {a, a2/,
+        // z} and never materializes the anti dirs; a FILE at OUT/d stays
+        // kept at rc 0; a stray inner file keeps the non-empty dir
+        // silently
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("diff.7z");
+            std::fs::write(&archive, load_r37_fixture("r39b_diff.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-13: the empty-OUT diff face");
+            assert!(
+                !out.join("d").exists(),
+                "M1-P-13: the anti dir d is never materialized"
+            );
+            assert!(!out.join("d/e").exists(), "M1-P-13: the anti dir d/e too");
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A\n");
+            assert!(out.join("a2").is_dir(), "M1-P-13: the real dir entry lands");
+            // the FILE at the anti-dir path stays (B3's measured face)
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("diff.7z");
+            std::fs::write(&archive2, load_r37_fixture("r39b_diff.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(&out2).unwrap();
+            std::fs::write(out2.join("d"), b"DFILE").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "M1-P-13: the file-at-anti-dir face lands rc 0 (kept)"
+            );
+            assert_eq!(
+                std::fs::read(out2.join("d")).unwrap(),
+                b"DFILE",
+                "M1-P-13: the user file at the anti-dir path is kept"
+            );
+            // the stray-inner face: the non-empty dir keeps silently
+            let dir3 = TempDir::new().unwrap();
+            let archive3 = dir3.path().join("diff.7z");
+            std::fs::write(&archive3, load_r37_fixture("r39b_diff.7z")).unwrap();
+            let out3 = dir3.path().join("OUT");
+            std::fs::create_dir_all(out3.join("d/e")).unwrap();
+            std::fs::write(out3.join("d/e/x"), b"S").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive3,
+                out_dir: out3.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "M1-P-13: the stray-inner face keeps silently"
+            );
+            assert_eq!(
+                std::fs::read(out3.join("d/e/x")).unwrap(),
+                b"S",
+                "M1-P-13: the non-empty dir and its contents survive (no line, no failure)"
+            );
+        }
+        // the no-streams route (d3.7z): the DFILE keep, the empty-dir
+        // removal and the in-OUT link face (the inner files deleted, the
+        // link kept)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d3.7z");
+            std::fs::write(&archive, load_r37_fixture("r39b_d3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("d"), b"DFILE").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join("d")).unwrap(),
+                b"DFILE",
+                "M1-P-13: the DFILE face — the anti-dir kind keeps the file"
+            );
+            // the empty-dir removal
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("d3.7z");
+            std::fs::write(&archive2, load_r37_fixture("r39b_d3.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(out2.join("d/e")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                !out2.join("d").exists(),
+                "M1-P-13: the empty anti'd dirs are removed"
+            );
+        }
+        // the in-OUT link face
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d3.7z");
+            std::fs::write(&archive, load_r37_fixture("r39b_d3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("real/e")).unwrap();
+            std::fs::write(out.join("real/f"), b"R1").unwrap();
+            std::fs::write(out.join("real/e/g"), b"R2").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(out.join("real"), out.join("d")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            #[cfg(unix)]
+            assert!(
+                std::fs::symlink_metadata(out.join("d"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "M1-P-13: the in-OUT link itself is KEPT by the anti-dir kind"
+            );
+            #[cfg(unix)]
+            assert!(
+                !std::fs::symlink_metadata(out.join("real/f")).is_ok(),
+                "M1-P-13: the anti-FILE members delete the files behind the link"
+            );
+            #[cfg(unix)]
+            assert!(
+                std::fs::symlink_metadata(out.join("real")).is_ok(),
+                "M1-P-13: the link's target dir itself survives"
+            );
+        }
+        // the parent-ESCAPE anti face: the honest delete wording (not the
+        // landing law's prompt text), the outside victim intact, rc 1
+        {
+            let vic = TempDir::new().unwrap();
+            std::fs::write(vic.path().join("victim"), b"E1").unwrap();
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d3.7z");
+            std::fs::write(&archive, load_r37_fixture("r39b_d3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(vic.path(), out.join("d")).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-13: the escaping anti refuses the run: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("a parent directory symlink escapes out_dir"),
+                        "M1-P-13: the escape law line rides: {text}"
+                    );
+                    assert!(
+                        text.contains("Cannot delete"),
+                        "M1-P-13: the delete-flavored wording (round-39 M1-P-13): {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(vic.path().join("victim")).unwrap(),
+                b"E1",
+                "M1-P-13: the outside victim's bytes stay intact (ours never escapes out_dir)"
+            );
         }
     }
 
