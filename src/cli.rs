@@ -1292,26 +1292,82 @@ fn safe_output_path(
 /// The pass-25 B1 belt: the per-member pre-write cleanup never removes the
 /// extraction root itself (an empty-name member used to map there and
 /// `remove_dir_all` deleted the whole out dir with everything in it).
-fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), std::io::Error> {
+/// The typed intent-law refusals (round-37 M1-P-9, the structural
+/// replace of the string-sniff): the keep-going decisions read the KIND,
+/// never the error text — a destination whose path merely carries the
+/// law's words (`symlink`, `out_dir`) stays an ordinary io failure
+/// post-split, and the hardlink law's refusal text (which has no
+/// symlink-marker inside) never degrades to io-kind again.
+#[derive(Debug)]
+enum LawRefusal {
+    /// The M1 link law: the dest is a symlink.
+    Link(String),
+    /// The M1 link law: the dest shares an inode (hardlink).
+    HardLink(String),
+    /// The M1-P escape law: a parent chain leaves out_dir (dangling incl.).
+    Escape(String),
+    /// The K2/K4 dir faces: the out_dir-clobber guard, the non-empty dir.
+    Dir(String),
+}
+
+impl LawRefusal {
+    fn text(self) -> String {
+        match self {
+            LawRefusal::Link(t)
+            | LawRefusal::HardLink(t)
+            | LawRefusal::Escape(t)
+            | LawRefusal::Dir(t) => t,
+        }
+    }
+}
+
+/// The write-face failure kinds: the intent laws abort the run, the io
+/// failures keep going per member (the round-36 law's structural form).
+#[derive(Debug)]
+enum ExtractWriteFailure {
+    Law(LawRefusal),
+    Io(String),
+}
+
+impl ExtractWriteFailure {
+    fn text(self) -> String {
+        match self {
+            ExtractWriteFailure::Law(l) => l.text(),
+            ExtractWriteFailure::Io(t) => t,
+        }
+    }
+}
+
+impl From<LawRefusal> for ExtractWriteFailure {
+    fn from(l: LawRefusal) -> Self {
+        ExtractWriteFailure::Law(l)
+    }
+}
+
+fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), ExtractWriteFailure> {
     if !dest.is_dir() {
         return Ok(());
     }
     if dest == out_dir {
-        return Err(std::io::Error::other(
-            "a member owns this returned path; the extract would clobber its own out_dir",
-        ));
+        return Err(ExtractWriteFailure::Law(LawRefusal::Dir(
+            "a member owns this returned path; the extract would clobber its own out_dir"
+                .to_string(),
+        )));
     }
     // The K4 law (7zz 23/25 row-for-row): a non-empty directory is never
     // deleted — their `-y` face = the canned refusal
     // `Cannot delete output folder : errno=39 : Directory not empty : <path>`
     // with the members the user already owns left on disk. Empty
     // directories keep the standing replace face.
-    if std::fs::read_dir(dest)?.next().is_some() {
-        return Err(std::io::Error::other(
+    let non_empty = std::fs::read_dir(dest)
+        .map(|mut rd| rd.next().is_some())
+        .map_err(|e| ExtractWriteFailure::Io(e.to_string()))?;
+    if non_empty {
+        return Err(ExtractWriteFailure::Law(LawRefusal::Dir(
             "Cannot delete output folder : Directory not empty".to_string(),
-        ));
+        )));
     }
-    std::fs::remove_dir_all(dest)
+    std::fs::remove_dir_all(dest).map_err(|e| ExtractWriteFailure::Io(e.to_string()))
 }
 
 /// M1 (7zz's link law at every write face): a symlink (dangling
@@ -1320,21 +1376,25 @@ fn remove_stale_member_dir(dest: &Path, out_dir: &Path) -> Result<(), std::io::E
 /// `-y` replaces the LINK itself. Ours has no prompt route: refuse at
 /// the standing rc-1 convention (the link and its target both stay
 /// byte-exact).
-fn refuse_stale_link_dest(dest: &Path) -> Result<(), String> {
+fn refuse_stale_link_dest(dest: &Path) -> Result<(), LawRefusal> {
     match std::fs::symlink_metadata(dest) {
-        Ok(md) if md.is_symlink() => Err(format!(
+        Ok(md) if md.is_symlink() => Err(LawRefusal::Link(format!(
             "Cannot replace {} : the destination is a symlink (7zz prompts for the replace; ours refuses non-interactively)",
             dest.display()
-        )),
+        ))),
         Ok(_) => {
             #[cfg(unix)]
             {
-                let md = std::fs::metadata(dest).map_err(|e| e.to_string())?;
+                let md = std::fs::metadata(dest)
+                    .map_err(|e| LawRefusal::HardLink(format!(
+                        "cannot stat {}: {e}",
+                        dest.display()
+                    )))?;
                 if std::os::unix::fs::MetadataExt::nlink(&md) > 1 {
-                    return Err(format!(
+                    return Err(LawRefusal::HardLink(format!(
                         "Cannot replace {} : the destination is a hardlink (7zz prompts for the replace; ours refuses non-interactively)",
                         dest.display()
-                    ));
+                    )));
                 }
             }
             Ok(())
@@ -1357,7 +1417,7 @@ fn refuse_stale_link_dest(dest: &Path) -> Result<(), String> {
 /// round-30 final-path convention one level up. A dangling parent chain
 /// mirrors their measured rc-2 open error as our rc-1 refusal. The final
 /// component stays the round-30 final-path law's face.
-fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), String> {
+fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), LawRefusal> {
     let Ok(rel) = dest.strip_prefix(out_dir) else {
         return Ok(()); // dest off out_dir: not this law's shape
     };
@@ -1378,20 +1438,20 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Str
             match std::fs::canonicalize(&cur) {
                 Ok(resolved) => {
                     if !resolved.starts_with(&out_root) {
-                        return Err(format!(
+                        return Err(LawRefusal::Escape(format!(
                             "Cannot write {} : a parent directory symlink escapes out_dir (7zz prompts for the replace; ours refuses non-interactively)",
                             dest.display()
-                        ));
+                        )));
                     }
                 }
                 Err(_) => {
                     // dangling parent chain: 7zz's measured face = the
                     // rc-2 open error (`errno=2 : OUT/d/v`); ours refuses
                     // at the standing rc-1.
-                    return Err(format!(
+                    return Err(LawRefusal::Escape(format!(
                         "Cannot write {} : a parent directory is a dangling symlink (7zz rc 2 open error; ours refuses non-interactively)",
                         dest.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -1517,14 +1577,24 @@ fn procfs_umask() -> Option<u32> {
     None
 }
 
-fn write_extracted_file(out_dir: &Path, dest: &Path, content: &[u8]) -> Result<(), String> {
+/// The typed write face (round-37 M1-P-9): the intent laws come back as
+/// `Law(...)` — the whole run refuses wherever it is read — and the real
+/// os failures as `Io(...)`, which the keep-going skipper handles per
+/// member. The text never decides anything.
+fn write_extracted_file(
+    out_dir: &Path,
+    dest: &Path,
+    content: &[u8],
+) -> Result<(), ExtractWriteFailure> {
     refuse_traversing_parent_links(out_dir, dest)?;
     refuse_stale_link_dest(dest)?;
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ExtractWriteFailure::Io(format!("cannot create dir {}: {e}", parent.display()))
+        })?;
     }
-    std::fs::write(dest, content).map_err(|e| format!("cannot write {}: {e}", dest.display()))
+    std::fs::write(dest, content)
+        .map_err(|e| ExtractWriteFailure::Io(format!("cannot write {}: {e}", dest.display())))
 }
 
 // ── x / e ────────────────────────────────────────────────────────────────────
@@ -1581,12 +1651,12 @@ fn cmd_extract(
         }
         // M1-P: the parent-escape guard precedes any create through the
         // link (the single-member probe face too).
-        refuse_traversing_parent_links(out_dir, &dest)?;
+        refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        refuse_stale_link_dest(&dest)?;
+        refuse_stale_link_dest(&dest).map_err(LawRefusal::text)?;
         match bytes {
             Ok(bytes) => {
                 std::fs::write(&dest, &bytes)
@@ -1686,7 +1756,7 @@ fn cmd_extract(
                 // M1: the same link law at the empty-entry face — an empty
                 // file over a symlink still truncates the target, so land
                 // this route on the guarded writer too.
-                write_extracted_file(out_dir, &dest, b"")?;
+                write_extracted_file(out_dir, &dest, b"").map_err(ExtractWriteFailure::text)?;
                 println!("  + {} -> {} (empty)", f.name, dest.display());
             }
             n_created += 1;
@@ -1866,8 +1936,8 @@ fn cmd_extract(
             // No packed data: write the zero-byte file the collect route
             // handed over (directory children and anti entries alike).
             remove_stale_member_dir(&dest, out_dir)
-                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            write_extracted_file(out_dir, &dest, b"")?;
+                .map_err(|e| format!("cannot replace {}: {e}", dest.display(), e = e.text()))?;
+            write_extracted_file(out_dir, &dest, b"").map_err(ExtractWriteFailure::text)?;
             println!("  + {stored} -> {}", dest.display());
             written += 1;
             continue;
@@ -1894,14 +1964,11 @@ fn cmd_extract(
             match a.reader().extract_delivered(i).0 {
                 Ok(bytes) => {
                     match remove_stale_member_dir(&dest, out_dir) {
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::Other
-                                && (e.to_string().contains("Cannot delete output folder")
-                                    || e.to_string().contains("out_dir")) =>
-                        {
-                            return Err(format!("cannot replace {}: {e}", dest.display()));
+                        Err(ExtractWriteFailure::Law(l)) => {
+                            // the K4/K2 intent faces keep aborting the run
+                            return Err(format!("cannot replace {}: {}", dest.display(), l.text()));
                         }
-                        Err(e) => {
+                        Err(ExtractWriteFailure::Io(e)) => {
                             io_errors.push((
                                 i,
                                 format!(
@@ -1914,12 +1981,8 @@ fn cmd_extract(
                         Ok(()) => {}
                     }
                     match write_extracted_file(out_dir, &dest, &bytes) {
-                        Err(text)
-                            if text.contains("symlink") || text.contains("escapes out_dir") =>
-                        {
-                            return Err(text);
-                        }
-                        Err(text) => {
+                        Err(ExtractWriteFailure::Law(l)) => return Err(l.text()),
+                        Err(ExtractWriteFailure::Io(text)) => {
                             io_errors.push((
                                 i,
                                 format!(
@@ -1945,8 +2008,8 @@ fn cmd_extract(
         if let Some(pairs) = &pairs {
             // Fallback route: pairs carries content for every entry.
             remove_stale_member_dir(&dest, out_dir)
-                .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-            write_extracted_file(out_dir, &dest, &pairs[i].1)?;
+                .map_err(|e| format!("cannot replace {}: {e}", dest.display(), e = e.text()))?;
+            write_extracted_file(out_dir, &dest, &pairs[i].1).map_err(ExtractWriteFailure::text)?;
         }
         if decode_err.is_none() {
             // The keep-going members (their create chain failed, the digest
@@ -1971,7 +2034,8 @@ fn cmd_extract(
                     if let Some(Some(slot)) = slots.get(i) {
                         let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
                         if zero {
-                            write_extracted_file(out_dir, &dest, b"")?;
+                            write_extracted_file(out_dir, &dest, b"")
+                                .map_err(ExtractWriteFailure::text)?;
                         }
                     }
                 }
@@ -2097,7 +2161,7 @@ fn extract_file_targets(
         // INTENT refusals — the whole run refuses (the K2 pre-fire law,
         // round-35 item 2 keeps only the IO class going).
         refuse_traversing_parent_links(out_dir, &dest)
-            .map_err(SevenZippyError::invalid_argument)?;
+            .map_err(|l| SevenZippyError::invalid_argument(l.text()))?;
         // K2: the zero-name alias rides the 7zz replace-prompt rule — a
         // live file at the alias's destination is never overwritten
         // silently, and never deleted (their non-interactive face = the
@@ -2128,7 +2192,12 @@ fn extract_file_targets(
         // K4/K2 collision faces (a live non-empty dir at the alias, the
         // out_dir-clobber guard) ride Error::other(text) — they stay
         // whole-run refusals exactly as wired pre-rewire.
-        let parent_made = dest.parent().map(std::fs::create_dir_all).unwrap_or(Ok(()));
+        let parent_made = dest
+            .parent()
+            .map(|parent| {
+                std::fs::create_dir_all(parent).map_err(|e| ExtractWriteFailure::Io(e.to_string()))
+            })
+            .unwrap_or(Ok(()));
         let prepared = parent_made.and_then(|()| remove_stale_member_dir(&dest, out_dir));
         match prepared {
             Ok(()) => {
@@ -2140,13 +2209,13 @@ fn extract_file_targets(
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 });
             }
-            Err(e) => {
-                let is_law_face = e.kind() == std::io::ErrorKind::Other
-                    && (e.to_string().contains("Cannot delete output folder")
-                        || e.to_string().contains("out_dir"));
-                if is_law_face {
-                    return Err(SevenZippyError::Io(e));
-                }
+            Err(ExtractWriteFailure::Law(l)) => {
+                // the K4/K2 intent faces keep aborting the run (the
+                // wording rides the same "IO error:" prefix the
+                // pre-split face carried)
+                return Err(SevenZippyError::Io(std::io::Error::other(l.text())));
+            }
+            Err(ExtractWriteFailure::Io(e)) => {
                 io_errors.push((
                     i,
                     format!(
@@ -3503,6 +3572,135 @@ mod tests {
                 assert_eq!(mode(&out.join("a")), expected_mode(0o777));
                 assert_eq!(std::fs::read(out.join("e/f")).unwrap(), b"FFFF\n");
             }
+        }
+    }
+
+    fn load_r37_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("corpora/fixtures/archives")
+                .join(name),
+        )
+        .expect("the committed fixture rides the arc")
+    }
+
+    // ── Round-37 M1-P-9: the kind-detector faces — the keep-going
+    // decisions read the TYPED law kinds, never the error text (the
+    // rebreak's B-1 bait: a destination path that merely contains the
+    // law's words; the B-2 bite: the hardlink law's text has no
+    // symlink-marker inside and had degraded to io-kind).
+    //
+    // 1. `n_symlinkdir.7z` (the sonnet's craft: members e/f,
+    //    symlinkdir/x, z) with OUT/symlinkdir at 555 + symlinkdir/x
+    //    444-OLDX: an ORDINARY EACCES on a path containing "symlink"
+    //    keeps going — the run lands e/f AND z, keeps OLDX, answers
+    //    rc 1 with the io wording (their -y face rc 2; no-`-y` = theirs
+    //    rc 255 prompt face, ours rc 1 standing).
+    // 2. the hardlink face (r36_ro_lzma2 + OUT/y hardlinked to an
+    //    outside victim): the M1 hardlink law ABORTS the run — y keeps
+    //    the victim bytes, z does NOT land (their no-`-y` prompt face
+    //    stops mid-walk the same way), and the wording carries NO
+    //    keep-going text (the B-2 wording had claimed "7zz keeps
+    //    going" falsely there — 7zz prompts rc 255 no-`-y` / replaces
+    //    the link rc 0 `-y`).
+    #[test]
+    fn m1p9_typed_law_faces() {
+        // the B-1 bait face: a "symlink"-named member dir + plain EACCES
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("n.7z");
+            std::fs::write(&archive, load_r37_fixture("r37_n_symlinkdir.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("symlinkdir")).unwrap();
+            std::fs::write(out.join("symlinkdir/x"), b"OLDX\n").unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(
+                    out.join("symlinkdir/x"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o444),
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    out.join("symlinkdir"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o555),
+                )
+                .unwrap();
+            }
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-9: the bait face stays ours' rc-1 shape: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("cannot write") && text.contains("Permission denied"),
+                        "M1-P-9: the EACCES wording rides as io, not law: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-9: the keep-going decision (the bait did not re-class it): {text}"
+                    );
+                    assert!(
+                        !text.contains("is a symlink"),
+                        "M1-P-9: the bait path must not read as the law: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("z")).unwrap(),
+                b"ZZZZ\n",
+                "M1-P-9: z lands (the bait path kept going)"
+            );
+            assert_eq!(
+                std::fs::read(out.join("symlinkdir/x")).unwrap(),
+                b"OLDX\n",
+                "M1-P-9: the read-only dest keeps its bytes"
+            );
+        }
+
+        // the B-2 face: the hardlink law aborts (never skips)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("hl.7z");
+            std::fs::write(&archive, load_r37_fixture("r36_ro_lzma2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(dir.path().join("vicfile"), b"VIC").unwrap();
+            #[cfg(unix)]
+            std::fs::hard_link(dir.path().join("vicfile"), out.join("y")).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-9: the hardlink law must abort: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("the destination is a hardlink"),
+                        "M1-P-9: the hardlink wording rides as law: {text}"
+                    );
+                    assert!(
+                        !text.contains("7zz keeps going"),
+                        "M1-P-9: never the keep-going wording on the law face: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(dir.path().join("vicfile")).unwrap(),
+                b"VIC",
+                "M1-P-9: the victim's bytes stay intact (the link law)"
+            );
+            assert!(
+                !out.join("z").exists(),
+                "M1-P-9: the law aborts the run (their prompt face stops mid-walk too)"
+            );
         }
     }
 
