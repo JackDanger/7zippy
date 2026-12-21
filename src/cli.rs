@@ -1640,10 +1640,26 @@ fn replace_readonly_file(dest: &Path, err: std::io::Error, content: &[u8]) -> st
 /// of this, deleting must never run through an escaping chain).
 /// Returns whether a node was actually removed (the caller counts the
 /// realized entries); `Ok(false)` = the absent-dest nothing face.
-fn realize_anti_item(out_dir: &Path, dest: &Path) -> Result<bool, ExtractWriteFailure> {
+///
+/// Round-39 M1-P-12 (R38-B1's flip made this kind-aware, the R38-B2
+/// measured rows are the law): for an anti DIRECTORY the delete law
+/// covers a real DIRECTORY only — a FILE/symlink/other node at the
+/// anti-dir's destination is KEPT by 7zz rc 0 (the d3 DFILE, the kept
+/// `d/e=EF` file and the kept-symlink faces, both builds) — the old
+/// `realize_anti_item` deleted the user's node there. An anti FILE
+/// keeps the round-38 delete law (file/fifo/symlink all removed, the
+/// link's target untouched).
+fn realize_anti_item(
+    out_dir: &Path,
+    dest: &Path,
+    member_is_dir: bool,
+) -> Result<bool, ExtractWriteFailure> {
     let Ok(md) = std::fs::symlink_metadata(dest) else {
         return Ok(false); // absent dest: the measured nothing face
     };
+    if member_is_dir && !md.is_dir() {
+        return Ok(false); // the anti-dir kind keeps a non-dir node (measured)
+    }
     if md.is_symlink() || !md.is_dir() {
         return std::fs::remove_file(dest).map(|()| true).map_err(|e| {
             ExtractWriteFailure::Io(format!("cannot delete {}: {e}", dest.display()))
@@ -1844,7 +1860,7 @@ fn cmd_extract(
                 // run's own outcome here (no io_errors collection in
                 // this route; their rc 2 stays ours rc 1).
                 refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
-                match realize_anti_item(out_dir, &dest) {
+                match realize_anti_item(out_dir, &dest, f.is_dir) {
                     Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
                         return Err(format!("{text} : {}", dest.display()));
                     }
@@ -1922,7 +1938,7 @@ fn cmd_extract(
     // create+apply (the fresh faces), and symlink/file dests stay
     // untouched here so the dir-entry law's own refusal faces ride their
     // standing post-loop positions unchanged.
-    for f in files.iter().filter(|f| f.is_dir) {
+    for f in files.iter().filter(|f| f.is_dir && !f.is_anti) {
         let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
             continue;
         };
@@ -2004,6 +2020,62 @@ fn cmd_extract(
         // The zero-name alias's collision face itself rides extract_file_targets'
         // pre-extraction guard; this collect pass sees that route's own
         // pre-created file and must not re-fire.
+        if files[i].is_anti {
+            // Round-38 M1-P-11 = B-2: the measured 7zz delete law — an
+            // anti-item DELETES the destination (the diff/d2 seed matrix
+            // row-for-row: file/444/fifo/symlink all deleted rc 0 by
+            // both builds, nothing re-materialized, the VIC bytes stay
+            // intact through the symlink face) — ours used to write a
+            // 0-byte file here (or skip the member in the no-streams
+            // route). The escape law stays ahead of the delete (nothing
+            // escapes OUT — typed intent); the K4 `Dir` kind records
+            // per-member (their run continues past its K4 line); the
+            // other laws stay whole-run aborts.
+            // Round-39 M1-P-12 (R38-B1): the branch rides BEFORE the dir
+            // branch — an anti DIRECTORY is never "created" by the dir
+            // pass (the B3-measured contradiction); its delete law is
+            // dir-kind-aware (see realize_anti_item). And on this loop's
+            // ENTRY-ORDER position the delete lands relative to the
+            // other members' writes — the collision archives (the mv
+            // flat-collapsed d/f↔x/f shape, dup anti-then-real, the
+            // zero-name alias zn family) were routed to this collect
+            // path by extract_file_targets so that ordering holds; the
+            // streamed route reached this loop only after the whole
+            // decode, where the anti unlinked a just-landed member's
+            // file (the measured rc-0 byte loss behind a false `+`).
+            refuse_traversing_parent_links(out_dir, &dest)
+                .map_err(|l| law_abort_with_skips(l.text(), &io_errors))?;
+            match realize_anti_item(out_dir, &dest, files[i].is_dir) {
+                Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "{text} : {} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                }
+                Err(ExtractWriteFailure::Law(l)) => {
+                    return Err(law_abort_with_skips(l.text(), &io_errors));
+                }
+                Err(ExtractWriteFailure::Io(e)) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot delete {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                }
+                Ok(removed) => {
+                    if removed {
+                        println!("  - {stored} -> {} (removed)", dest.display());
+                    }
+                    written += 1;
+                }
+            }
+            continue;
+        }
         if files[i].is_dir {
             // L1 (7zz 23/25 row-for-row): a directory entry NEVER deletes a
             // user file at its own destination — their canned face =
@@ -2067,50 +2139,6 @@ fn cmd_extract(
             }
             println!("  + {stored} -> {}/ (dir)", dest.display());
             written += 1;
-            continue;
-        }
-        if files[i].is_anti {
-            // Round-38 M1-P-11 = B-2: the measured 7zz delete law — an
-            // anti-item DELETES the destination (the diff/d2 seed matrix
-            // row-for-row: file/444/fifo/symlink all deleted rc 0 by
-            // both builds, nothing re-materialized, the VIC bytes stay
-            // intact through the symlink face) — ours used to write a
-            // 0-byte file here (or skip the member in the no-streams
-            // route). The escape law stays ahead of the delete (nothing
-            // escapes OUT — typed intent); the K4 `Dir` kind records
-            // per-member (their run continues past its K4 line); the
-            // other laws stay whole-run aborts.
-            refuse_traversing_parent_links(out_dir, &dest)
-                .map_err(|l| law_abort_with_skips(l.text(), &io_errors))?;
-            match realize_anti_item(out_dir, &dest) {
-                Err(ExtractWriteFailure::Law(LawRefusal::Dir(text))) => {
-                    io_errors.push((
-                        i,
-                        format!(
-                            "{text} : {} : the member is skipped (7zz keeps going: the unaffected members land)",
-                            dest.display()
-                        ),
-                    ));
-                }
-                Err(ExtractWriteFailure::Law(l)) => {
-                    return Err(law_abort_with_skips(l.text(), &io_errors));
-                }
-                Err(ExtractWriteFailure::Io(e)) => {
-                    io_errors.push((
-                        i,
-                        format!(
-                            "Cannot delete {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
-                            dest.display()
-                        ),
-                    ));
-                }
-                Ok(removed) => {
-                    if removed {
-                        println!("  - {stored} -> {} (removed)", dest.display());
-                    }
-                    written += 1;
-                }
-            }
             continue;
         }
         if files[i].is_empty {
@@ -2475,6 +2503,45 @@ fn extract_file_targets(
                 )));
             }
         }
+    }
+    // Round-39 M1-P-12 (R38-B1): the anti-path-collision routing. An
+    // anti member whose mapped destination is shared with ANY other
+    // member (the mv flat-collapsed `d/f`↔`x/f` shape, the dup anti-
+    // then-real patches, the zero-name alias zn family) routes the
+    // COLLECT path here: the streamed route lands its members during
+    // the decode while the entry-loop anti deletes run after the whole
+    // walk, so the anti unlinked a just-landed member's file — the
+    // member's bytes rode the unlinked inode out of the namespace at
+    // rc 0 behind a false `+` line (the measured row-for-row byte loss
+    // on both 7zz builds' `f=NEWF`, `z=Z`/`a=A2` landings). The pairs
+    // route materializes everything inside the entry loop in entry
+    // order: the delete fires when the anti is reached, a member
+    // landing later re-creates the name (7zz's order model), and no
+    // stale fd/inode exists (the pairs are in-RAM, the landing reopens;
+    // the "pre-opened dest" the rebreak traced never even exists on
+    // this route).
+    let all_files = a.header().files.as_slice();
+    let mut dest_owner: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut anti_dest_collision = false;
+    for f in all_files {
+        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
+            continue; // unsafe paths fail loudly at their own writers
+        };
+        let key = dest.to_string_lossy().into_owned();
+        match dest_owner.get(&key) {
+            Some(&had_anti) => {
+                if f.is_anti || had_anti {
+                    anti_dest_collision = true;
+                    break;
+                }
+            }
+            None => {
+                dest_owner.insert(key, f.is_anti);
+            }
+        }
+    }
+    if anti_dest_collision {
+        return Ok(None);
     }
     Ok(Some(targets))
 }
@@ -4577,6 +4644,154 @@ mod tests {
                 b"OLDX",
                 "M1-P-11: the skipped member keeps its bytes"
             );
+        }
+    }
+
+    // ── Round-39 M1-P-12 (R38-B1): the anti-path-collision interleave.
+    //
+    // Both 7zz builds measured row-for-row (the rebreak's mv/dupz/dupa
+    // fixtures + the zero-name alias zn family, x and e): an anti item
+    // whose mapped destination is shared with any other member must NOT
+    // delete a member the same run lands — on the streamed route the
+    // entry-loop anti delete ran after the whole decode and unlinked a
+    // just-landed member's file (the bytes rode the unlinked inode out
+    // of the namespace at rc 0 behind a false `+` line). The collision
+    // archives route the collect path, where the entry loop owns the
+    // ENTRY-ORDER interleave: the delete fires when the anti is reached,
+    // a member landing later re-creates the name (7zz's order model —
+    // their `f=NEWF k x/` mv face and their `z=Z`/`a=A2` dup faces), and
+    // no stale fd/inode exists (the pairs are in-RAM, the landing
+    // reopens). The zero-name alias anti (zn0 under a new basename) rides
+    // the same interleave on the K2 alias path, including the measured
+    // K2-live face: the anti DELETES the user's live file at the alias
+    // (7zz rc 0, no prompt — their measured anti delete law covers the
+    // alias) and the real member re-creates it.
+    #[test]
+    fn r39_mvp_interleave_faces() {
+        for flat in [false, true] {
+            // mv: entries x(dir), d/f(ANTI), d(ANTI dir), k, x/f — the anti
+            // d/f maps onto x/f's own destination in flat mode; 7zz lands
+            // f=NEWF + k + x/ and never creates d
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("mv.7z");
+                std::fs::write(&archive, load_r37_fixture("r39_mv.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS, "M1-P-12: the mv face lands rc 0");
+                assert!(
+                    !out.join("d").exists(),
+                    "M1-P-12: the anti dir d is never created"
+                );
+                assert_eq!(
+                    std::fs::read(out.join("k")).unwrap(),
+                    b"K\n",
+                    "M1-P-12: k lands (the streamed sibling)"
+                );
+                let f = if flat {
+                    out.join("f")
+                } else {
+                    out.join("x").join("f")
+                };
+                assert_eq!(
+                    std::fs::read(&f).unwrap(),
+                    b"NEWF\n",
+                    "M1-P-12: the member from AFTER the anti lands (the interleave)"
+                );
+                assert!(out.join("x").is_dir(), "M1-P-12: the real dir entry lands");
+            }
+            // dupz: the anti z at entry 0, the real z at entry 1 — z=Z lands
+            // (the landed bytes the streamed route destroyed)
+            for (fixture, name) in [("r39_dupz.7z", "z"), ("r39_dupa.7z", "a")] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("dup.7z");
+                std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive,
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert_eq!(
+                    std::fs::read(out.join(name)).unwrap(),
+                    if name == "z" {
+                        &b"Z\n"[..]
+                    } else {
+                        &b"A2\n"[..]
+                    },
+                    "M1-P-12: the real member lands AFTER the anti deleted the path"
+                );
+                let other = if name == "z" { "a" } else { "z" };
+                assert_eq!(
+                    std::fs::read(out.join(other)).unwrap(),
+                    if other == "z" {
+                        &b"Z\n"[..]
+                    } else {
+                        &b"A2\n"[..]
+                    },
+                    "M1-P-12: the untouched member lands"
+                );
+            }
+            // the zero-name alias anti: the blank anti's dest = the archive
+            // basename alias, colliding with the real member's dest — both
+            // builds land everything (their rc-0 face)
+            {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("z.7z");
+                std::fs::write(&archive, load_r37_fixture("r39_zn0.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap();
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert_eq!(std::fs::read(out.join("z")).unwrap(), b"Z\n");
+                assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A2\n");
+            }
+        }
+        // the measured K2-live face: a live user file at the alias is
+        // DELETED by the anti (their anti delete law covers the alias —
+        // no prompt) and the real member re-creates it at rc 0
+        for (arc_name, alias) in [("z.7z", "z"), ("a.7z", "a")] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(arc_name);
+            std::fs::write(&archive, load_r37_fixture("r39_zn0.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join(alias), b"OLDF").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join("z")).unwrap(),
+                b"Z\n",
+                "M1-P-12: the alias anti deleted the live file and the real member re-created it"
+            );
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A2\n");
         }
     }
 
