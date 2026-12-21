@@ -2123,19 +2123,25 @@ fn cmd_extract(
             continue;
         }
         if files[i].is_dir {
-            // L1 (7zz 23/25 row-for-row): a directory entry NEVER deletes a
-            // user file at its own destination — their canned face =
-            // `ERROR: Cannot create folder : <dest>` (rc 2 at their
-            // convention). Ours refuses at the standing rc-1 convention;
-            // the user file stays byte-exact.
+            // L1 (7zz 23/25 row-for-row on the fd.7z face, round-40
+            // M1-P-14): a directory entry NEVER deletes a user file at
+            // its own destination; their canned face = `ERROR: Cannot
+            // create folder : <dest>` + `Sub items Errors: 1` with the
+            // run CONTINUING — the later members land (the stock -u-
+            // diff's `k` and `p/a` both landed past the refused `p`).
+            // Ours records the same refusal per member (rc parity at the
+            // standing rc-1 convention); the user file stays byte-exact.
+            // The symlink twin keeps its INTENT-abort face (round-35's
+            // boundary: only the IO class keeps going).
             if dest.is_file() {
-                return Err(law_abort_with_skips(
+                io_errors.push((
+                    i,
                     format!(
-                        "Cannot create folder : {} : a file already exists (7zz prompts; ours refuses non-interactively)",
+                        "Cannot create folder : {} : a file already exists : the entry is skipped (7zz keeps going: the unaffected members land)",
                         dest.display()
                     ),
-                    &io_errors,
                 ));
+                continue;
             }
             // The dir-entry symlink law (the r5 face): the dest itself is a
             // symlink. INTENT refusal — the whole run refuses there (the
@@ -2460,6 +2466,74 @@ fn extract_file_targets(
     let Some(_) = a.header().main_streams.as_ref() else {
         return Ok(None); // no stream region: the caller's header-loop owns it
     };
+    // Round-39 M1-P-12 (R38-B1) + Round-40 M1-P-14 (R39-B3): the
+    // anti-overlap sweep runs FIRST, before any per-member work — an
+    // archive where an anti overlaps ANY other member's mapped
+    // destination routes the COLLECT pairs path so that the entry loop
+    // owns the ENTRY-ORDER delete/land interleave (the streamed decode
+    // would land members before the entry-loop anti deletions ever run).
+    // The overlap is BOTH relations the stock 7zz `-u-` diffs expose:
+    // (a) the EXACT collision (the mv flat-collapsed `d/f`↔`x/f` shape,
+    // the dup anti-then-real patches, the zero-name alias zn family) —
+    // the measured rc-0 byte loss behind a false `+`;
+    // (b) the PARENT-OVERLAP (an anti whose path is an ancestor OF
+    // another member's path, or a member whose path is an ancestor of an
+    // anti's): the H5.7z face (an anti `p` + a member `p/a` — 7zz deletes
+    // the pre-existing file `p` at the anti's position and the later
+    // `p/a` re-creates the name fresh at rc 0, ours lost `p/a` at rc 1
+    // through the streamed pre-create standing on the deleted path) and
+    // the fd.7z dir-entry parents. No stale fd/inode ever exists on the
+    // pairs route (the pairs are in-RAM, the landing reopens).
+    let mut anti_dest_collision = false;
+    let mut dest_owner: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    {
+        let mut keys: Vec<(String, bool)> = Vec::new();
+        for f in files {
+            let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
+                continue; // unsafe paths fail loudly at their own writers
+            };
+            keys.push((dest.to_string_lossy().into_owned(), f.is_anti));
+        }
+        for (i, (ki, ai)) in keys.iter().enumerate() {
+            match dest_owner.get(ki) {
+                Some(&had_anti) => {
+                    if *ai || had_anti {
+                        anti_dest_collision = true;
+                        break;
+                    }
+                }
+                None => {
+                    dest_owner.insert(ki.clone(), *ai);
+                }
+            }
+            // the parent-overlap relations: only anti-involved pairs count —
+            // a plain dir entry + its files share ancestors everywhere.
+            let _ = i;
+        }
+        if !anti_dest_collision {
+            'outer: for (i, (ki, ai)) in keys.iter().enumerate() {
+                if !ai {
+                    continue;
+                }
+                for (j, (kj, _)) in keys.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    if kj.starts_with(ki) && kj.as_bytes().get(ki.len()) == Some(&b'/') {
+                        anti_dest_collision = true;
+                        break 'outer;
+                    }
+                    if ki.starts_with(kj) && ki.as_bytes().get(kj.len()) == Some(&b'/') {
+                        anti_dest_collision = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    if anti_dest_collision {
+        return Ok(None);
+    }
     let slots = a.header().file_substream_slots()?;
     let mut targets: Vec<Option<crate::read::ExtractTarget>> =
         (0..files.len()).map(|_| None).collect();
@@ -2549,45 +2623,6 @@ fn extract_file_targets(
                 )));
             }
         }
-    }
-    // Round-39 M1-P-12 (R38-B1): the anti-path-collision routing. An
-    // anti member whose mapped destination is shared with ANY other
-    // member (the mv flat-collapsed `d/f`↔`x/f` shape, the dup anti-
-    // then-real patches, the zero-name alias zn family) routes the
-    // COLLECT path here: the streamed route lands its members during
-    // the decode while the entry-loop anti deletes run after the whole
-    // walk, so the anti unlinked a just-landed member's file — the
-    // member's bytes rode the unlinked inode out of the namespace at
-    // rc 0 behind a false `+` line (the measured row-for-row byte loss
-    // on both 7zz builds' `f=NEWF`, `z=Z`/`a=A2` landings). The pairs
-    // route materializes everything inside the entry loop in entry
-    // order: the delete fires when the anti is reached, a member
-    // landing later re-creates the name (7zz's order model), and no
-    // stale fd/inode exists (the pairs are in-RAM, the landing reopens;
-    // the "pre-opened dest" the rebreak traced never even exists on
-    // this route).
-    let all_files = a.header().files.as_slice();
-    let mut dest_owner: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut anti_dest_collision = false;
-    for f in all_files {
-        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
-            continue; // unsafe paths fail loudly at their own writers
-        };
-        let key = dest.to_string_lossy().into_owned();
-        match dest_owner.get(&key) {
-            Some(&had_anti) => {
-                if f.is_anti || had_anti {
-                    anti_dest_collision = true;
-                    break;
-                }
-            }
-            None => {
-                dest_owner.insert(key, f.is_anti);
-            }
-        }
-    }
-    if anti_dest_collision {
-        return Ok(None);
     }
     Ok(Some(targets))
 }
@@ -5065,6 +5100,123 @@ mod tests {
                 b"E1",
                 "M1-P-13: the outside victim's bytes stay intact (ours never escapes out_dir)"
             );
+        }
+    }
+
+    // ── Round-40 M1-P-14 (R39-B2 + B3): the parent-overlap model.
+    //
+    // Both 7zz builds measured row-for-row (the fd.7z stock `-u-` diff and
+    // the H5.7z parent-overlap craft, x and e): an anti whose path is a
+    // PARENT of another member's destination — or a real dir entry whose
+    // path maps onto an anti's — rides the COLLECT route exactly like the
+    // exact-collision lanes (#241), where the entry loop owns the
+    // ENTRY-ORDER interleave:
+    // (a) the dir-entry-over-file face is the measured per-entry refusal
+    //     with the run CONTINUING (fd.7z: 7zz rc 2 with `ERROR: Cannot
+    //     create folder : OUT/p` + `Sub items Errors: 1` and `k`/`p/a`
+    //     landing; ours answers the same set at the standing rc-1 with
+    //     the per-entry line — the old whole-run L1 abort lost `k`/`p/a`);
+    // (b) a parent-path anti deletes the PRE-EXISTING node at its entry
+    //     position (the seeded `p=OP` file, both builds' rc-0 row) and
+    //     the later `p/a` re-creates the name fresh (the H5.7z face —
+    //     ours used to lose `p/a` at rc 1 through the streamed pre-create
+    //     sitting on the file the anti had not yet removed);
+    // (c) on an empty OUT the same archive lands clean (the false
+    //     "Directory not empty" line the streamed model produced for a
+    //     path the run had built itself is gone).
+    #[test]
+    fn r40_parent_overlap_faces() {
+        // the fd bytes ride the SAME set under x and e (flat: `p/a`→`OUT/a`)
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fd.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_fd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("p"), b"OLDP").unwrap();
+            std::fs::write(out.join("k"), b"OLDK").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-14: the refused dir entry records the skip: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create folder")
+                            && text.contains("a file already exists"),
+                        "M1-P-14: the canned dir-entry wording: {text}"
+                    );
+                    assert!(
+                        text.contains("the entry is skipped"),
+                        "M1-P-14: the per-entry keep-going shape (the run continues): {text}"
+                    );
+                }
+            }
+            assert!(
+                (if flat { out.join("a") } else { out.join("p/a") }).is_file(),
+                "M1-P-14: p/a re-creates the name the dir entry could not take"
+            );
+            assert_eq!(
+                std::fs::read(if flat { out.join("a") } else { out.join("p/a") }).unwrap(),
+                b"A\n",
+                "M1-P-14: the member behind the refused parent lands"
+            );
+            assert_eq!(
+                std::fs::read(out.join("k")).unwrap(),
+                b"K\n",
+                "M1-P-14: k lands after the refusal (the run continued)"
+            );
+        }
+        // H5: the anti `p` + the member `p/a` — the parent-overlap route;
+        // the empty-OUT face lands the clean set at rc 0 and the seeded
+        // `p=OP` face deletes the user's file (7zz's own measured row) and
+        // re-creates the fresh parent for the landing
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("h5.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_H5.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-14: the H5 empty-OUT face");
+            assert!(out.join("p").is_dir());
+            assert_eq!(std::fs::read(out.join("p/a")).unwrap(), b"A\n");
+            assert_eq!(std::fs::read(out.join("q/w")).unwrap(), b"W\n");
+            assert!(out.join("z").is_file(), "M1-P-14: z lands");
+            // the seeded face: the user's pre-existing `p` file is deleted
+            // (7zz's own measured row: theirs deletes it at rc 0) and
+            // `p/a` re-creates the parent fresh
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("h5.7z");
+            std::fs::write(&archive2, load_r37_fixture("r40_H5.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(&out2).unwrap();
+            std::fs::write(out2.join("p"), b"OP").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out2.join("p/a").is_file(),
+                "M1-P-14: p/a lands under the fresh parent (the claimed byte loss is gone)"
+            );
+            assert_eq!(std::fs::read(out2.join("p/a")).unwrap(), b"A\n");
         }
     }
 
