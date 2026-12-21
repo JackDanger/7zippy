@@ -1448,6 +1448,7 @@ dependencies = [
  "jumpzippier",
  "jumpzippy",
  "lazippy",
+ "libc",
  "lockzippy",
  "lzma-rust2 0.26.1",
  "memmap2",

@@ -26,6 +26,13 @@ path = "src/main.rs"
 thiserror = "1"
 crc32fast = "1"
 
+# The umask dance's exact read (the round-35 rebreak's B-1): /proc/self/
+# status covers Linux; the classic umask(0)+restore dance is the
+# non-Linux fallback. libc is already in the tree (a transitive pin);
+# the unix-only direct dep adds no new version.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Codec sub-crates (feature-gated).
 lazippy    = { version = "0.0.1", path = "../lazippy",    optional = true }
 pippyzippy = { version = "0.0.1", path = "../pippyzippy", optional = true }
