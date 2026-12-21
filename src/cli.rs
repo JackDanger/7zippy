@@ -1882,13 +1882,57 @@ fn cmd_extract(
             // its own digest; a refused one stays absent (7zz's failing-run
             // shape: intact siblings land, the corrupt member's partial
             // bytes stay 7zz-internal).
+            // Round-36 M1-P-8 (B-2, the keep-going law at the OPEN face):
+            // the rescue write's own failures are per-member too — a
+            // read-only FILE at the dest (the fd-pool's lazy open refused
+            // in-stream) fails THAT member; the surviving siblings (the
+            // later `z` after a failing `ro/x`) still land. The intent
+            // laws keep aborting: the link/traversal refusals inside
+            // write_extracted_file and the K4/K2 Error::other faces. A
+            // real-OS deletion/open failure (the 555-dir cannot-delete
+            // face, `errno=13`) skips the member honestly.
             match a.reader().extract_delivered(i).0 {
                 Ok(bytes) => {
-                    remove_stale_member_dir(&dest, out_dir)
-                        .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
-                    write_extracted_file(out_dir, &dest, &bytes)?;
-                    println!("  + {stored} -> {}", dest.display());
-                    written += 1;
+                    match remove_stale_member_dir(&dest, out_dir) {
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::Other
+                                && (e.to_string().contains("Cannot delete output folder")
+                                    || e.to_string().contains("out_dir")) =>
+                        {
+                            return Err(format!("cannot replace {}: {e}", dest.display()));
+                        }
+                        Err(e) => {
+                            io_errors.push((
+                                i,
+                                format!(
+                                    "Cannot replace {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                                    dest.display()
+                                ),
+                            ));
+                            continue;
+                        }
+                        Ok(()) => {}
+                    }
+                    match write_extracted_file(out_dir, &dest, &bytes) {
+                        Err(text)
+                            if text.contains("symlink") || text.contains("escapes out_dir") =>
+                        {
+                            return Err(text);
+                        }
+                        Err(text) => {
+                            io_errors.push((
+                                i,
+                                format!(
+                                    "Cannot create {} : {text} : the member is skipped (7zz keeps going: the unaffected members land)",
+                                    dest.display()
+                                ),
+                            ));
+                        }
+                        Ok(()) => {
+                            println!("  + {stored} -> {}", dest.display());
+                            written += 1;
+                        }
+                    }
                 }
                 Err(_) => {
                     // The refused member stays unwritten (its own gate
@@ -1949,21 +1993,26 @@ fn cmd_extract(
             println!("Unsupported Method : {name}");
         }
     }
-    // The keep-going law's tail (round-35 M1-P-6): the per-member IO
-    // faces print per member (7zz's `ERROR: ...`/`Sub items Errors: N`
-    // shape) after the run's landings; a decode failure keeps its place
-    // as the run's first refusal. The run's exit rides ours' standing
-    // per-face convention (their rc 2 with warnings ↔ ours rc 1).
+    // The keep-going law's tail (round-35 M1-P-6, the ordering riding
+    // the round-36 M1-P-8 open-face split): the per-member IO faces
+    // print per member (7zz's `ERROR: ...`/`Sub items Errors: N` shape)
+    // after the run's landings, and the run's own text = the FIRST
+    // honest per-member wording when any exists (the open-face class
+    // names the path; the raw stream abort text would read as an
+    // anonymous `IO error: …` line). A DATA-class decode failure keeps
+    // its place (the io_errors set is empty there — the writes all
+    // succeeded). The exit rides ours' standing per-face convention
+    // (their rc 2 with warnings ↔ ours rc 1).
     if !io_errors.is_empty() {
         for (_idx, msg) in &io_errors {
             eprintln!("{msg}");
         }
     }
-    if let Some(err) = decode_err {
-        return Err(err);
-    }
     if let Some((_idx, first)) = io_errors.first() {
         return Err(first.clone());
+    }
+    if let Some(err) = decode_err {
+        return Err(err);
     }
     warn_if_trailing_bytes(archive);
     Ok(ExitCode::SUCCESS)
@@ -3229,6 +3278,113 @@ mod tests {
                     "the unreachable member stays unlanded"
                 );
             }
+        }
+
+        // ── Round-36 M1-P-8 (B-2): the keep-going law at the OPEN face —
+        // r36_rox (members e/f, ro/x, z; OUT/ro=555 with OUT/ro/x=444
+        // carrying OLDX): 7zz 23/25 keep going — the per-member
+        // `Cannot delete output file : errno=13 : ro/x` ERROR line +
+        // `Sub items Errors: 1`, e/f AND z land, ro/x keeps OLDX (their
+        // rc 2; ours rc 1 with the same landed bytes and the honest
+        // per-member wording). r36_ro_lzma2 (the read-only file y=444
+        // in a WRITABLE dir): 7zz REPLACES it (their delete+recreate,
+        // rc 0) and lands z — ours the same via the fd-pool's
+        // delete+recreate fallback (the fresh create rides the default
+        // mode; their replacement mode 744 = their landed-FILE-mode
+        // formula, the round-33 recorded residual, not our replace face).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("rox.7z");
+            std::fs::write(&archive, load("r36_rox.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("ro")).unwrap();
+            std::fs::write(out.join("ro/x"), b"OLDX").unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(
+                    out.join("ro/x"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o444),
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    out.join("ro"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o555),
+                )
+                .unwrap();
+            }
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-8: the rox face stays ours' rc-1 refusal: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create") && text.contains("Permission denied"),
+                        "M1-P-8: the rox wording: {text}"
+                    );
+                    assert!(
+                        text.contains("7zz keeps going"),
+                        "M1-P-8: the keep-going semantic line: {text}"
+                    );
+                    assert!(
+                        !text.contains("invalid header"),
+                        "M1-P-8: never the header-error disguise: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("e/f")).unwrap(),
+                b"FFFF\n",
+                "M1-P-8: e/f lands"
+            );
+            assert_eq!(
+                std::fs::read(out.join("z")).unwrap(),
+                b"ZZZZ\n",
+                "M1-P-8: z lands (the mid-decode abort no longer eats it)"
+            );
+            assert_eq!(
+                std::fs::read(out.join("ro/x")).unwrap(),
+                b"OLDX",
+                "M1-P-8: the read-only dest keeps its bytes (their cannot-delete face)"
+            );
+        }
+
+        // the read-only-file REPLACE face in a writable dir: ours mirrors
+        // their delete+recreate landing (y=NEWY), rc 0
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("ro_lzma2.7z");
+            std::fs::write(&archive, load("r36_ro_lzma2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("y"), b"OLDY").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(
+                out.join("y"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o444),
+            )
+            .unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-8: the y-replace face lands");
+            assert_eq!(
+                std::fs::read(out.join("y")).unwrap(),
+                b"NEWY\n",
+                "M1-P-8: y replaced (their delete+recreate face, the fd-pool fallback)"
+            );
+            assert_eq!(std::fs::read(out.join("z")).unwrap(), b"ZZZZ\n");
+            assert_eq!(std::fs::read(out.join("a0")).unwrap(), b"AAAA\n");
+            assert_eq!(std::fs::read(out.join("e/f")).unwrap(), b"FFFF\n");
         }
     }
 

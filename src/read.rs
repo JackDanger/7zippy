@@ -1976,11 +1976,30 @@ impl FdPool {
                 return Ok(file);
             }
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dest)?;
+        let open_dest = |p: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        };
+        let file = std::sync::Arc::new(match open_dest(dest) {
+            Ok(f) => f,
+            // The 7zz replace-face fallback (round-36 M1-P-8, the
+            // ro_lzma2 read-only-file face measured row-for-row): their
+            // landing = delete + recreate when the dest's own parent is
+            // writable. The M1 link law already refused above, so the
+            // dest here is a plain regular file; the fresh create rides
+            // the default mode shape (the landed FILE-mode face is the
+            // round-33 recorded residual, not a replace-specific rule).
+            // A delete that itself fails (the 555-dir face, errno=13)
+            // propagates: the run's per-member skipper handles it.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && dest.is_file() => {
+                std::fs::remove_file(dest)?;
+                open_dest(dest)?
+            }
+            Err(e) => return Err(e),
+        });
         {
             let mut truncated = self.truncated.lock().unwrap_or_else(|p| p.into_inner());
             if truncated.insert(dest.to_path_buf()) {
@@ -1990,13 +2009,6 @@ impl FdPool {
         while entries.len() >= FD_POOL_CAP {
             entries.pop_front();
         }
-        let file = std::sync::Arc::new(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dest)?,
-        );
         entries.push_back((dest.to_path_buf(), file.clone()));
         Ok(file)
     }
