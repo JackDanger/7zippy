@@ -128,7 +128,20 @@ impl<'a> Archive<'a> {
         let header = if end_header_bytes.is_empty() {
             // NextHeaderSize=0: the signature-only archive 7zz writes for a
             // `6zz a archive.7z` with no readable inputs — zero entries, no
-            // streams, no folder geometry.
+            // streams, no folder geometry. The measured empty-header law
+            // (round-34 M1-A-4, both 7zz builds): the zero-size end header
+            // IS the signature-only encoding only at offset 0 — any other
+            // offset plants arbitrary bytes between the start header and
+            // the position the size-0 header claims, and 7zz refuses
+            // `Cannot open the file as [7z] archive` for every face (the
+            // craft with offset = EOF-32 behind 1160 bytes of user text,
+            // offset 16, offset 1 — ours read all three as the empty
+            // archive at rc 0 pre-fix and the a-face truncated them).
+            if offset != 0 {
+                return Err(SevenZippyError::invalid_signature(format!(
+                    "Cannot open the file as [7z] archive : the zero-size end header must sit directly on the start header (NextHeaderSize 0 with NextHeaderOffset {offset})"
+                )));
+            }
             Header {
                 main_streams: None,
                 packed_streams: None,
