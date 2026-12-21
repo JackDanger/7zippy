@@ -1232,23 +1232,19 @@ fn is_dot_only_member(stored: &str) -> bool {
     stored == "." || stored == "./"
 }
 
-/// Round-41 M1-P-16: the aliased/placeholder anti-DIR resolution. A
-/// BLANK-name anti dir (the archive-basename alias) or an anti dir whose
-/// name maps to the `_` placeholder (`.`, `./`, `d/.`, `d/`) applies
-/// NOTHING on any route — 7zz keeps the alias/placeholder node there
-/// (the measured al5/zz, D1-D4 and NS1/NS2 faces, both builds, x/e/-f).
+/// Round-41 M1-P-16 / Round-42 M1-P-17: the ROOT-level aliased/placeholder
+/// anti-DIR face. A BLANK-name anti dir (the archive-basename alias) or a
+/// ROOT dot/placeholder anti dir (`.`, `./` — safe_output_path's `_` node)
+/// applies NOTHING on any route — 7zz keeps the alias/placeholder node
+/// there (the measured al5/zz, D1/D2, NS1/NS2 faces, both builds, x/e/-f).
+/// The DEEP dot/zero-base names (`x/.`, `x/`…) no longer ride this skip:
+/// with the directory-entry name normalization (R41-B1, M1-P-17) they
+/// resolve to their parent dir `x` and the realize acts on it at the
+/// entry position (the measured delete-if-empty / silent-keep / D3 rows).
 /// The anti-FILE kind keeps its measured alias-delete law at the alias
-/// (the `.` seeded `_=OLD` row deletes, matching). Only the anti-DIR
-/// kind + these name shapes resolve to "no delete".
+/// (the `.` seeded `_=OLD` row deletes, matching).
 fn alias_placeholder_anti_dir(name: &str, is_dir: bool) -> bool {
-    if !is_dir {
-        return false; // the anti-FILE kind keeps the alias-delete law
-    }
-    if name.is_empty() {
-        return true; // the archive-basename alias (the al5/zz faces)
-    }
-    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    name == "." || name == "./" || last.is_empty() || last == "."
+    is_dir && (name.is_empty() || is_dot_only_member(name))
 }
 
 fn safe_output_path(
@@ -1256,6 +1252,7 @@ fn safe_output_path(
     stored: &str,
     flatten: bool,
     archive: Option<&Path>,
+    is_dir: bool,
 ) -> Option<PathBuf> {
     let rel = Path::new(stored);
     if rel.is_absolute() {
@@ -1271,6 +1268,37 @@ fn safe_output_path(
     }
     if is_dot_only_member(stored) {
         out.push("_");
+        return Some(out);
+    }
+    if is_dir {
+        // Round-42 M1-P-17 (R41-B1): 7zz drops the trailing empty or `.`
+        // components of a DIRECTORY name and acts on the parent dir
+        // itself — `x/.`, `x/`, `x/./`, `x//.`, `./x/` all act on `x`;
+        // interior `.`/empty components collapse (`a/./b` = `a//b` = `a/b`,
+        // the measured M_adotb/M_adb faces); the backslash stays a literal
+        // character so `x\.` keeps its own name (the B_bs faces). A name
+        // left with no real component rides the `_` placeholder node
+        // (the root-level D1/D2 faces keep their standing keep-face via
+        // alias_placeholder_anti_dir). Flat dir entries with nothing left
+        // land nothing (the caller skips the empty-map rows).
+        let parts: Vec<&str> = stored
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.contains(&"..") {
+            return None; // ParentDir — refuse (the standing unsafe path)
+        }
+        if parts.is_empty() {
+            out.push("_");
+            return Some(out);
+        }
+        if flatten {
+            out.push(parts[parts.len() - 1]);
+            return Some(out);
+        }
+        for p in parts {
+            out.push(p);
+        }
         return Some(out);
     }
     let last = stored.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -1298,10 +1326,10 @@ fn safe_output_path(
         out.push("_");
         return Some(out);
     }
-    // The K4 zero-basename law: a member whose final segment is empty kept
-    // its leading path and rides the `_` placeholder inside that
-    // directory (measured: `d/`, `d/.` → `OUT/d/_`), never on the
-    // directory itself.
+    // The K4 zero-basename law (FILE members only): a member whose final
+    // segment is empty kept its leading path and rides the `_` placeholder
+    // inside that directory (measured: `d/`, `d/.` → `OUT/d/_`, the F_xdot
+    // rows), never on the directory itself.
     if zero_base && mapped > 0 {
         out.push("_");
     }
@@ -1803,8 +1831,14 @@ fn cmd_extract(
         // rules the entry-loop anti branch runs (the escape law ahead,
         // the dir-kind-aware realize).
         if a.header().files[idx].is_anti {
-            let dest = safe_output_path(out_dir, &name, flat, Some(archive))
-                .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
+            let dest = safe_output_path(
+                out_dir,
+                &name,
+                flat,
+                Some(archive),
+                a.header().files[idx].is_dir,
+            )
+            .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
             refuse_traversing_parent_links(out_dir, &dest)
                 .map_err(|l| match l {
                     LawRefusal::Escape(_) => LawRefusal::Escape(format!(
@@ -1837,7 +1871,7 @@ fn cmd_extract(
         // symlink twin keeps its errno=17 intent face, and a clear path
         // realizes the dir like the entry loop does.
         if a.header().files[idx].is_dir {
-            let dest = safe_output_path(out_dir, &name, flat, Some(archive))
+            let dest = safe_output_path(out_dir, &name, flat, Some(archive), true)
                 .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
             refuse_traversing_parent_links(out_dir, &dest).map_err(LawRefusal::text)?;
             if dest.is_file() {
@@ -1869,7 +1903,7 @@ fn cmd_extract(
             Some(_) => return Err("AES support is not compiled in".to_string()),
             None => a.reader().extract_delivered(idx),
         };
-        let dest = safe_output_path(out_dir, &name, flat, Some(archive))
+        let dest = safe_output_path(out_dir, &name, flat, Some(archive), false)
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
 
         if (name.is_empty() || is_dot_only_member(&name)) && dest.is_file() {
@@ -1951,7 +1985,7 @@ fn cmd_extract(
                 // file-over-dir / -empty shapes), not this law
                 continue;
             }
-            if let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) {
+            if let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir) {
                 let key = dest.as_os_str().to_string_lossy().into_owned();
                 if landed.iter().any(|k| k == &key) {
                     return Err(format!(
@@ -1972,7 +2006,7 @@ fn cmd_extract(
         let mut n_created = 0usize;
         let mut n_removed = 0usize;
         for f in &a.header().files {
-            let dest = safe_output_path(out_dir, &f.name, flat, Some(archive))
+            let dest = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
             if f.is_anti {
                 // Round-38 M1-P-11 = B-2: the anti delete law rides the
@@ -2085,7 +2119,7 @@ fn cmd_extract(
     // untouched here so the dir-entry law's own refusal faces ride their
     // standing post-loop positions unchanged.
     for f in files.iter().filter(|f| f.is_dir && !f.is_anti) {
-        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
+        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir) else {
             continue;
         };
         // Round-35 M1-P-5: the escape law gates FIRST. The dest path's
@@ -2160,7 +2194,7 @@ fn cmd_extract(
     // already written through their targets.
     let mut written = 0usize;
     for (i, stored) in files.iter().map(|f| &f.name).enumerate() {
-        let dest = safe_output_path(out_dir, stored, flat, Some(archive))
+        let dest = safe_output_path(out_dir, stored, flat, Some(archive), files[i].is_dir)
             .ok_or_else(|| format!("unsafe path in archive: {stored:?}"))?;
 
         // The zero-name alias's collision face itself rides extract_file_targets'
@@ -2615,7 +2649,8 @@ fn extract_file_targets(
     {
         let mut keys: Vec<(String, bool)> = Vec::new();
         for f in files {
-            let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive)) else {
+            let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
+            else {
                 continue; // unsafe paths fail loudly at their own writers
             };
             keys.push((dest.to_string_lossy().into_owned(), f.is_anti));
@@ -2673,9 +2708,10 @@ fn extract_file_targets(
             continue;
         }
         let stored = &files_meta[i].name;
-        let dest = safe_output_path(out_dir, stored, flat, Some(archive)).ok_or_else(|| {
-            SevenZippyError::invalid_argument(format!("unsafe path in archive: {stored:?}"))
-        })?;
+        let dest = safe_output_path(out_dir, stored, flat, Some(archive), files_meta[i].is_dir)
+            .ok_or_else(|| {
+                SevenZippyError::invalid_argument(format!("unsafe path in archive: {stored:?}"))
+            })?;
         // M1-P: a parent-directory symlink that escapes out_dir refuses
         // before any decode write (7zz's no-`-y` replace-prompt face; the
         // inside-pointing link keeps the measured rc-0 face). These are
@@ -5770,6 +5806,212 @@ mod tests {
         }
     }
 
+    // ── Round-42 M1-P-17: the directory-entry NAME normalization.
+    //
+    // 7zz drops the trailing empty or `.` components of a DIRECTORY name
+    // and acts on the parent dir itself (`x/.`, `x/`, `x/./`, `x//.`,
+    // `./x/` all act on `x`; interior `.`/empty collapse — the measured
+    // `a/./b` = `a//b` = `a/b` faces; the backslash stays literal so
+    // `x\.` keeps its own name — the B_bs faces), and the root-level
+    // dot/blank shapes keep the alias/placeholder keep-face (the D1/D2
+    // rows). Both builds measured row-for-row:
+    // (a) a REAL dir `x/.` lands `x` on the x route and NOTHING on the e
+    //     route (no `_`, no `x` — the z23 e-twin row shows `a q w z`);
+    // (b) an ANTI dir `x/.` deletes an EXISTING EMPTY `x` (the D3/D4
+    //     faces re-measured: theirs deletes — the round-40 "kept" reading
+    //     was the placeholder-seeding artifact), keeps a NON-EMPTY `x`
+    //     (the `x/_=OLD` cell) and lands nothing when `x` is absent (the
+    //     S_a2dot no-seed face: ours' run-created `a2` was the stray);
+    // (c) `-f` on the normalized dir entries realizes `x` (not `_`): the
+    //     D3 `-f 7` face deletes the seeded empty `x`, the al5/zz `-f 7`
+    //     alias face keeps skipping rc 0;
+    // (d) NO stray `_` may appear on any route (the N_xdot/N_xsl
+    //     e-route regression: r41 landed `_ a q w z` where 7zz lands
+    //     `a q w z`).
+    #[test]
+    fn r42_dn_normalize_faces() {
+        // N_xdot: a REAL dir `x/.` followed by the ANTI `x/.`, no seed —
+        // the x route = z23's `{a q q/w z}` (no `x` at all), the e route =
+        // z23's `{a q w z}` (no `_`)
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("n.7z");
+            std::fs::write(&archive, load_r37_fixture("r42_N_xdot.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-17: the N face lands rc 0");
+            assert!(
+                !out.join("x").exists() && !out.join("x/_").exists(),
+                "M1-P-17: no `x`/`x/_` stray (the dir-entry + the anti the law acts on the parent)"
+            );
+            assert!(!out.join("_").exists(), "M1-P-17: no stray `_` dir");
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A\n");
+            assert_eq!(std::fs::read(out.join("z")).unwrap(), b"Z\n");
+            if flat {
+                assert!(
+                    out.join("w").is_file(),
+                    "M1-P-17: the e route lands the flat `w` file"
+                );
+            } else {
+                assert!(out.join("q/w").is_file(), "M1-P-17: q/w lands");
+            }
+        }
+        // S_a2dot: the REAL dir `a2` + the ANTI `a2/.`, no seed — the
+        // run-created `a2` is removed at the anti's entry position (the
+        // r41 stray face is gone)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("s.7z");
+            std::fs::write(&archive, load_r37_fixture("r42_S_a2dot.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                !out.join("a2").exists(),
+                "M1-P-17: the anti acts on a2 and removes it at the entry position"
+            );
+            assert_eq!(std::fs::read(out.join("a")).unwrap(), b"A\n");
+        }
+        // D3: the anti `x/.` with the seeded EMPTY `x` = deleted; with
+        // non-empty `x/_=OLD` = kept silently
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d3.7z");
+            std::fs::write(&archive, load_r37_fixture("r42_D3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(out.join("x")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                !out.join("x").exists(),
+                "M1-P-17: the seeded empty x is deleted by the anti (7zz's law)"
+            );
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("d3.7z");
+            std::fs::write(&archive2, load_r37_fixture("r42_D3.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(out2.join("x")).unwrap();
+            std::fs::write(out2.join("x/_"), b"OLD").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out2.join("x/_")).unwrap(),
+                b"OLD",
+                "M1-P-16 cell: the non-empty x keeps silently (verified without regression)"
+            );
+            // -f 7 on the same anti: the delete-if-empty goes through the
+            // normalized dest
+            let dir3 = TempDir::new().unwrap();
+            let archive3 = dir3.path().join("d3.7z");
+            std::fs::write(&archive3, load_r37_fixture("r42_D3.7z")).unwrap();
+            let out3 = dir3.path().join("OUT");
+            std::fs::create_dir_all(out3.join("x")).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive3,
+                out_dir: out3.clone(),
+                flat: false,
+                password: None,
+                member: Some(7),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "M1-P-17: the -f face realizes x");
+            assert!(
+                !out3.join("x").exists(),
+                "M1-P-17: the -f probe deleted the seeded empty x (theirs rc0 deleted)"
+            );
+        }
+        // the multilevel strips: `a/b/.`, `a/./b`, `a//b` act on `a/b` —
+        // no `a/b/_` stray may land on any face (the M-abb face's landed
+        // tail = the standing K4 abort convention, recorded as-is)
+        for arc in ["r42_M_abb.7z", "r42_M_adotb.7z", "r42_M_adb.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m.7z");
+            std::fs::write(&archive, load_r37_fixture(arc)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            if let Ok(code) = outcome {
+                assert!(code == ExitCode::SUCCESS || code == ExitCode::FAILURE);
+            }
+            assert!(
+                out.join("a").join("b").is_dir(),
+                "M1-P-17: a/b lands in every multilevel shape"
+            );
+            assert!(
+                !out.join("a").join("b").join("_").exists(),
+                "M1-P-17: no `a/b/_` stray lands on the multilevel faces"
+            );
+        }
+        // the -f dir-entry refusals: fd -f 0 keeps the L1 wording with
+        // the user's file byte-exact (the pre-fix truncation face)
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fd.7z");
+            std::fs::write(&archive, load_r37_fixture("r40_fd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("p"), b"OLDP").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(0),
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-17: the fd -f dir face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot create folder")
+                            && text.contains("a file already exists"),
+                        "M1-P-17: the L1 wording on the probe route: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("p")).unwrap(),
+                b"OLDP",
+                "M1-P-17: the user's file stays byte-exact"
+            );
+        }
+    }
+
     fn load_r36() -> Vec<u8> {
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5824,10 +6066,15 @@ mod tests {
     #[test]
     fn extract_rejects_path_escape() {
         // `x` must refuse to write outside the output dir
-        assert!(safe_output_path(Path::new("/out"), "../../../etc/passwd", false, None).is_none());
-        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false, None).is_none());
-        assert!(safe_output_path(Path::new("/out"), "sub/dir/file.txt", false, None).is_some());
-        assert!(safe_output_path(Path::new("/out"), "flat.bin", false, None).is_some());
+        assert!(
+            safe_output_path(Path::new("/out"), "../../../etc/passwd", false, None, false)
+                .is_none()
+        );
+        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false, None, false).is_none());
+        assert!(
+            safe_output_path(Path::new("/out"), "sub/dir/file.txt", false, None, false).is_some()
+        );
+        assert!(safe_output_path(Path::new("/out"), "flat.bin", false, None, false).is_some());
     }
 
     #[test]
