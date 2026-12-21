@@ -464,21 +464,37 @@ fn cmd_add(
                     // (An empty-stream-only archive has no signature-end
                     // relation? NO — every 7z carries the signature header,
                     // the check is universal.)
-                    let bytes = std::fs::read(archive)
-                        .map_err(|e| format!("re-read {} failed: {e}", archive.display()))?;
-                    if bytes.len() >= 32 {
-                        if let Ok(sh) = crate::container::SignatureHeader::parse(
-                            bytes[..32].try_into().unwrap(),
-                        ) {
-                            let end_header_end = 32usize
-                                + sh.next_header_offset as usize
-                                + sh.next_header_size as usize;
-                            if end_header_end < bytes.len() {
-                                return Err(format!(
-                                    "There is some data block after the end of the archive : {} carries {} trailing bytes (7zz rc 2; ours refuses non-interactively)",
-                                    archive.display(),
-                                    bytes.len() - end_header_end
-                                ));
+                    //
+                    // The round-34 M1-A-4 memory bound: the file LENGTH
+                    // comes from the metadata FIRST and the trailing
+                    // refusal fires before anything is read — the gate
+                    // reads ONLY the 32-byte signature header and derives
+                    // the span arithmetically (u64 checked math, so the
+                    // 2^64-32 offset faces can't overflow). The pre-fix
+                    // std::fs::read slurped the whole file: refusing a
+                    // +5 GiB trailing face blew maxrss to 5.0 GiB where
+                    // 7zz measures ~6 MB.
+                    let len = std::fs::metadata(archive)
+                        .map_err(|e| format!("cannot stat {} : {e}", archive.display()))?
+                        .len();
+                    if len >= 32 {
+                        use std::io::Read as _;
+                        let mut head = [0u8; 32];
+                        std::fs::File::open(archive)
+                            .and_then(|mut f| f.read_exact(&mut head))
+                            .map_err(|e| format!("re-read {} failed: {e}", archive.display()))?;
+                        if let Ok(sh) = crate::container::SignatureHeader::parse(&head) {
+                            let end_header_end = 32u64
+                                .checked_add(sh.next_header_offset)
+                                .and_then(|v| v.checked_add(sh.next_header_size));
+                            if let Some(end_header_end) = end_header_end {
+                                if end_header_end < len {
+                                    return Err(format!(
+                                        "There is some data block after the end of the archive : {} carries {} trailing bytes (7zz rc 2; ours refuses non-interactively)",
+                                        archive.display(),
+                                        len - end_header_end
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4542,6 +4558,145 @@ mod tests {
                 original,
                 "M1-A: the encrypted craft byte-exact after the refusal"
             );
+        }
+
+        // ── Round-34 M1-A-4: the zero-size-end-header family — the
+        // signature-only archive encoding is offset-0 ONLY. Any other
+        // offset plants bytes between the start header and where the
+        // size-0 end header claims to sit, so the file IS NOT an
+        // archive: 7zz answers `Cannot open the file as [7z] archive`
+        // (their rc 2, the bytes intact) on the rebuild face AND the
+        // read face, where ours pre-fix read the shape as the EMPTY
+        // archive (the list face printed 0 file(s) at rc 0) and the
+        // rebuild truncated the 1192-byte craft to a 96-byte archive.
+        // The trailing gate is now size-bounded too: the refusal reads
+        // the metadata length + the 32-byte header only — the +5 GiB
+        // trailing face refuses at maxrss ~2.6 MB (7zz measures
+        // ~5.5 MB) where the pre-fix std::fs::read slurp blew 5.0 GiB.
+        for (name, expected_len) in [
+            ("r34_zhdr_doc.7z", 1192usize),
+            ("r34_zhdr_multi.7z", 18472),
+            ("r34_zhdr_emptyN.7z", 48),
+            ("r34_zhdr_off1.7z", 33),
+        ] {
+            let arc = dir.path().join(name);
+            let original = load(name);
+            assert_eq!(original.len(), expected_len, "{name}: the fixture geometry");
+            std::fs::write(&arc, &original).unwrap();
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.clone(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: {name} must refuse the zero-size-header claim: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Cannot open the file as [7z] archive"),
+                    "M1-A: the is-not-archive wording for {name}: {text}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(&arc).unwrap(),
+                original,
+                "M1-A: {name} byte-exact after the refusal"
+            );
+            // the read face rides the same law: the list face refuses
+            let outcome = exec_cmd(Command::List {
+                archive: arc.clone(),
+                password: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-A: {name} must refuse the read face: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("zero-size end header"),
+                    "M1-A: the read-side wording for {name}: {text}"
+                ),
+            }
+        }
+        // the keeps: offset past EOF and the 2^64-32 offset refuse (the
+        // truncation/overflow faces — the span check and the u64-wrapped
+        // claim both answer 7zz's rc 2 at ours rc 1)
+        for name in ["r34_zhdr_short.7z", "r34_zhdr_huge.7z"] {
+            let arc = dir.path().join(name);
+            let original = load(name);
+            std::fs::write(&arc, &original).unwrap();
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.clone(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            assert!(outcome.is_err(), "M1-A: {name} keeps the a-face refusal");
+            assert_eq!(
+                std::fs::read(&arc).unwrap(),
+                original,
+                "M1-A: {name} byte-exact after the refusal"
+            );
+            assert!(
+                exec_cmd(Command::List {
+                    archive: arc,
+                    password: None,
+                })
+                .is_err(),
+                "M1-A: {name} keeps the read-side refusal"
+            );
+        }
+        // the documented CLASSES-SPLIT face: offset 0, size 0, a nonzero
+        // NextHeaderCRC — 7zz 23.01 accepts and appends (their rc 0 both
+        // faces), 7zz 25.01 refuses rc 2; ours takes the refuse side at
+        // the CRC-literal check (the empty end header's crc32 is 0) and
+        // answers rc 1 — the recorded boundary, no action.
+        {
+            let arc = dir.path().join("crc.7z");
+            let original = load("r34_zhdr_crc.7z");
+            std::fs::write(&arc, &original).unwrap();
+            let outcome = exec_cmd(Command::Add {
+                archive: arc.clone(),
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            });
+            assert!(
+                outcome.is_err(),
+                "M1-A: the crc split face keeps ours' refuse side"
+            );
+            assert_eq!(
+                std::fs::read(&arc).unwrap(),
+                original,
+                "M1-A: the crc face byte-exact after the refusal"
+            );
+            assert!(
+                exec_cmd(Command::List {
+                    archive: arc,
+                    password: None,
+                })
+                .is_err(),
+                "M1-A: the crc face keeps the read-side refusal"
+            );
+        }
+        // the offset-0 keep control: the signature-only archive stays the
+        // empty archive — 7zz appends rc 0 (both builds), ours keeps the
+        // rebuild face rc 0
+        {
+            let arc = dir.path().join("empty32.7z");
+            std::fs::write(&arc, load("r34_empty32.7z")).unwrap();
+            let code = exec_cmd(Command::Add {
+                archive: arc,
+                files: vec![in_file.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "the offset-0 empty keep face");
         }
 
         // the dir-in-the-way face keeps its standing failure (os error 21)
