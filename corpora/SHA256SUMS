@@ -36,3 +36,8 @@ TODO_VERIFY_calgary.tar
 149e1a60f8d08ee12ec8957af6943c32349868b71fb662dd711f98a2a67b76e7  fixtures/archives/r47_realff.7z
 a9866e8938b8b01c25d75d1c70abe4da2da8b16b9f8120ef485f3157cb03179c  fixtures/archives/r47_sur.7z
 b75e7048e306846d6964a80d58fd15caf9cb650242d91867fa37084b58d95f65  fixtures/archives/r47_sur2.7z
+
+# Round-48 stored-attr-mode fixtures (r48_file_attr_faces row; /tmp/rb48):
+b23302145c68db1c9b91e78769c3887be688a9ac9caf9c2c6344da7bb6dfadb9  fixtures/archives/r48_b3.7z
+1a15136d74cb72e7b833215adb67d25368dfc49eaa12fdd500f3a9a5267d1123  fixtures/archives/r48_modes.7z
+0a9aa98c8b4a3b36bdb632dcbda62456e279a50fb6b243dc40e00686bb256585  fixtures/archives/r48_zero.7z
