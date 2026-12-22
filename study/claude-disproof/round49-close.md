@@ -48,3 +48,17 @@ at the pushed head: `-or\xFF` lands `r\xFF` raw on ours = 7zz.
 `a4_compound [23, 3, 3, 1760]` (trio `zfleet-DL-546f764-1797939467`, digest
 `fd21faa0866b6c3b`). The lane's own pre-merge receipt rode the PR
 (`zfleet-DL-50a0d16-1797931814`, digest `469a5dea4160658b`).
+## The sonnet re-break verdict (BANKED, driving round-50)
+
+**BROKEN — R50-B1** (new class beside the fix; banked verbatim in
+`round49-rebreak.md`): the round-47 lossless decode regression at
+`push_wtf8_codepoint` — a valid surrogate PAIR decodes to U+10000+ but
+pushes through the 3-byte mask writer (emoji U+1F600 lands FF 98 80;
+U+10FFFF aliases to U+FFFF = a different VALID name; two astral names
+collide rc 1, the clean members lost; the realistic 𝕐野-name case
+overwrites an unrelated live file at rc 0 where 7zz keeps LIVE and lands
+the astral name beside it). Everything else the sonnet attacked held:
+the round-49 store bijection across 22 name sets (128 band chars vs 128
+raw bytes included), the anti under the band-named dirs, `-f` lossy
+selections, the argv carriers, the r49 fixtures, l/t parity. Round-50 is
+in the lane's hands.
