@@ -60,3 +60,10 @@ bec3b13ba72319e6d926b72f8a90c3ab8622b53fa3940092839b9f3b19fb210e  fixtures/archi
 # Round-51 stored-zero-attrs fixture (r51_faces; the `7zz a -si` craft
 # b5ce25851c1e5a7812cfb0d96b2305053437663999553e86f39760804af9c646):
 b5ce25851c1e5a7812cfb0d96b2305053437663999553e86f39760804af9c646  fixtures/archives/r51_si.7z
+
+# Round-52 attrs faces (r52_faces; the sonnet's mk7z crafts + their b4
+# `7zz a` craft):
+836cc70a000b346a5739874e49d71964a64e78a4cbd41d5b3824047ba837c6db  fixtures/archives/r52_b1_notype.7z
+84d455e6ef4e9997bfaa45ce5afcb84d66f2793d382d150df50ec33035f5cc4d  fixtures/archives/r52_b2_special.7z
+3dcae527c3e60a61419748fc24bc1cc569c2f700e6ea158415ffc006dfdfdf62  fixtures/archives/r52_b3_winro.7z
+5415289dca583b678355010abb848642e6f6de6f9d2efff68ea0d2bbf7a8cb26  fixtures/archives/r52_b4_nostreams.7z
