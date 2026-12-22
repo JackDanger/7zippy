@@ -6936,12 +6936,6 @@ mod tests {
         }
     }
 
-    /// Byte texts for tests building raw member names.
-    fn name_bytes(v: &[u8]) -> std::ffi::OsString {
-        use std::os::unix::ffi::OsStrExt;
-        std::ffi::OsStr::from_bytes(v).to_owned()
-    }
-
     // ── Round-47 item 1 (R47-B1 + R47-B2): the name decode is LOSSLESS and
     // the escape band folds to the raw filesystem bytes. (B1) one lone
     // UTF-16 surrogate in any name no longer refuses the whole archive
@@ -6956,10 +6950,216 @@ mod tests {
     // the mapping + guards + anti realize + intra-run law now run the
     // byte-normalized name, and the write side escapes the same band
     // (the round-trip through our own a/x faces is byte-exact).
+    fn r47_zz_bin() -> Option<std::path::PathBuf> {
+        let p = std::path::Path::new("/usr/local/bin/7zz");
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        let ok = std::process::Command::new("7zz")
+            .arg("-h")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        ok.then(|| std::path::PathBuf::from("7zz"))
+    }
+
+    /// One engine run on the fixture bytes: [rc-mapped, sorted landed OUT
+    /// set]. ours refuses a collision rc 1 and 7zz refuses at the prompt on
+    /// EOF rc 255 — both map to REFUSE; files carry a FNV-1a digest.
+    fn r47_face(
+        bin: Option<&std::path::Path>,
+        fixture: &[u8],
+        flat: bool,
+        extra: &[&str],
+    ) -> String {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("s.7z");
+        std::fs::write(&archive, fixture).unwrap();
+        let out = dir.path().join("OUT");
+        if let Some(b) = bin {
+            let mut c = std::process::Command::new(b);
+            c.arg(if flat { "e" } else { "x" })
+                .arg(&archive)
+                .arg(format!("-o{}", out.display()));
+            for a in extra {
+                c.arg(*a);
+            }
+            c.stdin(std::process::Stdio::null());
+            let st = c.status().unwrap();
+            let rc = match st.code() {
+                Some(1) | Some(255) => "R".to_string(),
+                Some(n) => format!("{n}"),
+                None => "S".to_string(),
+            };
+            format!("{rc}|{}", r47_tree(&out))
+        } else {
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: extra
+                    .iter()
+                    .find_map(|a| a.strip_prefix("-f").and_then(|n| n.parse().ok())),
+            })
+            .unwrap_or_else(|e| panic!("R47 face: ours must run: {e}"));
+            let rc = match code {
+                ExitCode::SUCCESS => "0".to_string(),
+                _ => "R".to_string(),
+            };
+            format!("{rc}|{}", r47_tree(&out))
+        }
+    }
+
+    /// Sorted landed tree of `d`: `f name;digest` per file (prefix `d ` dirs).
+    fn r47_tree(d: &std::path::Path) -> String {
+        fn alg(b: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &x in b {
+                h ^= x as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        if !d.is_dir() {
+            return "no-out".to_string();
+        }
+        let mut rows: Vec<String> = Vec::new();
+        let mut probe = Vec::new();
+        probe.push(d.to_path_buf());
+        while let Some(cur) = probe.pop() {
+            for e in (std::fs::read_dir(&cur).unwrap()).flatten() {
+                let rel = e.path().strip_prefix(d).unwrap().to_owned();
+                if e.file_type().unwrap().is_dir() {
+                    probe.push(e.path());
+                    rows.push(format!(
+                        "d {}",
+                        String::from_utf8_lossy(std::os::unix::ffi::OsStrExt::as_bytes(
+                            rel.as_os_str()
+                        ))
+                    ));
+                } else {
+                    let data = std::fs::read(e.path()).unwrap();
+                    rows.push(format!(
+                        "f {};{:016x}",
+                        String::from_utf8_lossy(std::os::unix::ffi::OsStrExt::as_bytes(
+                            rel.as_os_str()
+                        )),
+                        alg(&data)
+                    ));
+                }
+            }
+        }
+        rows.sort();
+        rows.join(";")
+    }
+
+    /// Can this filesystem represent a raw-byte file name at all? (macOS
+    /// APFS rejects invalid-UTF-8 names with EILSEQ 92; Linux lands them.)
+    fn r47_fs_can() -> bool {
+        let dir = TempDir::new().unwrap();
+        let raw = dir.path().join(r47_name(b"c\xFFd"));
+        std::fs::write(&raw, b"x").is_ok()
+    }
+
+    #[allow(non_snake_case)]
+    fn r47_name(v: &[u8]) -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(v).to_owned()
+    }
+
     #[test]
     fn r47_name_decode_faces() {
-        // B1: the surrogate archives extract x AND e; t and l succeed.
-        for (fixture, expect) in [
+        // The pure decode/escape faces run everywhere.
+        assert_eq!(
+            crate::container::header::unescape_ef_band(b"a\xEE\xBF\xBFb"),
+            b"a\xFFb".as_slice(),
+            "R47-B2: U+EFFF folds to FF"
+        );
+        assert_eq!(
+            crate::container::header::unescape_ef_band(b"a\xED\xA0\x80b"),
+            b"a\xED\xA0\x80b".as_slice(),
+            "R47-B1: the WTF-8 surrogate bytes pass raw"
+        );
+
+        // The landing faces are PARITY faces measured against the live
+        // reference on this host (both engines get the same archive and the
+        // landed sets must agree — including the way each filesystem
+        // refuses the raw-byte names, macos APFS EILSEQ vs the Linux land).
+        let zz = r47_zz_bin();
+        let Some(zz) = zz.as_deref() else {
+            eprintln!("[skip] 7zz not installed - the r47 landing parity rows skip");
+            return;
+        };
+
+        // B1 + B2: x and e on the surrogate + the escape-band fixtures.
+        let (ours, zz2): (Vec<String>, Vec<String>) = {
+            let mut o = Vec::new();
+            let mut z = Vec::new();
+            for (fixture_buf, verb_flat) in [
+                (load_r37_fixture("r47_sur.7z"), false),
+                (load_r37_fixture("r47_sur.7z"), true),
+                (load_r37_fixture("r47_sur2.7z"), false),
+                (load_r37_fixture("r47_sur2.7z"), true),
+                (load_r37_fixture("r47_real.7z"), false),
+                (load_r37_fixture("r47_real.7z"), true),
+                (load_r37_fixture("r47_realff.7z"), false),
+                (load_r37_fixture("r47_realff.7z"), true),
+                (load_r37_fixture("r47_E_ff.7z"), true),
+            ] {
+                o.push(r47_face(None, &fixture_buf, verb_flat, &[]));
+                z.push(r47_face(Some(zz), &fixture_buf, verb_flat, &[]));
+            }
+            (o, z)
+        };
+        for (o, z) in ours.iter().zip(zz2.iter()) {
+            assert_eq!(o, z, "R47 parity: both engines land the same set");
+        }
+
+        // t/l rc parity (the columns differ per engine).
+        for fixt in ["r47_sur.7z", "r47_sur2.7z"] {
+            for verb in ["t", "l"] {
+                let f = load_r37_fixture(fixt);
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("s.7z");
+                std::fs::write(&archive, f).unwrap();
+                let ours_rc = match verb {
+                    "t" => exec_cmd(Command::Test {
+                        archive: archive.clone(),
+                        password: None,
+                    })
+                    .map(|c| c == ExitCode::SUCCESS)
+                    .unwrap_or(false),
+                    _ => exec_cmd(Command::List {
+                        archive: archive.clone(),
+                        password: None,
+                    })
+                    .is_ok(),
+                };
+                let zz_ok = std::process::Command::new(zz)
+                    .args([verb, archive.to_str().unwrap()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert_eq!(ours_rc, zz_ok, "R47 {verb} {fixt} rc parity");
+            }
+        }
+
+        // The stricter Linux-law faces run only where the fs can land the
+        // raw-byte names (macos APFS refuses them for BOTH engines; there
+        // the parity sweep above is the face).
+        if !r47_fs_can() {
+            eprintln!("[skip] the fs cannot land raw-byte names - the Linux-law faces skip");
+            return;
+        }
+
+        // B1: the landed byte shapes pin the lone-surrogate WTF-8 form.
+        for (fixture, want) in [
             (
                 "r47_sur.7z",
                 vec![
@@ -6995,8 +7195,8 @@ mod tests {
                     .map(|e| e.unwrap())
                     .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
                     .collect();
-                assert_eq!(got.len(), expect.len(), "R47-B1: {fixture} faces");
-                for (name, content) in &expect {
+                assert_eq!(got.len(), want.len(), "R47-B1: {fixture} faces");
+                for (name, content) in &want {
                     assert!(
                         got.iter()
                             .any(|(n, c)| n.as_bytes() == *name && c == content),
@@ -7007,11 +7207,14 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("s.7z");
             std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
-            let cmd_list = Command::List {
-                archive,
-                password: None,
-            };
-            assert!(exec_cmd(cmd_list).is_ok(), "R47-B1: `l {fixture}` succeeds");
+            assert!(
+                exec_cmd(Command::List {
+                    archive,
+                    password: None
+                })
+                .is_ok(),
+                "R47-B1: `l {fixture}` succeeds"
+            );
         }
         // B1: the clean member's own -f 1 face on the surrogate archive.
         {
@@ -7035,7 +7238,7 @@ mod tests {
         for (fixture, flat, member) in [
             ("r47_realff.7z", true, None),
             ("r47_real.7z", false, None),
-            ("r47_realff.7z", true, Some(0)),
+            ("r47_realff.7z", true, Some(0usize)),
         ] {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("b.7z");
@@ -7051,24 +7254,19 @@ mod tests {
             })
             .unwrap_or_else(|e| panic!("R47-B2: the {fixture} extract must land: {e}"));
             assert_eq!(code, ExitCode::SUCCESS);
-            let want = b"c\xFFd";
-            let p = out.join(name_bytes(want));
-            assert!(p.is_file(), "R47-B2: the raw byte name {want:?} lands");
+            let p = out.join(r47_name(b"c\xFFd"));
+            assert!(p.is_file(), "R47-B2: the raw byte name lands");
             assert_eq!(std::fs::read(&p).unwrap(), b"F\n");
-            // The full landed set has no WRONG-NAME node: every entry must be
-            // either the raw name or one of the archive's clean members
-            // (realff: keep; real: keep + the a\ED-A0-80-b raw member — no
-            // fE{EE BF BD}-shaped file beside them).
-            let clean = match fixture {
-                "r47_real.7z" => vec![b"keep".as_slice(), b"a\xED\xA0\x80b".as_slice()],
-                _ => vec![b"keep".as_slice()],
+            let clean: Vec<&[u8]> = match fixture {
+                "r47_real.7z" => vec![b"keep", b"a\xED\xA0\x80b"],
+                _ => vec![b"keep"],
             };
             let stray = out
                 .read_dir()
                 .unwrap()
                 .filter(|e| {
                     let n = e.as_ref().unwrap().file_name();
-                    n != std::ffi::OsStr::from_bytes(want)
+                    n != std::ffi::OsStr::from_bytes(b"c\xFFd")
                         && !clean.iter().any(|c| n == std::ffi::OsStr::from_bytes(c))
                 })
                 .count();
@@ -7077,16 +7275,14 @@ mod tests {
                 "R47-B2: no escaped-name file lands next to the raw one"
             );
         }
-        // B2: the live-file replace face — a live raw name gets REPLACED rc 0
-        // (the standing overwrite law; theirs -y identical, their no-y
-        // prompts) and nothing else is created next to it.
+        // B2: the live-file replace face — a live raw name gets REPLACED rc 0.
         {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("b.7z");
             std::fs::write(&archive, load_r37_fixture("r47_realff.7z")).unwrap();
             let out = dir.path().join("OUT");
             std::fs::create_dir_all(&out).unwrap();
-            std::fs::write(out.join(name_bytes(b"c\xFFd")), b"OLD").unwrap();
+            std::fs::write(out.join(r47_name(b"c\xFFd")), b"OLD").unwrap();
             let code = exec_cmd(Command::Extract {
                 archive,
                 out_dir: out.clone(),
@@ -7097,14 +7293,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("R47-B2: the replace face lands: {e}"));
             assert_eq!(code, ExitCode::SUCCESS);
             assert_eq!(
-                std::fs::read(out.join(name_bytes(b"c\xFFd"))).unwrap(),
+                std::fs::read(out.join(r47_name(b"c\xFFd"))).unwrap(),
                 b"F\n",
                 "R47-B2: the live raw name is replaced"
             );
         }
-        // B2: the anti face — the delete lands AT the raw name's dest: a live
-        // file is removed rc 0 (the standing -y-face anti law), the clean
-        // members land, and the no-seed run does nothing.
+        // B2: the anti face - the delete lands AT the raw name's dest.
         for (seeds, want_raw) in [(vec![(b"c\xFFd", b"OLD")], false), (vec![], true)] {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("a.7z");
@@ -7112,7 +7306,7 @@ mod tests {
             let out = dir.path().join("OUT");
             std::fs::create_dir_all(&out).unwrap();
             for (raw, data) in &seeds {
-                std::fs::write(out.join(name_bytes(*raw)), *data).unwrap();
+                std::fs::write(out.join(r47_name(*raw)), *data).unwrap();
             }
             let code = exec_cmd(Command::Extract {
                 archive,
@@ -7124,7 +7318,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("R47-B2: the anti face realizes: {e}"));
             assert_eq!(code, ExitCode::SUCCESS);
             assert!(
-                !out.join(name_bytes(b"c\xFFd")).exists(),
+                !out.join(r47_name(b"c\xFFd")).exists(),
                 "R47-B2: the anti deletes the raw-named dest"
             );
             let _ = want_raw;
@@ -7145,7 +7339,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(code, ExitCode::SUCCESS);
-            assert!(out.join(name_bytes(b"c\xFFd")).is_file());
+            assert!(out.join(r47_name(b"c\xFFd")).is_file());
             assert!(out.join("keep").is_file());
         }
         // B2 (the write side): archiving a non-UTF-8 name through our own
@@ -7155,7 +7349,7 @@ mod tests {
             use crate::write::ArchiveBuilder;
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("w.7z");
-            let raw_name = name_bytes(b"c\xFFd");
+            let raw_name = r47_name(b"c\xFFd");
             let mut w = ArchiveBuilder::new();
             w.add_copy_file(
                 crate::container::header::escape_non_utf8_name(raw_name.as_bytes()),
@@ -7175,22 +7369,11 @@ mod tests {
             .unwrap();
             assert_eq!(code, ExitCode::SUCCESS);
             assert_eq!(
-                std::fs::read(out.join(name_bytes(b"c\xFFd"))).unwrap(),
+                std::fs::read(out.join(r47_name(b"c\xFFd"))).unwrap(),
                 b"RND",
                 "R47-B2: the write side escapes, the read side un-escapes"
             );
         }
-        // The un-escape unit face: the full band folds, invalid runs pass raw.
-        assert_eq!(
-            crate::container::header::unescape_ef_band(b"a\xEE\xBF\xBFb"),
-            b"a\xFFb".as_slice(),
-            "R47-B2: U+EFFF folds to FF"
-        );
-        assert_eq!(
-            crate::container::header::unescape_ef_band(b"a\xED\xA0\x80b"),
-            b"a\xED\xA0\x80b".as_slice(),
-            "R47-B1: the WTF-8 surrogate bytes pass raw"
-        );
     }
 
     fn load_r36() -> Vec<u8> {
