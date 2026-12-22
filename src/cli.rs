@@ -7530,7 +7530,7 @@ mod tests {
             .unwrap();
             assert_eq!(code, ExitCode::SUCCESS);
             assert_eq!(
-                mode(&out.join(name_bytes(b"..\\esc"))),
+                mode(&out.join(r47_name(b"..\\esc"))),
                 file_expected(0o644),
                 "r48: the b3 stored-0644 member lands the stored mask & ~umask"
             );
