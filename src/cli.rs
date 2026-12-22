@@ -256,7 +256,24 @@ fn parse_args<S: IntoIterator<Item = std::ffi::OsString>>(args: S) -> Result<Com
                         .to_string_lossy()
                         .into_owned()
                 }
-                'o' => out_dir = Some(take_value("o", inline, &mut it).map(PathBuf::from)?),
+                'o' => {
+                    // Round-49 steer (the measured gap): the attached inline
+                    // `-oVALUE` takes its bytes from the ORIGINAL OsString —
+                    // the lossy render's remainder would bake U+FFFD into the
+                    // raw-byte carry (both 7zz builds land `o\xFF` raw from
+                    // `-oo\xFF`; the lossy form landed `o\xEF\xBF\xBD`).
+                    // The flags are ASCII, so the raw remainder = the bytes
+                    // after `-` + the flag char's own UTF-8 length.
+                    use std::os::unix::ffi::OsStrExt;
+                    let raw = arg.as_bytes();
+                    let flag_len = flag.len_utf8();
+                    let inline_raw = raw.get(1 + flag_len..).unwrap_or(&[]);
+                    out_dir = if inline_raw.is_empty() {
+                        Some(take_value("o", inline, &mut it).map(PathBuf::from)?)
+                    } else {
+                        Some(PathBuf::from(std::ffi::OsStr::from_bytes(inline_raw)))
+                    };
+                }
                 'p' => {
                     // The bare `-p` face (round-26 N1, 7zz's own CLI law):
                     // `-p` with no attached value is the EMPTY password
@@ -7729,6 +7746,40 @@ mod tests {
                 password: None
             })
             .is_ok());
+        }
+        {
+            // the ATTACHED form `-o<rawdir>` as ONE arg: the inline value's
+            // bytes ride the original OsString's own tail (the lossy
+            // remainder would bake U+FFFD; both 7zz builds create `o\xFF`
+            // raw — the steer's measured gap, closed in parse_args).
+            use std::os::unix::ffi::OsStringExt;
+            let dir = TempDir::new().unwrap();
+            let arc = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xFF.7z"));
+            std::fs::write(&arc, load_r37_fixture("r49_p_ff.7z")).unwrap();
+            let out_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"o\xFF"));
+            let argv = vec![
+                std::ffi::OsString::from("x"),
+                // one arg: `-o` + the raw bytes of <dir>
+                {
+                    let mut raw = b"-o".to_vec();
+                    raw.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(
+                        out_dir.as_os_str(),
+                    ));
+                    std::ffi::OsString::from_vec(raw)
+                },
+                arc.as_os_str().to_owned(),
+            ];
+            let code = execute_inner(&argv)
+                .unwrap_or_else(|e| panic!("r49-B2: the attached -o face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            let landed: Vec<Vec<u8>> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            assert!(
+                landed.iter().any(|n| n.ends_with(b"\xFFd")),
+                "r49-B2: the attached -o raw-byte dir holds the raw landings"
+            );
         }
         {
             // -o DIR\xFF: the raw byte land.
