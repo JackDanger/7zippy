@@ -84,4 +84,21 @@ Facts banked THIS close beyond the lane's own claims:
   the CI log (the sonnet re-break should try to name our landing bytes' gap
   from those receipts; the fix round rides PR #3xx after the r48 attrs fix).
 
-- <SONNET-VERDICT-TBD>
+- The SONNET RE-BREAK came back **BROKEN — three new classes beside the fix**
+  (the fix itself holds on every face it ran; `study/claude-disproof/round47-rebreak.md`
+  banked verbatim): R49-B1 the same-destination guard keys lossy `U+FFFD`
+  renders (cli.rs:2067 + :2838/:2917) so two distinct raw names collapse to
+  one destination and the WHOLE extract refuses (7zz lands both, rc 0);
+  R49-B2 the CLI argument paths stay band-escaped (the archive arg, `-o`
+  out-dir and `a`'s output never un-escape: `x p\xFF.7z` refuses while 7zz
+  opens it); R49-B3 the a-face's band FOLD collides a band-named file
+  (`c\xEE\xBF\xBFd` — valid UTF-8 that folds to byte FF) with a real
+  raw-byte neighbor and archives the WRONG FILE'S BYTES for both members at
+  rc 0 — silent data loss, the highest-priority class of the lot.
+  - Its Face 5 (the stored-mode divergence for FILES at every umask) IS the
+    in-flight round-48 (the attrs fix riding PR #260) — no duplicate round.
+  - Its R49-B1-refused-names probe (a strict-UTF-8 ext4 loop image with
+    sudo, then deleted): BOTH engines skip identically Linux-side (only the
+    rc differs: theirs 2, ours 1, the standing convention) — so this
+    close's macos cannot-land gap is NOT a Linux defect class; parked as a
+    macos-7zz-build measurement, not a round.
