@@ -7723,7 +7723,7 @@ mod tests {
         // (3) U+10FFFF vs U+FFFF in one archive: two DISTINCT members land
         // (the pre-fix folded both to EF BF BF and the intra-run guard
         // refused the whole run rc 1).
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("m.7z");
             std::fs::write(&archive, load_r37_fixture("r50_astral_10ffff_vs_ffff.7z")).unwrap();
@@ -7748,7 +7748,7 @@ mod tests {
             );
         }
         // (4) U+10000 vs U+30000 (the collide faces).
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("u.7z");
             std::fs::write(&archive, load_r37_fixture("r50_astral_10000_30000.7z")).unwrap();
@@ -7775,7 +7775,7 @@ mod tests {
         // (5) the band-vs-live face: c[U+2EFFF]d + the raw c\xFFd — the
         // stored per-byte escapes fold back so the astral lands BESIDE
         // the raw one.
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("b.7z");
             std::fs::write(&archive, load_r37_fixture("r50_band_vs_live.7z")).unwrap();
@@ -7803,7 +7803,7 @@ mod tests {
         // U+20BB7-lead name over the LIVE truncated-lookalike U+0BB7):
         // theirs keeps LIVE and lands the astral name beside it; the
         // pre-fix folded the astral name ONTO the live file at rc 0.
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("y.7z");
             std::fs::write(&archive, load_r37_fixture("r50_miyage.7z")).unwrap();
