@@ -1337,7 +1337,13 @@ fn safe_output_path(
             _ => return None, // ParentDir / RootDir / Prefix — refuse
         }
     }
-    if mapped == 0 && is_dot_only_member(stored) {
+    // Round-44 M1-P-19 (P3, the F_dsdx faces): a FILE name with NO real
+    // component (`././.`, `.//./`) maps to the `_` alias/placeholder node
+    // exactly like the plain `.` member — theirs lands there rc 0 on a
+    // clear path and prompts on a live file (the K2 file-tail guard). The
+    // old shape returned `out_dir` ITSELF, tripping the member-owns-root
+    // refusal and costing the landing.
+    if mapped == 0 {
         out.push("_");
         return Some(out);
     }
@@ -2640,6 +2646,27 @@ fn warn_if_trailing_bytes(archive: &Path) {
     }
 }
 
+/// Round-44 M1-P-19: the K2 FILE-TAIL guard. A FILE member whose name
+/// (a) carries no real component other than the root (`.`/`./`/`././.` —
+/// the F_dsdx faces) or (b) ends in an empty or `.` tail (`x/.`, `x/`,
+/// `p/q/.` — the F_xdotx/F_pqdot faces) maps to the `_` alias/placeholder
+/// node, and a LIVE file at that node is never overwritten silently
+/// (their no-`-y` face = the replace prompt rc 255; their `-y` face =
+/// the replace — ours refuses at the standing rc-1; the measured z23/z25
+/// rows prompt on BOTH routes). The K2 probe rides BOTH routes and runs
+/// before the anti-overlap sweep so anti-carrying archives cannot bypass
+/// it (the F_dot/F_dotx faces).
+fn k2_file_tail_guard(stored: &str) -> bool {
+    if stored.is_empty() {
+        return true;
+    }
+    if !stored.split('/').any(|p| !p.is_empty() && p != ".") {
+        return true; // the no-real-component class (the F_dsdx faces)
+    }
+    let last = stored.rsplit('/').next().unwrap_or_default();
+    stored.ends_with('/') || stored.ends_with("/.") || last == "."
+}
+
 /// Build the per-member targets for a streamed extract: pre-create (or
 /// truncate) every stream-carrying member's file and size it to its
 /// sub-stream length, so block fragments can write their own disjoint
@@ -2659,6 +2686,33 @@ fn extract_file_targets(
     let Some(_) = a.header().main_streams.as_ref() else {
         return Ok(None); // no stream region: the caller's header-loop owns it
     };
+    // Round-44 M1-P-19 (the F_dsdx/F_xdotx/F_dot faces): the K2 FILE-TAIL
+    // guard rides BOTH routes and runs BEFORE the anti-overlap sweep so
+    // anti-carrying archives cannot bypass it (the F_dot/F_dotx measured
+    // rows: the intent refusal = the standing rc-1 shape). A FILE member
+    // with no real component, or one whose tail lands on the `_`
+    // alias/placeholder node, refuses when a live file sits there —
+    // 7zz's no-`-y` replace prompt (rc 255) and `-y` replace mirrored
+    // at the standing rc-1, the file byte-exact.
+    for f in files {
+        if f.is_dir || f.is_anti {
+            continue;
+        }
+        if k2_file_tail_guard(&f.name) {
+            let do_refuse = match safe_output_path(out_dir, &f.name, flat, Some(archive), false) {
+                Some(dest) => std::path::Path::new(&dest).is_file(),
+                None => false,
+            };
+            if do_refuse {
+                let mapped = safe_output_path(out_dir, &f.name, flat, Some(archive), false)
+                    .expect("mapped a moment ago");
+                return Err(SevenZippyError::invalid_argument(format!(
+                    "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                    mapped.display()
+                )));
+            }
+        }
+    }
     // Round-39 M1-P-12 (R38-B1) + Round-40 M1-P-14 (R39-B3): the
     // anti-overlap sweep runs FIRST, before any per-member work — an
     // archive where an anti overlaps ANY other member's mapped
@@ -6245,6 +6299,166 @@ mod tests {
                 !out.join("_").exists(),
                 "M1-P-18: the anti-FILE placeholder deletes (their law, unchanged)"
             );
+        }
+    }
+
+    // ── Round-44 M1-P-19: the K2 FILE-TAIL guard (the three faces).
+    //
+    // Both 7zz builds measured (their no-`-y` face = the replace prompt
+    // rc 255; their `-y` face = the replace; ours mirrors both at the
+    // standing rc-1 refuse, the file byte-exact):
+    // (P1, the e route) a REAL file `x/.`/`x/`/`p/q/.` maps to the `_`
+    //     alias node via the flattened tail; a live file at `_` is never
+    //     overwritten silently (the F_xdotx face: `_`=OLD kept, the
+    //     pre-fix shape overwrote it with the member's bytes at rc 0);
+    //     the CLEAR path lands `_`=bytes rc 0 (their rc-0 face);
+    // (P2, the x route) the K2 guard rides BOTH routes and runs BEFORE
+    //     the anti-overlap sweep, so the anti-carrying archives cannot
+    //     bypass it (the F_dot face: a FILE named `.` over the seeded
+    //     `_`=OLD — the pre-fix shape overwrote rc 0 because the
+    //     collision-routed collect path skipped the K2 probe; the
+    //     F_dotx control (the antis renamed away) refused already);
+    // (P3, the x route) a FILE named `././.` maps to the `_` node like
+    //     the plain `.` member (the pre-fix shape mapped `out_dir`
+    //     ITSELF and refused with "a member owns this returned path"):
+    //     the clear path lands `_`=bytes rc 0 matching 7zz; the seeded
+    //     face refuses byte-exact.
+    #[test]
+    fn r44_k2_filetail_faces() {
+        // P1: F_xdotx e, `_`=OLD seeded → rc 1, byte-exact; the clear
+        // path → `_`=bytes rc 0
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fx.7z");
+            std::fs::write(&archive, load_r37_fixture("r44_F_xdotx.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-19: the P1 face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot replace") && text.contains("_"),
+                        "M1-P-19: the P1 wording rides the flattened tail: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join("_")).unwrap(),
+                b"OLD",
+                "M1-P-19: the seeded `_` stays byte-exact"
+            );
+            let out2 = dir.path().join("OUT2");
+            std::fs::create_dir_all(&out2).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out2.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out2.join("_")).unwrap(), b"A\n");
+        }
+        // P2: F_dot x, `_`=OLD seeded → rc 1 byte-exact even with the
+        // anti items in the archive
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fdot.7z");
+            std::fs::write(&archive, load_r37_fixture("r44_F_dot.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-19: the P2 face refuses despite the antis: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot replace"),
+                        "M1-P-19: the P2 wording: {text}"
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"OLD");
+        }
+        // P3: F_dsdx x — the clear path lands `_`=bytes rc 0 and the
+        // seeded face refuses byte-exact
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fdsd.7z");
+            std::fs::write(&archive, load_r37_fixture("r44_F_dsdx.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"A\n");
+            let dir2 = TempDir::new().unwrap();
+            let archive2 = dir2.path().join("fdsd.7z");
+            std::fs::write(&archive2, load_r37_fixture("r44_F_dsdx.7z")).unwrap();
+            let out2 = dir2.path().join("OUT");
+            std::fs::create_dir_all(&out2).unwrap();
+            std::fs::write(out2.join("_"), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive2,
+                out_dir: out2.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-19: the P3 seeded face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot replace"),
+                        "M1-P-19: the P3 wording: {text}"
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(out2.join("_")).unwrap(), b"OLD");
+        }
+        // the F_dotx control (the antis renamed away) keeps its refusal
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("fdotx.7z");
+            std::fs::write(&archive, load_r37_fixture("r44_F_dotx.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-19: the control face keeps refusing: {c:?}"),
+                Err(text) => {
+                    assert!(text.contains("Cannot replace"), "M1-P-19: {text}");
+                }
+            }
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"OLD");
         }
     }
 
