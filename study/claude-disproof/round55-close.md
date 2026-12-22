@@ -53,9 +53,9 @@ the B3 damaged set (g11/j1..j11 + c1..c6 row work), the B4 slot faces
 
 ## This close's receipt — the fix lane tip (premerge)
 
-`zfleet probe --rows all` at the fix55 lane tip: 9/9 rows `counts=[0]`
-with `a4_compound [23, 3, 3, 1760]` (trio
-`zfleet-DL-<sha>-<ts>`, digest `<dg>`).
+`zfleet probe --rows all` at the fix55 lane tip `c73fd21`: 9/9 rows
+`counts=[0]` with `a4_compound [23, 3, 3, 1760]` (trio
+`zfleet-DL-c73fd21-1797975609`, digest `9561303e8854a962`).
 
 ## NOT COUNTED (the standing splits, banked with the re-break receipt)
 
