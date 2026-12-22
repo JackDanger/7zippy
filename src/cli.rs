@@ -7654,6 +7654,208 @@ mod tests {
             assert_eq!(std::fs::read(out.join("plain")).unwrap(), b"P");
         }
     }
+    // ── Round-50 item 1 (R50-B1): a VALID surrogate pair decodes to the
+    // STANDARD 4-byte UTF-8 form — the old lossless decode pushed the
+    // paired scalar through the 3-byte WTF-8 helper whose mask (0xE0)
+    // overflows above U+FFFF: U+1F600 landed FF 98 80, U+10FFFF aliased
+    // to U+FFFF (EF BF BF), two astral members in ONE archive collided
+    // and refused rc 1 (7zz lands both), and the realistic
+    // "\U020BB7野家.txt"-name over a live truncated-lookalike OVERWROTE
+    // it at rc 0 where 7zz keeps LIVE and lands the astral name beside
+    // it. The pair branch pushes char::from_u32(scalar).encode_utf8 (the
+    // astral 4-byte form); the LONE surrogate keeps its 3-byte WTF-8
+    // shape (the round-47 measured faces ride). The band faces and the
+    // extract-side fold stay untouched.
+    #[test]
+    fn r50_decode_faces() {
+        let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // The landed-BYTES faces need a filesystem that can LAND the bytes;
+        // a refuser (macos APFS, EILSEQ 92) takes the leak-law branches —
+        // the pair decodes must still happen (the t face + the unit faces
+        // run everywhere), but the disk-shape asserts are fs-hosted.
+        let can_land = r47_fs_can();
+        // (1) the emoji collage: U+1F600 + U+3F600 both land their bytes.
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("e.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_emoji.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r50: the emoji extract lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF0\x9F\x98\x80"))).unwrap(),
+                b"EMOJI"
+            );
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF0\xBF\x98\x80"))).unwrap(),
+                b"OTHER"
+            );
+        }
+        // (2) the CJK plane-2 name decodes (U+20000 + U+2A6D6).
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("c.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_cjk.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF0\xA0\x80\x80\xF0\xAA\x9B\x96"))).unwrap(),
+                b"CJK"
+            );
+        }
+        // (3) U+10FFFF vs U+FFFF in one archive: two DISTINCT members land
+        // (the pre-fix folded both to EF BF BF and the intra-run guard
+        // refused the whole run rc 1).
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_astral_10ffff_vs_ffff.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF4\x8F\xBF\xBF"))).unwrap(),
+                b"MAX"
+            );
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xEF\xBF\xBF"))).unwrap(),
+                b"FFFF"
+            );
+        }
+        // (4) U+10000 vs U+30000 (the collide faces).
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("u.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_astral_10000_30000.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF0\x90\x80\x80"))).unwrap(),
+                b"ONE"
+            );
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xF0\xB0\x80\x80"))).unwrap(),
+                b"THREE"
+            );
+        }
+        // (5) the band-vs-live face: c[U+2EFFF]d + the raw c\xFFd — the
+        // stored per-byte escapes fold back so the astral lands BESIDE
+        // the raw one.
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_band_vs_live.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"c\xF0\xAE\xBF\xBFd"))).unwrap(),
+                b"ASTRAL"
+            );
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"c\xFFd"))).unwrap(),
+                b"RAWFF"
+            );
+        }
+        // (6) the LIVE-OVERWRITE face (the re-break's own craft: the
+        // U+20BB7-lead name over the LIVE truncated-lookalike U+0BB7):
+        // theirs keeps LIVE and lands the astral name beside it; the
+        // pre-fix folded the astral name ONTO the live file at rc 0.
+        if can_land {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("y.7z");
+            std::fs::write(&archive, load_r37_fixture("r50_miyage.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(
+                out.join(name_bytes(b"\xE0\xAE\xB7\xE9\x87\x8E\xE5\xAE\xB6.txt")),
+                b"LIVE",
+            )
+            .unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r50: the miyage extract lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(
+                    out.join(name_bytes(b"\xF0\xA0\xAE\xB7\xE9\x87\x8E\xE5\xAE\xB6.txt"))
+                )
+                .unwrap(),
+                b"MEMBER"
+            );
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"\xE0\xAE\xB7\xE9\x87\x8E\xE5\xAE\xB6.txt")))
+                    .unwrap(),
+                b"LIVE",
+                "r50: the live truncated-lookalike stays byte-exact"
+            );
+        }
+        // (7) the unit faces: the LONE surrogate keeps the 3-byte WTF-8
+        // shape; the PAIR carries the standard astral form.
+        assert_eq!(
+            crate::container::header::decode_scalar_bytes(&[0x62]),
+            b"b".as_slice()
+        );
+        let lone = crate::container::header::decode_scalar_bytes(&[0xD800]);
+        assert_eq!(lone[0], 0xED);
+        assert_eq!(lone[1], 0xA0);
+        assert_eq!(lone[2], 0x80);
+        let lone2 = crate::container::header::decode_scalar_bytes(&[0xDC00]);
+        assert_eq!(lone2[0], 0xED);
+        assert_eq!(lone2[1], 0xB0);
+        assert_eq!(lone2[2], 0x80);
+        assert_eq!(
+            crate::container::header::decode_scalar_bytes(&[0xD800, 0xDC00]),
+            "\u{10000}".as_bytes()
+        );
+    }
 
     // ── Round-49 item 1 (R49-B1 + B2 + B3): the name-decode INVERSE faces.
     // (B1) the same-destination guards key the OS BYTES now — two distinct
