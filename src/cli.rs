@@ -7046,7 +7046,7 @@ mod tests {
             }
         }
         rows.sort();
-        rows.join(";")
+        rows.join("\n")
     }
 
     /// Can this filesystem represent a raw-byte file name at all? (macOS
@@ -7127,7 +7127,7 @@ mod tests {
                         .all(|row| o.split(';').any(|r| r == row) || row.is_empty()),
                     "R47: ours' landed set must be inside the reference's ({fixture} ours={o})"
                 );
-                let z_has_raw = z.split(';').any(|row| row.contains("\u{fffd}"));
+                let z_has_raw = z.lines().any(|row| row.contains("\u{fffd}"));
                 println!(
                     "R47 cannot-land receipt: fixture={fixture} ours=[{o}] zz=[{z}] zz_raw_present={z_has_raw}"
                 );
