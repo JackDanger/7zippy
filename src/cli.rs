@@ -3029,20 +3029,24 @@ fn extract_file_targets(
                 // stored unix attrs ride the pool folded with the run's
                 // umask (the round-48 law: `stored & ~umask`, the mode the
                 // kernel applies to a create call carried by 7zz).
+                // Round-51 (R51-B1): the attrs FLAG (0x8000) separates
+                // "no stored mode" from "the stored zero-permission
+                // face" — both 7zz builds land mode 000 at every umask
+                // on the `7zz a -si` craft (r51b1_si, attr 0x80008021),
+                // and our own -f route (apply_stored_file_mode) already
+                // landed 000; the old `stored_mode == 0 → 0 sentinel`
+                // conflated the two and the streamed route created
+                // 0666&~umask. None = no attrs; Some(stored & ~umask)
+                // rides even when the folded mode is 0.
                 let stored_mode = files_meta[i]
                     .attributes
                     .filter(|raw| raw & 0x8000 != 0)
-                    .map(|raw| (raw >> 16) & 0o7777)
-                    .unwrap_or(0);
+                    .map(|raw| (raw >> 16) & 0o7777);
                 let strip = strip_umask;
                 targets[i] = Some(crate::read::ExtractTarget::File {
                     dest: dest.clone(),
                     pool: std::sync::Arc::clone(&pool),
-                    mode: if stored_mode == 0 {
-                        0
-                    } else {
-                        stored_mode & !strip
-                    },
+                    mode: stored_mode.map(|m| m & !strip),
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 });
             }
@@ -7857,6 +7861,112 @@ mod tests {
         );
     }
 
+    // ── Round-51 item 1 (R51-B1): the stored ZERO-permission attrs face —
+    // both 7zz builds land mode 000 at every umask on the `7zz a -si`
+    // craft (attr word 0x80008021: the unix flag with st_mode 0), so the
+    // stored 0 must not conflate with the attrs-ABSENT sentinel; the old
+    // streamed constructor's `stored_mode == 0 → 0` mapped the stored
+    // zero onto the no-attrs shape and ours x/e created 0666&~umask (644/
+    // 664/600) where ours' OWN -f route (apply_stored_file_mode) landed
+    // 000 — the two ours routes disagreed. The pool carries Option<u32>:
+    // None = no attrs (the standing created shape), Some(m) rides even
+    // when 0 (fresh create at .mode(m); the first-open face fchmods).
+    #[test]
+    fn r51_stored_zero_attrs_faces() {
+        let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // x AND e AND -f at the process umask: foo.txt + the emoji member
+        // both land 000 (stored = 0 & ~um = 0); the gems (ASCII + astral)
+        // agree row-for-row and with both 7zz builds (measured at 002/022/
+        // 077 on the craft; the rows re-fold with the run's own umask).
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("si.7z");
+            std::fs::write(&archive, load_r37_fixture("r51_si.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r51: the x/e extract lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            let mode = |p: &Path| -> u32 {
+                std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap())
+                    & 0o7777
+            };
+            assert_eq!(
+                mode(&out.join(name_bytes(b"foo.txt"))),
+                0,
+                "r51: foo.txt = 000"
+            );
+            assert_eq!(
+                mode(&out.join(name_bytes(b"\xF0\x9F\x98\x80"))),
+                0,
+                "r51: the emoji member = 000"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("si.7z");
+            std::fs::write(&archive, load_r37_fixture("r51_si.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let mode = |p: &Path| -> u32 {
+                std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap())
+                    & 0o7777
+            };
+            assert_eq!(
+                mode(&out.join(name_bytes(b"foo.txt"))),
+                0,
+                "r51: the -f route keeps landing 000 (the two routes agree)"
+            );
+        }
+        // the no-attrs boundary: a member WITHOUT the unix flag (our own
+        // builder-crafted archive carries no kAttributes block) keeps the
+        // standing created shape (0666&~umask), NOT 000.
+        {
+            use crate::write::ArchiveBuilder;
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("n.7z");
+            let mut w = ArchiveBuilder::new();
+            w.add_copy_file("plain", b"P".to_vec());
+            std::fs::write(&archive, w.build().unwrap()).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("plain")).unwrap(), b"P");
+            let um = extract_umask().unwrap_or(0o022);
+            let expected = 0o666 & !um;
+            let got = std::os::unix::fs::MetadataExt::mode(
+                &std::fs::symlink_metadata(out.join("plain")).unwrap(),
+            ) & 0o7777;
+            assert_eq!(
+                got, expected,
+                "r51: the no-attrs shape stays the standing face"
+            );
+        }
+    }
+
     // ── Round-49 item 1 (R49-B1 + B2 + B3): the name-decode INVERSE faces.
     // (B1) the same-destination guards key the OS BYTES now — two distinct
     // raw names that both lossy-render U+FFFD (the lone-surrogate pair, the
@@ -9825,7 +9935,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
-        assert_eq!(std::fs::read(out.join("x")).expect("the `x` alias"), b"hi");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = out.join("x");
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(std::fs::read(&path).expect("the `x` alias"), b"hi");
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0));
+        }
 
         let dir = TempDir::new().unwrap();
         let archive = dir.path().join("x..7z");
@@ -10883,9 +10999,19 @@ mod tests {
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS, "the empty-name extract lands rc 0");
 
-        // the mapped alias: the member's own two bytes at OUT/s
-        let member = std::fs::read(out.join("s")).expect("the member lands at OUT/s");
-        assert_eq!(member, b"hi", "the member's payload rides the s alias");
+        // the mapped alias: the member's own two bytes at OUT/s.
+        // Round-51: this era's craft stores the unix flag with ZERO
+        // permission bits (7zz lands it 000 at every umask, matching) —
+        // read the body through a reader-side chmod (the test's scratch),
+        // the landing's own mode face rides the r51 row.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = out.join("s");
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            let member = std::fs::read(&path).expect("the member lands at OUT/s");
+            assert_eq!(member, b"hi", "the member's payload rides the s alias");
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0));
+        }
         // the extraction root survives as a directory, with everything that
         // was already there
         assert!(out.is_dir(), "OUT stays a directory");
