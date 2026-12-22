@@ -77,9 +77,36 @@ refuses); file-over-empty-preseeded-dir replaces at rc 0; keep-going rc2
 vs rc1; the `..`-named e-route misleading wording residual
 (strace-clean, nothing deleted).
 
-## Next in the standing loop
+## Round-45 re-break verdict (fired against post-merge `03ae66a`)
 
-Fire the sonnet re-break against post-merge `03ae66a` (the tracked
-60-minute dispatch, `/tmp/sonnet-out/round45-rebreak.md`). On SURVIVED
-the close merges and the standing objective budget flows to the next
-hole; on BROKEN the next round opens with the new classes.
+The sonnet headless re-break returned **BROKEN, one NEW class** —
+`/tmp/sonnet-out/round45-rebreak.md` (its own green probe: 8 rows at 0,
+a4 `[23, 3, 3, 1760]`, digest `54bba1d65802e11d` in
+`/tmp/fleet-tools/DL/zfleet-DL-03ae66a-1797913008.jsonl`; binary sha256
+`c2662c557cac9794` at `03ae66a`):
+
+- **R46-B1** — the `e` route splits file/anti tails on `\`
+  (`src/cli.rs:1319`, `safe_output_path`'s
+  `stored.rsplit(['/', '\\'])`; `k2_file_tail_guard` and
+  `is_dot_only_member` only know `/`): on `e` and `e -f`, ours maps
+  `x\.`, `x\`, `\.`, `.\.`, `\`, `p/x\.` all onto `OUT/_` and `a\q` onto
+  `OUT/q` — it overwrites/empties live files at rc 0 where 7zz (both
+  builds, ± `-y`) treats `\` as an ordinary name character and lands the
+  literal name; and the BACKSLASH anti entries DELETE the live files
+  (`A_bs` `x\.` anti → `- x\. -> OUT/_ (removed)`, `A_aq` `a\q` →
+  `q` deleted) where theirs keeps; E_bs (all-empty no-streams, `x\.`)
+  empties `_=OLD` to 0 bytes. Cell group including a real `7zz a` of two
+  Linux files (`notes\.`, `dir\report`): ours rewrote them at rc 0.
+  Present since #206 (round 28); round 29 measured only the x route and
+  called it no-loss.
+
+The standing loop opens **round-46 item 1 = the backslash-tail parity**:
+the `e`/`-f`/anti realized faces map and act on the literal name only
+(the `/` separator law), row-for-row with both builds; the party queue
+is the r46_* fixture set committed raw, the gate row the lanes commit,
+and the exact one-commit PR ritual.
+
+Everything else survived: the sonnet's own battery rows are green, and
+its attack field ran out besides this class (the round-44 classes stayed
+closed).
+
