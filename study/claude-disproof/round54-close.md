@@ -57,9 +57,9 @@ binary: 4500 faces, 60 movers, every mover in a named class — the B2/B3/B4/B5/
 
 ## This close's receipt — the fix lane tip (premerge)
 
-`zfleet probe --rows all` at the fix54 lane tip: 9/9 rows `counts=[0]`
-with `a4_compound [23, 3, 3, 1760]` (trio
-`zfleet-DL-<sha>-<ts>`, digest `<dg>`).
+`zfleet probe --rows all` at the fix54 lane tip `418e8b4`: 9/9 rows
+`counts=[0]` with `a4_compound [23, 3, 3, 1760]` (trio
+`zfleet-DL-418e8b4-1797968827`, digest `06cebc9840d98cf0`).
 
 ## NOT COUNTED (the standing splits, banked with the re-break receipt)
 
