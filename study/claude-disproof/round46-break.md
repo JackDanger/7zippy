@@ -70,9 +70,49 @@ file-over-empty-preseeded-dir replaces at rc 0, keep-going rc2-vs-rc1,
 the `..`-named e-route wording residual (strace-clean), the umask-000
 file-mode split.
 
+## Round-46 re-break verdict (fired against post-merge `fe22018`)
+
+The sonnet headless re-break returned **BROKEN, two NEW classes** — the
+report at `/tmp/sonnet-out/round46-rebreak.md` (inline; its own probe:
+9/9 ok, a4 flat, digest `0752c96ae1070649`, binary sha256
+`81dbe68b9ee0c0f3` matching the lane build; fixtures
+`sur.7z` (`a9866e89…`), `sur2.7z` (`b75e7048…`), `realff.7z`
+(`149e1a60…`), `real.7z` (`335affdf…`), `anti.7z` (`35fd1f31…`) at
+`/tmp/rb47/`):
+
+- **R47-B1** — ONE lone UTF-16 surrogate in ANY member name refuses the
+  WHOLE archive: `src/container/header.rs:494` decodes the whole name
+  table with `String::from_utf16` and turns the error into
+  `invalid header`. 7zz (23.01 and 25.01, `t` verified rc 0) accepts
+  these Windows-legal names and lands the clean members; ours refuses
+  x/e/t/l outright — the clean member `cYd` is lost with the bad one
+  (sur.7z, sur2.7z; lone-surrogate names are NTFS-legal).
+- **R47-B2** — non-UTF-8 names land at the wrong path and the antis
+  miss: 7zz-on-Linux stores each non-UTF-8 filename byte as the
+  character U+EF80+byte at encode and turns every U+EF80..U+EFFF
+  character back into that RAW byte unconditionally at extract
+  (U+EFC3 U+EFA9 → `C3 A9`, measured both builds). Ours writes the range
+  out as UTF-8 (U+EFFF → `EE BF BF`), so `c\xFFd` lands as
+  `c\xEE\xBF\xBFd` — the live-file face misses (ours rc 0 creates a
+  second file where theirs rc 255 prompts, OLD kept) and the anti maps
+  to a path that does not exist (the anti-delete law loses its target).
+  B2 shares B1's face: the name-table decode must keep lone surrogates
+  losslessly, and the Unix extraction maps U+EF80..U+EFFF back to raw
+  bytes BEFORE every guard and path mapping (the K2, intra-run, and
+  anti sweeps compare bytes).
+
+Measured-survived: `-f` out-of-range params, the mixed `/`-`\` shapes
+(`x/.y`, `x//y`, `./x/./y`, `x\y/z`, `p\q\r`, `x\/.`, `x/...`, `-x`,
+embedded newline), duplicate collapses — all matching both builds; the
+standing no-prompt overwrite behavior and the `..` unsafe-path law
+stood down as documented standing.
+
 ## Next in the standing loop
 
-Fire the sonnet re-break against post-merge `fe22018` (the tracked
-60-minute dispatch, `/tmp/sonnet-out/round46-rebreak.md`). On SURVIVED
-the close merges and the standing budget flows to the next hole; on
-BROKEN the next round opens on the new classes.
+Open **round-47 item 1 = both R47 classes in one realize pass** (the
+shared name-decode face): the header name-table decode keeps lone
+surrogates losslessly (whole-archive validity restored, `t`/`l` faces
+included, row-for-row with both 7zz builds) and the extraction layer
+maps U+EF80..U+EFFF back to raw bytes before every guard and mapping.
+The standing budget posture is unchanged: one item, one commit, one PR,
+receipt, re-break.
