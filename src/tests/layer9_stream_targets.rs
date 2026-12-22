@@ -43,6 +43,7 @@ fn file_targets_for(archive: &Archive, dir: &std::path::Path) -> Vec<Option<Extr
         targets[i] = Some(ExtractTarget::File {
             dest,
             pool: std::sync::Arc::clone(&pool),
+            mode: 0,
             lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         });
     }

@@ -1828,6 +1828,13 @@ pub(crate) enum ExtractTarget {
     File {
         dest: std::path::PathBuf,
         pool: std::sync::Arc<FdPool>,
+        /// The STORED unix attr mode folded through our umask
+        /// (`stored_mode & ~umask`, the round-48 measured law), passed to
+        /// the fd pool: a fresh create takes it as the open mode, an
+        /// existing node fchmods to it at the first open — 7zz's landing
+        /// shape (their `-y` overwrite sets the stored mask too). 0 = no
+        /// attrs recorded: the landing keeps the plain 0666&~umask shape.
+        mode: u32,
         /// Guards [seek](std::io::Seek)+write on platforms without positional
         /// writes (concurrent blocks stop fighting over the cursor); unused
         /// on unix where pwrite positions every write itself.
@@ -1848,8 +1855,11 @@ impl ExtractTarget {
     /// short delivery leaves a zero tail unless the file is re-cut).
     /// No-op for the digest targets.
     pub(crate) fn trim_to_delivered(&self, delivered: u64) {
-        if let ExtractTarget::File { dest, pool, .. } = self {
-            if let Ok(f) = pool.get_or_open(dest) {
+        if let ExtractTarget::File {
+            dest, pool, mode, ..
+        } = self
+        {
+            if let Ok(f) = pool.get_or_open(dest, *mode) {
                 let _ = f.set_len(delivered);
             }
         }
@@ -1889,14 +1899,21 @@ impl ExtractTarget {
     fn write_at(&self, pos: u64, data: &[u8]) -> std::io::Result<()> {
         match self {
             #[cfg(unix)]
-            ExtractTarget::File { dest, pool, .. } => {
-                let file = pool.get_or_open(dest)?;
+            ExtractTarget::File {
+                dest, pool, mode, ..
+            } => {
+                let file = pool.get_or_open(dest, *mode)?;
                 std::os::unix::fs::FileExt::write_all_at(file.as_ref(), data, pos)
             }
             #[cfg(not(unix))]
-            ExtractTarget::File { dest, pool, lock } => {
+            ExtractTarget::File {
+                dest,
+                pool,
+                lock,
+                mode,
+            } => {
                 use std::io::{Seek, SeekFrom, Write};
-                let file = pool.get_or_open(dest)?;
+                let file = pool.get_or_open(dest, *mode)?;
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 file.as_ref().seek(SeekFrom::Start(pos))?;
                 file.as_ref().write_all(data)
@@ -1949,6 +1966,7 @@ impl FdPool {
     fn get_or_open(
         &self,
         dest: &std::path::Path,
+        mode: u32,
     ) -> std::io::Result<std::sync::Arc<std::fs::File>> {
         // M1 (7zz's link law): an open through a user symlink or a
         // hardlink destroys the file the link points at (or shares an
@@ -1992,11 +2010,25 @@ impl FdPool {
             }
         }
         let open_dest = |p: &std::path::Path| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(p)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(false);
+                if mode != 0 {
+                    opts.mode(mode);
+                }
+                opts.open(p)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = mode;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(p)
+            }
         };
         let file = std::sync::Arc::new(match open_dest(dest) {
             Ok(f) => f,
@@ -2019,6 +2051,18 @@ impl FdPool {
             let mut truncated = self.truncated.lock().unwrap_or_else(|p| p.into_inner());
             if truncated.insert(dest.to_path_buf()) {
                 file.set_len(0)?;
+                // Round-48: the first open is the landing face — the stored
+                // unix attrs (folded with the umask) settle here, an
+                // EXISTING node included: 7zz's -y overwrite sets the
+                // stored mask row-for-row (the live-face measured set).
+                if mode != 0 {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
+                    }
+                }
             }
         }
         while entries.len() >= FD_POOL_CAP {
@@ -4337,6 +4381,7 @@ mod tests {
                     Some(ExtractTarget::File {
                         dest,
                         pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                        mode: 0,
                         lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                     })
                 })
@@ -4578,6 +4623,7 @@ mod tests {
                     Some(ExtractTarget::File {
                         dest,
                         pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                        mode: 0,
                         lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                     })
                 })
@@ -4642,7 +4688,8 @@ mod tests {
                 std::fs::write(&dest, b"").unwrap();
                 Some(ExtractTarget::File {
                     dest,
-                    pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    pool: std::sync::Arc::new(FdPool::new()),
+                    mode: 0,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })
@@ -4692,6 +4739,7 @@ mod tests {
                 Some(ExtractTarget::File {
                     dest: tmp.path().join(format!("b{i}.bin")),
                     pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    mode: 0,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })
@@ -4719,6 +4767,7 @@ mod tests {
                 Some(ExtractTarget::File {
                     dest: dest.clone(),
                     pool: std::sync::Arc::new(crate::read::FdPool::new()),
+                    mode: 0,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })

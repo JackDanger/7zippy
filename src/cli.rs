@@ -566,6 +566,7 @@ fn cmd_add(
 
     let mut bytes_in = 0u64;
     let mut names: Vec<String> = Vec::with_capacity(files.len());
+    let mut attrs_stored: Vec<Option<u32>> = Vec::with_capacity(files.len());
 
     let mut contents: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for path in files {
@@ -585,6 +586,13 @@ fn cmd_add(
             .ok_or_else(|| format!("{} has no filename", raw_path.display()))?;
         names.push(name);
         contents.push(content);
+        // Round-48: the a-face stores the member's own unix mask the way
+        // 7zz's a does — (mode << 16) | 0x8000 | 0x20 — so the extract
+        // side lands it (the create-then-fchmod law).
+        let mode = std::fs::metadata(&raw_path)
+            .map(|md| std::os::unix::fs::PermissionsExt::mode(&md.permissions()))
+            .unwrap_or(0o644);
+        attrs_stored.push(Some((mode << 16) | 0x8000 | 0x20));
     }
 
     // The filter+LZMA2 chain route: `-m0=<filter> -m1=lzma2[:dict]` emits a
@@ -769,11 +777,12 @@ fn cmd_add(
     for (idx, result) in slots.into_iter().enumerate() {
         match result {
             Some(Ok(job)) => {
-                builder.add_encoded_file(
+                builder.add_encoded_file_with_attrs(
                     &names[idx],
                     job.packed_streams,
                     job.folder,
                     job.unpacked_crc,
+                    attrs_stored.get(idx).copied().flatten(),
                 );
             }
             Some(Err(e)) => return Err(format!("{}: {e}", files[idx].display())),
@@ -1816,10 +1825,33 @@ fn law_abort_with_skips(law_text: String, io_errors: &[(usize, String)]) -> Stri
     full
 }
 
+/// Round-48: apply the archive's STORED unix attr mode to a landed file
+/// — 7zz-on-Linux creates each landed file with the stored mode, so the
+/// kernel strips the umask from it (measured row-for-row: stored 600 =
+/// 600 at umask 002/022/077; stored 640 = 640 at 002/022 and 600 at 077;
+/// stored 750 → 700 at 077 — the stored & ~umask law). Ours used to
+/// create 0666&~umask; the umask-002 face exposed it. Applies only when
+/// the stored attrs carry the unix-extension flag 0x8000 (the
+/// no-attr-archive faces keep their standing shape), and only KIND of a
+/// file landing (the dirs keep the round-33 dir-mode law).
+fn apply_stored_file_mode(dest: &Path, attrs: Option<u32>, umask: Option<u32>) {
+    let Some(raw) = attrs else { return };
+    if raw & 0x8000 == 0 {
+        return;
+    }
+    let stored_mode = (raw >> 16) & 0o7777;
+    let strip = umask.unwrap_or(0) & 0o7777;
+    let mode = stored_mode & !strip;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
+}
+
 fn write_extracted_file(
     out_dir: &Path,
     dest: &Path,
     content: &[u8],
+    attrs: Option<u32>,
+    umask: Option<u32>,
 ) -> Result<(), ExtractWriteFailure> {
     refuse_traversing_parent_links(out_dir, dest)?;
     refuse_stale_link_dest(dest)?;
@@ -1829,9 +1861,14 @@ fn write_extracted_file(
         })?;
     }
     replace_nonregular_dest(dest)?;
-    std::fs::write(dest, content)
-        .or_else(|e| replace_readonly_file(dest, e, content))
-        .map_err(|e| ExtractWriteFailure::Io(format!("cannot write {}: {e}", dest.display())))
+    let r = std::fs::write(dest, content).or_else(|e| replace_readonly_file(dest, e, content));
+    if r.is_ok() {
+        // Round-48: the landing face sets the stored unix mask (the
+        // streamed fd-pool route carries it via the ExtractTarget mode;
+        // these content-write faces apply it here).
+        apply_stored_file_mode(dest, attrs, umask);
+    }
+    r.map_err(|e| ExtractWriteFailure::Io(format!("cannot write {}: {e}", dest.display())))
 }
 
 // ── x / e ────────────────────────────────────────────────────────────────────
@@ -2011,6 +2048,8 @@ fn cmd_extract(
                 std::fs::write(&dest, &bytes)
                     .or_else(|e| replace_readonly_file(&dest, e, &bytes))
                     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+                // Round-48: the stored unix attrs land here too.
+                apply_stored_file_mode(&dest, a.header().files[idx].attributes, umask);
                 println!("  + {} -> {} (member {idx})", bdisp(&name), dest.display());
                 return Ok(ExitCode::SUCCESS);
             }
@@ -2188,7 +2227,8 @@ fn cmd_extract(
                 // M1: the same link law at the empty-entry face — an empty
                 // file over a symlink still truncates the target, so land
                 // this route on the guarded writer too.
-                write_extracted_file(out_dir, &dest, b"").map_err(ExtractWriteFailure::text)?;
+                write_extracted_file(out_dir, &dest, b"", f.attributes, umask)
+                    .map_err(ExtractWriteFailure::text)?;
                 println!("  + {} -> {} (empty)", bdisp(&f.name), dest.display());
             }
             n_created += 1;
@@ -2501,7 +2541,7 @@ fn cmd_extract(
                 }
                 Ok(()) => {}
             }
-            match write_extracted_file(out_dir, &dest, b"") {
+            match write_extracted_file(out_dir, &dest, b"", files[i].attributes, umask) {
                 Err(ExtractWriteFailure::Law(l)) => {
                     return Err(law_abort_with_skips(l.text(), &io_errors));
                 }
@@ -2562,7 +2602,7 @@ fn cmd_extract(
                         }
                         Ok(()) => {}
                     }
-                    match write_extracted_file(out_dir, &dest, &bytes) {
+                    match write_extracted_file(out_dir, &dest, &bytes, files[i].attributes, umask) {
                         Err(ExtractWriteFailure::Law(l)) => {
                             return Err(law_abort_with_skips(l.text(), &io_errors));
                         }
@@ -2593,7 +2633,8 @@ fn cmd_extract(
             // Fallback route: pairs carries content for every entry.
             remove_stale_member_dir(&dest, out_dir)
                 .map_err(|e| format!("cannot replace {}: {e}", dest.display(), e = e.text()))?;
-            write_extracted_file(out_dir, &dest, &pairs[i].1).map_err(ExtractWriteFailure::text)?;
+            write_extracted_file(out_dir, &dest, &pairs[i].1, files[i].attributes, umask)
+                .map_err(ExtractWriteFailure::text)?;
         }
         if decode_err.is_none() {
             // The keep-going members (their create chain failed, the digest
@@ -2618,7 +2659,13 @@ fn cmd_extract(
                     if let Some(Some(slot)) = slots.get(i) {
                         let zero = ms.and_then(|m| m.substream_size(*slot).ok()) == Some(0);
                         if zero {
-                            match write_extracted_file(out_dir, &dest, b"") {
+                            match write_extracted_file(
+                                out_dir,
+                                &dest,
+                                b"",
+                                files[i].attributes,
+                                umask,
+                            ) {
                                 // Round-38 M1-P-11 = B-1: the link laws keep
                                 // their abort at the zero-span landing face
                                 // — the old `if let Err(Io(e))` let a
@@ -2878,6 +2925,9 @@ fn extract_file_targets(
         return Ok(None);
     }
     let slots = a.header().file_substream_slots()?;
+    // The umask is a run constant (the round-35 lane note): one probe here,
+    // not per member.
+    let strip_umask = extract_umask().unwrap_or(0) & 0o7777;
     let mut targets: Vec<Option<crate::read::ExtractTarget>> =
         (0..files.len()).map(|_| None).collect();
     let mut seen = HashSet::new();
@@ -2941,10 +2991,24 @@ fn extract_file_targets(
         match prepared {
             Ok(()) => {
                 // No File::create here: destinations open lazily at their
-                // first write through the shared fd pool (cap 64).
+                // first write through the shared fd pool (cap 64). The
+                // stored unix attrs ride the pool folded with the run's
+                // umask (the round-48 law: `stored & ~umask`, the mode the
+                // kernel applies to a create call carried by 7zz).
+                let stored_mode = files_meta[i]
+                    .attributes
+                    .filter(|raw| raw & 0x8000 != 0)
+                    .map(|raw| (raw >> 16) & 0o7777)
+                    .unwrap_or(0);
+                let strip = strip_umask;
                 targets[i] = Some(crate::read::ExtractTarget::File {
                     dest: dest.clone(),
                     pool: std::sync::Arc::clone(&pool),
+                    mode: if stored_mode == 0 {
+                        0
+                    } else {
+                        stored_mode & !strip
+                    },
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 });
             }
@@ -7389,6 +7453,176 @@ mod tests {
                 b"RND",
                 "R47-B2: the write side escapes, the read side un-escapes"
             );
+        }
+    }
+
+    // ── Round-48 item 1 (M1-P-23 = the stored-attr mode law). 7zz-on-Linux
+    // creates every landed file with the STORED unix mode, so the kernel
+    // strips the umask from it — the measured law on both builds at umask
+    // 002/022/077 on x AND e: stored & ~umask (b3.7z's 0644 member = 644
+    // at 002 AND 022 — the reg the umask-022 probe convention could never
+    // see — and 600 at 077; the crafted stored 600 = 600 everywhere, 640
+    // = 640 at 002/022 → 600 at 077, 750 = 750 at 002/022 → 700 at 077,
+    // 0644 → 644/644/600). Ours used to create 0666&~umask, which only
+    // diverges from the 0644-crafted default under 002 (664 vs 644). The
+    // dirs keep the round-33 dir-mode law (the land-side behavior). The
+    // attrs ride: the fd-pool streamed route (the ExtractTarget mode),
+    // the content-write faces, the no-streams empties, the -f probe face,
+    // and our OWN a-face now stores the same attrs layout 7zz writes
+    // (`(st_mode << 16) | 0x8000 | 0x20` — their l shows the stored
+    // mask; the a→x round-trip is byte-exact AND mode-exact). Applies
+    // only when the stored attrs carry the unix-extension flag 0x8000;
+    // the no-attrs archives keep their standing created-mode shape.
+    #[test]
+    fn r48_file_attr_faces() {
+        // the mode reader (the row-shape convention of rounds 33/35)
+        let mode = |p: &Path| -> u32 {
+            std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(p).unwrap()) & 0o7777
+        };
+        let um = extract_umask().unwrap_or(0o022);
+        let file_expected = |stored: u32| -> u32 { stored & !um };
+        let dir_expected = |stored: u32| -> u32 { (stored | 0o700) & 0o777 & !um };
+        // the crafted stored-mode craft: x AND e, all five members.
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m.7z");
+            std::fs::write(&archive, load_r37_fixture("r48_modes.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r48: the craft x/e face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(mode(&out.join("f600")), file_expected(0o600), "r48: f600");
+            assert_eq!(mode(&out.join("f640")), file_expected(0o640), "r48: f640");
+            assert_eq!(mode(&out.join("f644")), file_expected(0o644), "r48: f644");
+            // on the x route g750 lives under d700/, on the e route at the root.
+            let g = if flat {
+                out.join("g750")
+            } else {
+                out.join("d700").join("g750")
+            };
+            assert_eq!(mode(&g), file_expected(0o750), "r48: g750");
+            let d = out.join("d700");
+            assert!(d.is_dir(), "r48: the d700 dir lands");
+            assert_eq!(mode(&d), dir_expected(0o700), "r48: the dir-mode law");
+        }
+        // the rebreak probe face b3.7z (the umask-002 reg): the member
+        // `..\esc` with stored 0644 lands 644 at the measured pair.
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b.7z");
+            std::fs::write(&archive, load_r37_fixture("r48_b3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                mode(&out.join(r47_name(b"..\\esc"))),
+                file_expected(0o644),
+                "r48: the b3 stored-0644 member lands the stored mask & ~umask"
+            );
+        }
+        // the empty-member face (zero.7z: z600 empty + w640) — the empty
+        // file's stored mode lands too.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("z.7z");
+            std::fs::write(&archive, load_r37_fixture("r48_zero.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(mode(&out.join("z600")), file_expected(0o600), "r48: z600");
+            assert_eq!(mode(&out.join("w640")), file_expected(0o640), "r48: w640");
+        }
+        // the -f probe face carries the stored mode too.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m.7z");
+            std::fs::write(&archive, load_r37_fixture("r48_modes.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: Some(3),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(mode(&out.join("f640")), file_expected(0o640), "r48: -f");
+        }
+        // the write side: our a-face stores the same attrs layout 7zz
+        // writes — the a→x round-trip is byte-exact AND mode-exact.
+        {
+            use crate::write::ArchiveBuilder;
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("w.7z");
+            let mut w = ArchiveBuilder::new();
+            // the same attrs word 7zz-on-Linux stores for a regular 0600 file
+            w.with_attrs(Some((0o100600 << 16) | 0x8000 | 0x20))
+                .add_copy_file("m600", b"RND".to_vec());
+            std::fs::write(&archive, w.build().unwrap()).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("m600")).unwrap(), b"RND");
+            assert_eq!(
+                mode(&out.join("m600")),
+                file_expected(0o600),
+                "r48: the write side stores, the read side lands"
+            );
+        }
+        // the no-attrs boundary: an attrs-less archive keeps the standing
+        // created-mode shape (no unix flag → no fchmod).
+        {
+            use crate::write::ArchiveBuilder;
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("n.7z");
+            let mut w = ArchiveBuilder::new();
+            w.add_copy_file("plain", b"P".to_vec());
+            std::fs::write(&archive, w.build().unwrap()).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("plain")).unwrap(), b"P");
         }
     }
 

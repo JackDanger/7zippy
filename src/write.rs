@@ -29,6 +29,9 @@ use crate::pipeline::{self, Coder, CopyCoder};
 
 struct EncodedFile {
     name: String,
+    /// The stored unix attrs — `(mode << 16) | 0x8000 | 0x20` mirrors 7zz's
+    /// own `a`-face layout (round-48); None = the plain no-attrs shape.
+    attrs: Option<u32>,
     /// One entry per packed stream in this folder.
     ///
     /// Single-stream coders (Copy, LZMA, LZMA2, AES+LZMA2) produce exactly
@@ -47,6 +50,11 @@ struct EncodedFile {
 /// [`build`](ArchiveBuilder::build) to get the archive bytes.
 pub struct ArchiveBuilder {
     files: Vec<BuildEntry>,
+    /// Round-48: a one-shot attrs carry — the add_* call right after
+    /// [`with_attrs`](ArchiveBuilder::with_attrs) stores the unix attr
+    /// word on that member (the kAttributes block rides when any member
+    /// defines one).
+    next_attrs: Option<u32>,
 }
 
 enum BuildEntry {
@@ -60,6 +68,7 @@ enum BuildEntry {
         packed_streams: Vec<Vec<u8>>,
         folder: Folder,
         unpacked_crc: u32,
+        attrs: Option<u32>,
     },
     #[cfg(feature = "aes")]
     Encrypted {
@@ -74,7 +83,17 @@ enum BuildEntry {
 impl ArchiveBuilder {
     /// Create an empty builder.
     pub fn new() -> Self {
-        ArchiveBuilder { files: Vec::new() }
+        ArchiveBuilder {
+            files: Vec::new(),
+            next_attrs: None,
+        }
+    }
+
+    /// Round-48: set the attrs the NEXT add carries — the stored unix
+    /// mask word, `(st_mode << 16) | 0x8000 | 0x20`-shaped.
+    pub fn with_attrs(&mut self, attrs: Option<u32>) -> &mut Self {
+        self.next_attrs = attrs;
+        self
     }
 
     /// Add a file with the given name and content, encoded with `coder`.
@@ -106,11 +125,26 @@ impl ArchiveBuilder {
         folder: Folder,
         unpacked_crc: u32,
     ) -> &mut Self {
+        self.add_encoded_file_with_attrs(name, packed_streams, folder, unpacked_crc, None)
+    }
+
+    /// Round-48: the encoded-file face that carries member attrs — the
+    /// stored unix mask (`(0o644 << 16) | 0x8000 | 0x20`-shaped) rides the
+    /// kAttributes block when any member defines one.
+    pub fn add_encoded_file_with_attrs(
+        &mut self,
+        name: impl Into<String>,
+        packed_streams: Vec<Vec<u8>>,
+        folder: Folder,
+        unpacked_crc: u32,
+        attrs: Option<u32>,
+    ) -> &mut Self {
         self.files.push(BuildEntry::Encoded {
             name: name.into(),
             packed_streams,
             folder,
             unpacked_crc,
+            attrs,
         });
         self
     }
@@ -160,7 +194,7 @@ impl ArchiveBuilder {
     /// # Errors
     ///
     /// Propagates any error from the coder pipelines.
-    pub fn build(self) -> SevenZippyResult<Vec<u8>> {
+    pub fn build(mut self) -> SevenZippyResult<Vec<u8>> {
         // ── Step 1: encode each file through its coder pipeline ───────────────
         let mut encoded_files: Vec<EncodedFile> = Vec::with_capacity(self.files.len());
         for entry in &self.files {
@@ -175,6 +209,7 @@ impl ArchiveBuilder {
                     let unpacked_crc = crc32(content);
                     encoded_files.push(EncodedFile {
                         name: name.clone(),
+                        attrs: self.next_attrs.take(),
                         packed_streams: vec![packed],
                         folder,
                         unpacked_crc,
@@ -182,12 +217,14 @@ impl ArchiveBuilder {
                 }
                 BuildEntry::Encoded {
                     name,
+                    attrs,
                     packed_streams,
                     folder,
                     unpacked_crc,
                 } => {
                     encoded_files.push(EncodedFile {
                         name: name.clone(),
+                        attrs: *attrs,
                         packed_streams: packed_streams.clone(),
                         folder: folder.clone(),
                         unpacked_crc: *unpacked_crc,
@@ -203,6 +240,7 @@ impl ArchiveBuilder {
                     let unpacked_crc = crc32(content);
                     encoded_files.push(EncodedFile {
                         name: name.clone(),
+                        attrs: self.next_attrs.take(),
                         packed_streams: vec![packed],
                         folder,
                         unpacked_crc,
@@ -214,6 +252,7 @@ impl ArchiveBuilder {
                     let unpacked_crc = crc32(content);
                     encoded_files.push(EncodedFile {
                         name: name.clone(),
+                        attrs: None,
                         packed_streams,
                         folder,
                         unpacked_crc,
@@ -460,6 +499,24 @@ fn build_header(files: &[EncodedFile]) -> SevenZippyResult<Vec<u8>> {
         h.extend_from_slice(&name_bytes);
     }
 
+    // Attributes property (0x15 = kWinAttributes) — ROUND-48: emitted only
+    // when at least one file carries stored attrs (else the header stays byte-identical with
+    // the no-attrs shape every previous fixture pinned).
+    if files.iter().any(|ef| ef.attrs.is_some()) {
+        h.push(0x15);
+        // AllAreDefined=1 + External=0 + one UINT32 per file.
+        write_uint64(&mut h, (2 + 4 * num_files) as u64);
+        h.push(0x01); // AllAreDefined = 1
+        h.push(0x00); // External = 0
+        for ef in files {
+            h.extend_from_slice(
+                &ef.attrs
+                    .unwrap_or((0o644 << 16) | 0x8000 | 0x20) // the default mask
+                    .to_le_bytes(),
+            );
+        }
+    }
+
     h.push(0x00); // End (FilesInfo)
 
     h.push(0x00); // End (Header)
@@ -661,6 +718,7 @@ mod tests {
         // Provide two packed stream byte vectors.
         let files = vec![EncodedFile {
             name: "test.bin".to_string(),
+            attrs: None,
             packed_streams: vec![b"hel".to_vec(), b"lo".to_vec()],
             folder,
             unpacked_crc: 0,
@@ -707,6 +765,7 @@ mod tests {
 
         let files = vec![EncodedFile {
             name: "x86.bin".to_string(),
+            attrs: None,
             packed_streams: vec![
                 vec![0u8; 80], // LZMA-compressed main stream
                 vec![0u8; 10], // call stream
@@ -754,6 +813,7 @@ mod tests {
 
         let files = vec![EncodedFile {
             name: "test.bin".to_string(),
+            attrs: None,
             packed_streams: vec![b"hello".to_vec()],
             folder,
             unpacked_crc: 0,
@@ -793,6 +853,7 @@ mod tests {
 
         let files = vec![EncodedFile {
             name: "test.bin".to_string(),
+            attrs: None,
             packed_streams: vec![b"hello".to_vec()],
             folder,
             unpacked_crc: 0,
