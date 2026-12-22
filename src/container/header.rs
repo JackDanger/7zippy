@@ -47,7 +47,20 @@ fn decode_utf16_lossless_blocks(units: &[u16]) -> Vec<Vec<u8>> {
             && (0xDC00..=0xDFFF).contains(&units[i + 1])
         {
             let scalar = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
-            push_wtf8_codepoint(scalar, out.last_mut().unwrap());
+            // Round-50 (R50-B1): a VALID surrogate pair decodes to the
+            // standard UTF-8 form — push_wtf8_codepoint's 3-byte mask (0xE0)
+            // overflows above U+FFFF and U+1F600 landed FF 98 80 while
+            // U+10FFFF aliasing to U+FFFF (EF BF BF): the astral names
+            // collided with one another and a realistic 𠮷野家.txt
+            // OVERWROTE the live truncated-lookalike file at rc 0 (7zz
+            // keeps LIVE and lands the astral name beside it — the silent
+            // overwrite the re-break banked). A LONE surrogate keeps its
+            // 3-byte WTF-8 shape (the round-47 measured faces ride).
+            let ch = char::from_u32(scalar).expect("a paired scalar is a Unicode scalar");
+            let mut buf = [0u8; 4];
+            out.last_mut()
+                .unwrap()
+                .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             i += 2;
         } else if (0xD800..=0xDFFF).contains(&u) {
             push_wtf8_codepoint(u as u32, out.last_mut().unwrap());
@@ -132,6 +145,16 @@ fn utf8_chunks(name: &[u8]) -> Vec<(&[u8], usize, usize)> {
 /// so the stored name is a byte bijection and never collides with the raw
 /// band byte at extract. Only the store face applies this; the argv layer
 /// keeps [`escape_non_utf8_name`] (the band fold there would double-escape).
+/// Round-50: the row-facing unit shaper — decodes ONE scalar's UTF-16
+/// units through [`decode_utf16_lossless_blocks`] so the tests can pin the
+/// pair-vs-lone shapes without touching the parser.
+pub fn decode_scalar_bytes(units: &[u16]) -> Vec<u8> {
+    decode_utf16_lossless_blocks(units)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
 pub fn escape_name_for_archive(name: &[u8]) -> String {
     let mut s = String::with_capacity(name.len());
     for (chunk, bad_start, len) in utf8_chunks(name) {
