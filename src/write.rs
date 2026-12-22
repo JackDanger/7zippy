@@ -443,7 +443,13 @@ fn build_header(files: &[EncodedFile]) -> SevenZippyResult<Vec<u8>> {
         // Encode: BYTE External=0, then UTF-16LE null-terminated names
         let mut name_bytes: Vec<u8> = vec![0x00]; // external = 0
         for ef in files {
-            for ch in ef.name.encode_utf16() {
+            // Round-47 (R47-B2): escape every non-UTF-8 name byte as the
+            // character 0xEF00+byte — 7zz-on-Linux's own encode rule, the
+            // inverse of the extraction un-escape band. A String name is
+            // always valid UTF-8, so this pass is transparent for it.
+            for ch in
+                crate::container::header::escape_non_utf8_name(ef.name.as_bytes()).encode_utf16()
+            {
                 name_bytes.extend_from_slice(&ch.to_le_bytes());
             }
             name_bytes.push(0x00); // UTF-16LE null terminator low byte
@@ -610,7 +616,7 @@ mod tests {
 
         let archive = Archive::parse(&bytes).unwrap();
         assert_eq!(archive.file_count(), 1);
-        assert_eq!(archive.file_name(0), Some("hello.txt"));
+        assert_eq!(archive.file_name(0), Some(b"hello.txt".as_slice()));
 
         let extracted = archive.reader().extract(0).unwrap();
         assert_eq!(extracted, b"Hello, world!");

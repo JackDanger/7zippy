@@ -216,7 +216,7 @@ mod tests {
         // ── Files ─────────────────────────────────────────────────────────────
         assert_eq!(archive.header.files.len(), 1, "expected 1 file entry");
         let f = &archive.header.files[0];
-        assert_eq!(f.name, "8z-fixture-input.txt", "file name mismatch");
+        assert_eq!(f.name, b"8z-fixture-input.txt", "file name mismatch");
 
         // ── Main streams ──────────────────────────────────────────────────────
         let ms = archive
@@ -264,7 +264,7 @@ mod tests {
         // Should have exactly 1 file
         assert_eq!(archive.header.files.len(), 1);
         let f = &archive.header.files[0];
-        assert_eq!(f.name, "random_64k.bin");
+        assert_eq!(f.name, b"random_64k.bin");
 
         let ms = archive
             .header

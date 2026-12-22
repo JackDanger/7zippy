@@ -19,8 +19,6 @@
 //! }
 //! ```
 
-use std::string::String;
-
 use crate::container::folders::{parse_folder, Folder};
 use crate::container::properties::{
     read_bit_vector, read_bytes, read_u32_le, read_u64_le, read_u8, read_uint64, PropertyId,
@@ -28,13 +26,125 @@ use crate::container::properties::{
 use crate::container::streams::{parse_pack_info, PackedStreams, UnpackedStreams};
 use crate::error::{SevenZippyError, SevenZippyResult};
 
+/// Round-47 (R47-B1): the lossless UTF-16LE name-table decode — every scalar
+/// keeps its UTF-8 bytes and a LONE surrogate (a high without its low
+/// partner, or a low alone) rides its 3-byte form (`\uD800` → ED A0 80, the
+/// NTFS-legal byte shape 7zz-on-Linux writes to disk; the whole archive must
+/// not refuse because one member carries such a name). Names bind per NUL;
+/// the empty names stay empty.
+fn decode_utf16_lossless_blocks(units: &[u16]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        if u == 0 {
+            out.push(Vec::new());
+            i += 1;
+            continue;
+        }
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let scalar = 0x10000 + (((u as u32) - 0xD800) << 10) + ((units[i + 1] as u32) - 0xDC00);
+            push_wtf8_codepoint(scalar, out.last_mut().unwrap());
+            i += 2;
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            push_wtf8_codepoint(u as u32, out.last_mut().unwrap());
+            i += 1;
+        } else {
+            let ch = char::from_u32(u as u32).expect("non-surrogate u16 is a scalar");
+            let mut buf = [0u8; 4];
+            out.last_mut()
+                .unwrap()
+                .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The 3-byte encoding of a scalar in U+0800..=U+FFFF, tolerated for the
+/// surrogate range (the WTF-8 face; those scalars have no legitimate UTF-8).
+fn push_wtf8_codepoint(cp: u32, out: &mut Vec<u8>) {
+    out.push(0xE0 | ((cp >> 12) as u8));
+    out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
+    out.push(0x80 | ((cp & 0x3F) as u8));
+}
+
+/// Round-47 (R47-B2): 7zz-on-Linux escapes every non-UTF-8 name byte as the
+/// character `0xEF00 + byte` and un-escapes the band U+EF80..U+EFFF back to
+/// that raw byte UNCONDITIONALLY at extract (measured: U+EFC3 U+EFA9 →
+/// C3 A9; U+EFFF → FF). Every filesystem consumer feeds the ESTABLISHED
+/// name through this walk — the raw bytes land — while the display keeps
+/// the stored form (lossy printing of the escape band's own characters).
+pub fn unescape_ef_band(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    for (chunk, bad_start, len) in utf8_chunks(name) {
+        for ch in std::str::from_utf8(chunk).expect("validated chunk").chars() {
+            if (0xEF80u32..=0xEFFF).contains(&(ch as u32)) {
+                out.push((ch as u32 - 0xEF00) as u8);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        for &b in &name[bad_start..bad_start + len] {
+            // The invalid run passes through raw (the WTF-8 surrogate bytes
+            // and any stray byte) — only whole valid chars un-escape.
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Walk `name` as (valid utf8 prefix, invalid run) pairs for the two codecs.
+fn utf8_chunks(name: &[u8]) -> Vec<(&[u8], usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < name.len() {
+        match std::str::from_utf8(&name[i..]) {
+            Ok(_) => {
+                out.push((&name[i..], name.len(), 0));
+                break;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                let bad = e.error_len().unwrap_or(name.len() - i - good);
+                out.push((&name[i..i + good], i + good, bad));
+                i += good + bad;
+            }
+        }
+    }
+    out
+}
+
+/// Round-47 (R47-B2, the encode inverse): each non-UTF-8 byte rides its
+/// escape-band character `0xEF00 + byte`; valid runs keep their characters.
+pub fn escape_non_utf8_name(name: &[u8]) -> String {
+    let mut s = String::with_capacity(name.len());
+    for (chunk, bad_start, len) in utf8_chunks(name) {
+        s.push_str(std::str::from_utf8(chunk).expect("validated chunk"));
+        for &b in &name[bad_start..bad_start + len] {
+            s.push(char::from_u32(0xEF00u32 + b as u32).expect("u+c fits"));
+        }
+    }
+    s
+}
+
 // ── FileEntry ─────────────────────────────────────────────────────────────────
 
 /// Metadata for a single file stored in the archive.
 #[derive(Clone, Debug, Default)]
 pub struct FileEntry {
-    /// File name (UTF-8, decoded from the UTF-16LE stored in the archive).
-    pub name: String,
+    /// File name as BYTES (round-47, R47-B1/R47-B2): decoded losslessly from
+    /// the UTF-16LE stored in the archive — every scalar keeps its UTF-8
+    /// bytes, a lone surrogate rides its 3-byte form (`\uD800` → ED A0 80,
+    /// the NTFS-legal shape 7zz-on-Linux writes to disk), and the U+EF80..
+    /// U+EFFF escape band stays stored as-is for extraction to un-escape
+    /// into raw filesystem bytes. Display sites run lossy; the filesystem
+    /// consumers wire the bytes through [`unescape_ef_band`].
+    pub name: Vec<u8>,
     /// Uncompressed file size, if recorded.
     pub size: Option<u64>,
     /// CRC32 of the uncompressed data, if recorded.
@@ -485,15 +595,19 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
                         "Name property byte count is not even (not valid UTF-16LE)",
                     ));
                 }
+                // Round-47 (R47-B1): the decode is LOSSLESS — one lone UTF-16
+                // surrogate in any name must not refuse the whole archive
+                // (7zz 23/25 accept; the surrogate rides its 3-byte form the
+                // way NTFS stores the name — the measured x/e faces land
+                // `a\xED\xA0\x80b`). The names stay BYTE strings because the
+                // escaped band faces (R47-B2) decode to raw non-UTF-8 bytes.
                 let u16s: Vec<u16> = name_data
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .map(|c| u16::from_le_bytes(*c))
                     .collect();
-                let all_names = String::from_utf16(&u16s).map_err(|_| {
-                    SevenZippyError::invalid_header("invalid UTF-16LE in Name property")
-                })?;
+                let decoded = decode_utf16_lossless_blocks(&u16s);
                 // K3 (7zz 23/25 row-for-row): names bind by index, and an
                 // empty stored name stays empty — the filter used to drop
                 // empty entries here, which moved the null-segregated names
@@ -502,9 +616,8 @@ fn parse_files_info(input: &mut &[u8]) -> SevenZippyResult<Vec<FileEntry>> {
                 // members that followed). Callers own the empty-name faces:
                 // the extraction alias maps "" to the archive basename, and
                 // the list shows the aliased name.
-                let names: Vec<&str> = all_names.split('\x00').collect();
-                for (i, name) in names.iter().take(num_files).enumerate() {
-                    entries[i].name = name.to_string();
+                for (i, name) in decoded.iter().take(num_files).enumerate() {
+                    entries[i].name = name.clone();
                 }
             }
 

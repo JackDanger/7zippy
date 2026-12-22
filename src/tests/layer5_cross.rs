@@ -76,7 +76,7 @@ fn we_read_committed_copy_only_64k_fixture() {
         .expect("copy_only_64k.7z must be committed");
     let archive = Archive::parse(&bytes).expect("must parse copy_only_64k.7z");
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("random_64k.bin"));
+    assert_eq!(archive.file_name(0), Some(b"random_64k.bin".as_slice()));
     let content = archive.reader().extract(0).unwrap();
     assert_eq!(content.len(), 65_536);
 }
@@ -1201,7 +1201,7 @@ fn seven_zippy_round_trips_aes_lzma2_archive() {
 
     let archive = Archive::parse(&archive_bytes).expect("parse failed");
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("data.bin"));
+    assert_eq!(archive.file_name(0), Some(b"data.bin".as_slice()));
 
     let extracted = archive
         .reader()
@@ -1258,7 +1258,7 @@ fn we_read_committed_bcj_lzma2_aes_fixture() {
     let archive = Archive::parse(&bytes).expect("must parse bcj_lzma2_aes.7z");
     let header = archive.header();
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("winexe.exe"));
+    assert_eq!(archive.file_name(0), Some(b"winexe.exe".as_slice()));
 
     // The folder is AES over a chain, exactly as 7zz wrote it for the census.
     let folder = &header.main_streams.as_ref().expect("main streams").folders[0];

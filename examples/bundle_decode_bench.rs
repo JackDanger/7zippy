@@ -350,7 +350,7 @@ fn block_schedule(archive: &sevenzippy::Archive, threads: usize) -> Vec<(String,
     (0..archive.file_count())
         .map(|i| {
             (
-                files[i].name.clone(),
+                String::from_utf8_lossy(&files[i].name).into_owned(),
                 member_slots[i].clone().unwrap_or_default(),
             )
         })

@@ -83,7 +83,7 @@ fn archive_builder_is_send() {
             .unwrap()
     });
     let parsed = Archive::parse(&archive).unwrap();
-    assert_eq!(parsed.file_name(0), Some("thread.txt"));
+    assert_eq!(parsed.file_name(0), Some(b"thread.txt".as_slice()));
 }
 
 fn crc32_of(data: &[u8]) -> u32 {

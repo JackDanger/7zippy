@@ -25,3 +25,14 @@
 # calgary.tar — classic Calgary corpus (~3 MB)
 # TODO: confirm hash by downloading from http://mattmahoney.net/dc/calgary.tar
 TODO_VERIFY_calgary.tar
+
+# Round-47 name-decode fixture archives (committed verbatim from the
+# round-46 rebreak's crafts, /tmp/rb47; the r47_name_decode_faces row
+# re-loads them and asserts the landed sets — the shas below freeze the
+# rebreak-era identities):
+5c1b2c4538d5c6cdcf5bfee53b8407bb300b54bce215ecfb9e81dceeccb787af  fixtures/archives/r47_E_ff.7z
+35fd1f3197697c7ee97e7d883b50e6c34b8e31df22fdcbe328512ad7ee43fd9c  fixtures/archives/r47_anti.7z
+335affdf64ecd08e1af597f8aa14ed40f50a456e36b3e717b4ba62339004b6da  fixtures/archives/r47_real.7z
+149e1a60f8d08ee12ec8957af6943c32349868b71fb662dd711f98a2a67b76e7  fixtures/archives/r47_realff.7z
+a9866e8938b8b01c25d75d1c70abe4da2da8b16b9f8120ef485f3157cb03179c  fixtures/archives/r47_sur.7z
+b75e7048e306846d6964a80d58fd15caf9cb650242d91867fa37084b58d95f65  fixtures/archives/r47_sur2.7z

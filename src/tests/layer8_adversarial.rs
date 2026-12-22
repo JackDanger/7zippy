@@ -46,7 +46,7 @@ fn unknown_filesinfo_property_is_skipped() {
     let bytes = fixture("c5b_unknown_fileinfo_prop.7z");
     let archive = Archive::parse(&bytes).expect("unknown FilesInfo props are skipped, not errors");
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("props.bin"));
+    assert_eq!(archive.file_name(0), Some(b"props.bin".as_slice()));
     assert_eq!(archive.reader().extract(0).unwrap(), b"unknown prop");
 }
 
