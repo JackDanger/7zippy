@@ -7123,9 +7123,9 @@ mod tests {
                     "R47 skip law: ours never fakes a raw-name node ({fixture})"
                 );
                 assert!(
-                    z.split(';')
-                        .all(|row| o.split(';').any(|r| r == row) || row.is_empty()),
-                    "R47: ours' landed set must be inside the reference's ({fixture} ours={o})"
+                    o.lines()
+                        .all(|row| z.lines().any(|r| r == row) || row.is_empty()),
+                    "R47: ours' landed set must be inside the reference's ({fixture} ours={o} zz={z})"
                 );
                 let z_has_raw = z.lines().any(|row| row.contains("\u{fffd}"));
                 println!(
