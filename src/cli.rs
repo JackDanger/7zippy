@@ -1926,24 +1926,60 @@ fn stored_attr_mode(attrs: Option<u32>, umask: u32) -> Option<u32> {
 /// builds rc 2 / ours the standing rc-1). NOT a link -> regular landing.
 #[derive(Debug, PartialEq)]
 enum StoredLinkFace {
-    /// a real link: the target text
-    Link(String),
+    /// a real link: the target OS bytes (raw; the band unescapes applied)
+    Link(Vec<u8>),
     /// the reparse-word error face (R53-B4)
     ReparseErr,
     /// the bytes are a regular landing
     NotLink,
 }
+
+/// The lossless UTF-16LE text decode for the reparse target (R54-B5): a
+/// valid pair decodes to its scalar (the 4-byte form, the measured 😀
+/// face), a LONE surrogate rides its 3-byte WTF-8 shape (their measured
+/// `t\udc80` → 74 ED B2 80 link), any other unit is its own scalar.
+fn utf16le_lossless(units: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(units.len() * 3);
+    let mut buf = [0u8; 4];
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i] as u32;
+        let paired = (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&(units[i + 1] as u32));
+        let scalar: u32 = if paired {
+            let second = units[i + 1] as u32;
+            let s = 0x10000 + ((u - 0xD800) << 10) + (second - 0xDC00);
+            i += 2;
+            s
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            // the lone surrogate: no scalar — the WTF-8 3-byte shape rides
+            crate::container::header::push_wtf8_codepoint(u, &mut out);
+            i += 1;
+            continue;
+        } else {
+            i += 1;
+            u
+        };
+        if let Some(c) = char::from_u32(scalar) {
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
 fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
-    const IS_FLAG: u32 = 0x8000;
     const REPARSE_FLAG: u32 = 0x400;
     const S_IFLNK: u32 = 0o120000;
     if let Some(raw) = attrs {
-        if raw & IS_FLAG != 0 && ((raw >> 16) & 0o170000) == S_IFLNK {
-            // the unix symlink: the stored bytes ARE the target text
-            return StoredLinkFace::Link(
-                String::from_utf8_lossy(&crate::container::header::unescape_ef_band(data))
-                    .into_owned(),
-            );
+        // (R54-B6) the TYPE BIT alone decides the unix symlink landing —
+        // the 0x8000 flag is OPTIONAL (their no-flag 0o120777 member lands
+        // a real link on both builds; ours pre-fix regular-filed it).
+        if ((raw >> 16) & 0o170000) == S_IFLNK {
+            // the unix symlink: the stored bytes ARE the target text; they
+            // ride RAW (R54-B3 — no lossy U+FFFD; the band discipline
+            // un-escapes a 7zz-a-crafted target back to its raw bytes).
+            return StoredLinkFace::Link(crate::container::header::unescape_ef_band(data));
         }
         if raw & REPARSE_FLAG != 0 && !data.is_empty() {
             // the Windows reparse buffer: Tag u32, len u16, reserve u16, the
@@ -1961,88 +1997,126 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
                 ) {
                     let so = so as usize;
                     let base = 8 + 12 + so;
-                    let end = base + sl as usize;
-                    if end <= data.len() {
-                        let units: Vec<u16> = data[base..end]
-                            .chunks(2)
-                            .filter(|c| c.len() == 2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        if let Ok(text) = String::from_utf16(&units) {
-                            return StoredLinkFace::Link(text);
+                    let end = base.checked_add(sl as usize);
+                    if let Some(end) = end {
+                        if end <= data.len() {
+                            let units: Vec<u16> = data[base..end]
+                                .chunks(2)
+                                .filter(|c| c.len() == 2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            // (R54-B5) the lossless decode; (R54-B4) the
+                            // Windows backslash separators convert to '/'
+                            // BEFORE the laws (sub\tgt → sub/tgt lands;
+                            // ..\esc → ../esc then refused); (R54-B7) the
+                            // target cuts at the first NUL (their law:
+                            // 'tg\x00t' lands 'tg').
+                            let mut text = utf16le_lossless(&units);
+                            for b in text.iter_mut() {
+                                if *b == b'\\' {
+                                    *b = b'/';
+                                }
+                            }
+                            if let Some(nul) = text.iter().position(|&b| b == 0) {
+                                text.truncate(nul);
+                            }
+                            return StoredLinkFace::Link(
+                                crate::container::header::unescape_ef_band(&text),
+                            );
                         }
                     }
                 }
             }
-            return StoredLinkFace::ReparseErr; // (B4) the bad-reparse face
+            return StoredLinkFace::ReparseErr; // (R53-B4) the bad-reparse face
         }
     }
     StoredLinkFace::NotLink
 }
 
-/// The DANGEROUS-target gate (7zz's refusal, the r53 receipt): absolute
-/// targets and any '..' component are refused; safe relative links land.
-fn dangerous_stored_link(target: &str) -> bool {
-    if target.starts_with('/') || target.starts_with('\\') {
+/// The DANGEROUS-target gate (7zz's refusal, the r53/r54 receipts): bare
+/// dot targets (`.`, `./` — R54-B2, both builds refuse), absolute targets
+/// and any '..' component are refused; safe relative links land. The
+/// target rides as RAW OS bytes (R54-B3).
+fn dangerous_stored_link(target: &[u8]) -> bool {
+    if target == b"." || target == b"./" {
         return true;
     }
-    target.split(['/']).any(|c| c == "..")
-}
-
-fn realize_stored_link(dest: &Path, target: &str) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    // the landing: on a plain file dest (the streamed fd pool pre-created
-    // it? links ride the pairs/Digest path — a fresh create is normal),
-    // a pre-existing node is replaced like the regular land does.
-    if let Ok(md) = dest.symlink_metadata() {
-        if md.is_dir() {
-            return Err(std::io::Error::other("directory exists at the link path"));
-        }
-        std::fs::remove_file(dest)?;
+    if target.starts_with(b"/") || target.starts_with(b"\\") {
+        return true;
     }
-    std::os::unix::fs::symlink(
-        std::ffi::OsStr::from_bytes(&crate::container::header::unescape_ef_band(
-            target.as_bytes(),
-        )),
-        dest,
-    )
+    target.split(|&b| b == b'/').any(|c| c == b"..")
 }
 
-/// Apply the stored LINK face at any member landing. Ok(Some(symlink()))'
-/// target = landed; Ok(None) = not a link; Err(text) = the dangerous/
-/// reparse refusal per the measured wording. Returns the per-member
-/// keep-going text for the dangerous face (the caller prints + records).
-#[allow(clippy::too_many_arguments)]
+fn realize_stored_link(dest: &Path, target: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // the landing: only ever called on the FRESH-destination face (the
+    // B1 replace law refuses anything pre-existing before this runs).
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), dest)
+}
+
+/// The landing-refusal kinds (round-54): `Keep` = the OS-kind/the
+/// dangerous face — the member is skipped, the run continues and records
+/// (the standing ours-rc law); `Law` = the intent refusal — the run
+/// aborts at the typed law (the t6 shape, fix37).
+enum StoredLandingErr {
+    Keep(String),
+    Law(LawRefusal),
+}
+
+/// Apply the stored LINK face at any member landing. Ok(Some(...))'s
+/// target = landed; Ok(None) = not a link; Err(Keep(text)) = the
+/// dangerous skip; Err(Law(l)) = the B1 replace refusal abort. The
+/// dangerous wording appsends the raw stored target after the member
+/// name (7zz 23+25: `... ignored : ln : .`).
 fn apply_stored_link_landing(
     dest: &Path,
     name: &str,
     attrs: Option<u32>,
     stored_data: &[u8],
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<&'static str>, StoredLandingErr> {
     match stored_link_face(attrs, stored_data) {
         StoredLinkFace::NotLink => Ok(None),
         StoredLinkFace::ReparseErr => Ok(Some("Incorrect reparse stream")),
-        StoredLinkFace::Link(target) => {
+        StoredLinkFace::Link(mut target) => {
+            // (R54-B7) the target cuts at the first NUL — their law
+            // ('tg\x00t' lands the link 'tg' at rc 0; symlink() itself
+            // could never carry the NUL). Reparse targets already cut in
+            // the decode; the unix-flag face cuts here, uniformly.
+            if let Some(nul) = target.iter().position(|&b| b == 0) {
+                target.truncate(nul);
+            }
             if dangerous_stored_link(&target) {
                 // the refusal: no landing, the member is skipped, the run
                 // continues (their keep-going law face: even when ALL other
                 // members landed the run exits with the error set)
-                // their exact wording appsends the raw stored target after
-                // the member name (7zz 23+25: `... ignored : up : ../outside`)
-                Err(format!(
-                    "Dangerous link path was ignored : {name} : {target}"
-                ))
-            } else {
-                std::path::Path::new(dest)
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .map(std::fs::create_dir_all)
-                    .transpose()
-                    .map_err(|e| format!("cannot create the link parent: {e}"))?;
-                realize_stored_link(dest, &target)
-                    .map_err(|e| format!("cannot create symlink {}: {e}", dest.display()))?;
-                Ok(Some("LINK"))
+                return Err(StoredLandingErr::Keep(format!(
+                    "Dangerous link path was ignored : {name} : {}",
+                    String::from_utf8_lossy(&target)
+                )));
             }
+            // (R54-B1) the REPLACE face: anything at the destination (a
+            // file, a dir, a link) is their rc-255 replace prompt with the
+            // user's node untouched — ours refuses non-interactively at
+            // the typed law; the wording stays generic because the face
+            // covers every existing node kind.
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(StoredLandingErr::Law(LawRefusal::Link(format!(
+                    "Cannot replace {} : the destination already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                    dest.display()
+                ))));
+            }
+            std::path::Path::new(dest)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .map_err(|e| {
+                    StoredLandingErr::Keep(format!("cannot create the link parent: {e}"))
+                })?;
+            realize_stored_link(dest, &target).map_err(|e| {
+                StoredLandingErr::Keep(format!("cannot create symlink {}: {e}", dest.display()))
+            })?;
+            Ok(Some("LINK"))
         }
     }
 }
@@ -2290,10 +2364,13 @@ fn cmd_extract(
                         );
                         return Err(format!("{msg} : {}", dest.display()));
                     }
-                    Err(msg) => {
+                    Err(StoredLandingErr::Keep(msg)) => {
                         return Err(format!(
                             "{msg} : the member is skipped (7zz keeps going: the unaffected members land)"
                         ));
+                    }
+                    Err(StoredLandingErr::Law(l)) => {
+                        return Err(l.text());
                     }
                     Ok(None) => {}
                 }
@@ -2594,7 +2671,9 @@ fn cmd_extract(
         // the unix-flag link (attrs alone) OR the reparse-word member
         // (the bytes decide the valid-buffer face at the loop)
         f.attributes.is_some_and(|raw| {
-            (raw & 0x8000 != 0 && ((raw >> 16) & 0o170000) == 0o120000) || raw & 0x400 != 0
+            // (R54-B6) the TYPE BIT alone (the 0x8000 flag optional) OR the
+            // reparse-word member (the bytes decide the valid-buffer face)
+            ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0
         })
     });
     let targets_route = targets.is_some() && !has_stored_link;
@@ -2939,13 +3018,19 @@ fn cmd_extract(
                     io_errors.push((i, msg.to_string()));
                 }
                 Ok(None) => {}
-                Err(msg) => {
+                Err(StoredLandingErr::Keep(msg)) => {
                     println!(
                         "  ERROR {} : the member is skipped (7zz keeps going: the unaffected members land)",
                         msg
                     );
-                    io_errors.push((i, msg.to_string()));
+                    io_errors.push((i, msg));
                     continue;
+                }
+                Err(StoredLandingErr::Law(l)) => {
+                    // (R54-B1) the replace face is the intent law: the run
+                    // aborts at the typed refusal (their no-`-y` prompt
+                    // stops the run; the user's node stays untouched).
+                    return Err(law_abort_with_skips(l.text(), &io_errors));
                 }
             }
             // Fallback route: pairs carries content for every entry.
@@ -3302,9 +3387,28 @@ fn extract_file_targets(
         let parent_made = dest
             .parent()
             .map(|parent| {
+                // the parent paint stays for EVERY streamed member incl. a
+                // link — 7zz paints the ancestor dirs of a refused member's
+                // path too (the b_nested2 face: the d/e dirs land before
+                // the dangerous target refuses; ours pre-fix rode the same
+                // create here)
                 std::fs::create_dir_all(parent).map_err(|e| ExtractWriteFailure::Io(e.to_string()))
             })
             .unwrap_or(Ok(()));
+        // (R54-B1) a LINK-ish member never takes the streamed target prep:
+        // no fd-pool target and NO stale-dest clear here — the landing is
+        // the replace-prompt face (an existing node at the link's dest is
+        // their rc-255 prompt with the user's node untouched; the streamed
+        // pre-clear DELETED the user's dir/file before the landing ever
+        // got asked). The stored bytes ride the pairs fallback (the
+        // reparse-error face's bytes still land there). The parent paint
+        // above ran like theirs.
+        if files_meta[i]
+            .attributes
+            .is_some_and(|raw| ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0)
+        {
+            continue;
+        }
         let prepared = parent_made.and_then(|()| remove_stale_member_dir(&dest, out_dir));
         match prepared {
             Ok(()) => {
@@ -8799,6 +8903,454 @@ mod tests {
                     .map(|md| md.is_symlink())
                     .unwrap_or(false),
                 "r53-B3: the -f face lands the rel link"
+            );
+        }
+    }
+
+    // ── Round-54 (the banked round-53 sonnet re-break, study/claude-disproof/
+    // round53-rebreak.md): the seven stored-LINK decode + landing faces, all
+    // measured row-for-row on 7zz 23 AND 25 first. (B1 = DATA LOSS) a link
+    // member whose destination already exists (a file, a dir, a link) is
+    // their no-`-y` replace PROMPT rc 255 with the user's node untouched —
+    // ours pre-fix REPLACED it at rc 0 (the streamed target prep's
+    // remove_stale_member_dir ran before the landing ever got asked); the
+    // replace law rides the link lander now (the typed Law refusalaborts
+    // the run, the wording the file member's own). (B2) the bare dot
+    // targets (`.` and `./`, incl. a nested `d/lf -> .` and the real-snl
+    // members) are the Dangerous refusal on both builds; ours landed them.
+    // (B3) the link target rides as RAW OS BYTES (no lossy U+FFFD; the
+    // band un-escape applies). (B4) the reparse targets' backslashes
+    // convert to `/` BEFORE the laws (sub\tgt → sub/tgt lands; ..\esc →
+    // ../esc then refused). (B5) a lone UTF-16 surrogate in a reparse
+    // target decodes to its 3-byte WTF-8 shape (their `t\udc80` link =
+    // 74 ED B2 80); ours "Incorrect reparse stream"-ed and landed the raw
+    // buffer. (B6) the TYPE BIT alone decides the landing — a no-flag
+    // 0o120777 member still lands a real link on both builds. (B7) the
+    // target cuts at the first NUL (their 'tg\x00t' lands 'tg' rc 0;
+    // ours symlink() failed rc 1). The B8 through-face stays the banked
+    // note: ours refuses the link at an existing path (the B1 law) and the
+    // through-link write stays deferrei (the builds disagree there).
+    #[test]
+    fn r54_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the replace face on the B1_ow archive: a file / a dir / a
+        // DANGING LINK at `ln` never loses the node; our rc = the typed
+        // law refusal; the earlier members land (tgt's bytes). The face
+        // rides x, e and the -f probe.
+        type R54Pre = (&'static str, fn(&std::path::Path));
+        let makers: &[R54Pre] = &[
+            ("file", |out: &std::path::Path| {
+                std::fs::write(out.join("ln"), b"OLD\n").unwrap();
+            }),
+            ("dir", |out: &std::path::Path| {
+                std::fs::create_dir_all(out.join("ln")).unwrap();
+            }),
+            ("link", |out: &std::path::Path| {
+                std::os::unix::fs::symlink("missT", out.join("ln")).unwrap();
+            }),
+        ];
+        for (kind, maker) in makers {
+            for flat in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("ow.7z");
+                std::fs::write(&archive, load_r37_fixture("r54_b1_ow.7z")).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                maker(&out);
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                assert_eq!(
+                    std::fs::read(out.join(nb(b"tgt"))).unwrap(),
+                    b"T",
+                    "r54-B1: the earlier member lands before the refused link ({kind})"
+                );
+                match outcome {
+                    Ok(c) => panic!(
+                        "r54-B1: the {kind}-dest link face refuses (theirs rc 255 prompt): {c:?}"
+                    ),
+                    Err(text) => assert!(
+                        text.contains("the destination already exists"),
+                        "r54-B1: the {kind}-dest refusal wording rides: {text}"
+                    ),
+                }
+                // the user's node stays byte-exact
+                match *kind {
+                    "file" => assert_eq!(
+                        std::fs::read(out.join(nb(b"ln"))).unwrap(),
+                        b"OLD\n",
+                        "r54-B1: the user file survives (theirs keeps it at the prompt)"
+                    ),
+                    "dir" => assert!(
+                        std::fs::symlink_metadata(out.join(nb(b"ln")))
+                            .map(|md| md.is_dir())
+                            .unwrap_or(false),
+                        "r54-B1: the user dir survives"
+                    ),
+                    _ => assert_eq!(
+                        std::fs::read_link(out.join(nb(b"ln"))).unwrap(),
+                        std::ffi::OsString::from("missT"),
+                        "r54-B1: the user LINK survives (theirs keeps it at the prompt)"
+                    ),
+                }
+            }
+        }
+        // (B1) the -f probe face too: the file PRE at the link dest
+        // refuses the same way.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("ow.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b1_ow.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("ln"), b"OLD\n").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(1),
+            });
+            match outcome {
+                Ok(c) => panic!("r54-B1: the -f probe at an existing dest refuses: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("the destination already exists"),
+                    "r54-B1: the -f face refusal wording rides: {text}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(out.join(nb(b"ln"))).unwrap(),
+                b"OLD\n",
+                "r54-B1: the -f face keeps the user file byte-exact"
+            );
+        }
+        // (B2) the bare-dot targets: `.`, `./`, the nested `d/lf -> .`
+        // (the real-snl archive's ldot/ldotsl rides (B3-real) below).
+        for (fx, check) in [
+            ("r54_b2_dot.7z", &[b"ln".as_slice()] as &[&[u8]]),
+            ("r54_b2_dotslashonly.7z", &[b"ln".as_slice()][..]),
+        ] {
+            for flat in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("t.7z");
+                std::fs::write(&archive, load_r37_fixture(fx)).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let outcome = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                });
+                assert_eq!(
+                    std::fs::read(out.join(nb(b"tgt"))).unwrap(),
+                    b"T",
+                    "r54-B2: the ordinary member lands before the refusal ({fx})"
+                );
+                for n in check {
+                    assert!(
+                        !out.join(nb(n)).exists(),
+                        "r54-B2: the dot-target link never lands ({fx})"
+                    );
+                }
+                match outcome {
+                    Ok(c) => {
+                        panic!("r54-B2: the dot-target face refuses (theirs rc 2): {c:?} ({fx})")
+                    }
+                    Err(text) => assert!(
+                        text.contains("Dangerous link path was ignored"),
+                        "r54-B2: the dot-target refusal wording rides ({fx}): {text}"
+                    ),
+                }
+            }
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("nd.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b2_nested_dot.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                out.join(nb(b"d")).is_dir(),
+                "r54-B2: the parent dir paints (7zz paints the dirs pre-refuse)"
+            );
+            assert_eq!(
+                std::fs::read(out.join(nb(b"d")).join(nb(b"f"))).unwrap(),
+                b"F",
+                "r54-B2: the sibling file lands"
+            );
+            assert!(
+                !out.join(nb(b"d"))
+                    .join(nb(b"lf"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r54-B2: the nested dot-target link never lands as a LINK"
+            );
+            match outcome {
+                Ok(c) => panic!("r54-B2: the nested dot face refuses (theirs rc 2): {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored"),
+                    "r54-B2: the nested dot refusal wording rides: {text}"
+                ),
+            }
+        }
+        // (B3) the raw target bytes: `ff fe` rides raw (no lossy U+FFFD);
+        // the read-link bytes are exact.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("hi.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b3_hi.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"ln"))).unwrap();
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                [0xffu8, 0xfeu8],
+                "r54-B3: the target rides the RAW bytes (no U+FFFD)"
+            );
+        }
+        // (B4) the backslash conversion: `sub\tgt` becomes sub/tgt (lands);
+        // `..\esc` becomes ../esc and is REFUSED by the standing law.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("bs.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b4_bs.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"ws"))).unwrap(),
+                std::ffi::OsString::from("sub/tgt"),
+                "r54-B4: the reparse backslash target converts to sub/tgt"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("up.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b4_up.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert_eq!(
+                std::fs::read(out.join(nb(b"tgt"))).unwrap(),
+                b"T",
+                "r54-B4: the ordinary member lands before the refusal"
+            );
+            assert!(
+                std::fs::symlink_metadata(out.join(nb(b"ws"))).is_err(),
+                "r54-B4: the ..\\esc face lands nothing (refused, not regular-filed)"
+            );
+            match outcome {
+                Ok(c) => panic!("r54-B4: the ../esc reparse face refuses (theirs rc 2): {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : ws : ../esc"),
+                    "r54-B4: the converted-target refusal wording rides: {text}"
+                ),
+            }
+        }
+        // (B5) the lone-surrogate reparse target: the 3-byte WTF-8 link.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("lone.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b5_lone.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"ws")))
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes(),
+                [b't', 0xED, 0xB2, 0x80],
+                "r54-B5: the lone surrogate rides its 3-byte WTF-8 shape (their 74 ED B2 80)"
+            );
+        }
+        // (B6) the no-flag link member still lands a REAL link (the type
+        // bit alone decides) on x, e and the -f probe face.
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("nf.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b6_noflag.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"ln"))).unwrap(),
+                std::ffi::OsString::from("tgt"),
+                "r54-B6: the no-flag 0o120777 member lands a real link ({flat})"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("nf.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b6_noflag.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(1),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                std::fs::symlink_metadata(out.join(nb(b"ln")))
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r54-B6: the -f probe face lands the no-flag link"
+            );
+        }
+        // (B7) the NUL cut: 'tg\x00t' lands the link 'tg' like theirs.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("nul.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b7_nul.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"ln"))).unwrap(),
+                std::ffi::OsString::from("tg"),
+                "r54-B7: the target cuts at the NUL (their rc-0 law)"
+            );
+        }
+        // (B8) the through-safe face stays the deferred note: ours refuses
+        // the link at the parent-painted path (the builds disagree on
+        // where ld/x lands — no counted parity row here; the receipt
+        // documents the shape).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("ts.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_b8_throughsafe.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                out.join(nb(b"sub")).is_dir(),
+                "r54-B8: the sub dir lands on every engine"
+            );
+            assert!(
+                outcome.is_err(),
+                "r54-B8: the link at the painted path refuses on ours (the banked note)"
+            );
+        }
+        // (B2+B3 real) the real `7zz a -snl` archive: the dot targets ride
+        // the Dangerous refusal, the non-UTF-8 targets ride the raw bytes,
+        // the safe links land.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("real.7z");
+            std::fs::write(&archive, load_r37_fixture("r54_real_snl.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => {
+                    panic!("r54-real: the dot/raw dangerous faces refuse (theirs rc 2): {c:?}")
+                }
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored"),
+                    "r54-real: the dangerous refusal wording rides: {text}"
+                ),
+            }
+            // the raw-byte target faces (their measured bytes): lraw's
+            // target = the RAW bytes ff fe; lsur's = the 3-byte WTF-8 form
+            // ed a0 80 (the r47 lossless law, no U+FFFD).
+            let lraw = out.join(nb(b"lraw"));
+            let lsur = out.join(nb(b"lsur"));
+            for p in [&lraw, &lsur] {
+                assert!(
+                    p.symlink_metadata()
+                        .map(|md| md.is_symlink())
+                        .unwrap_or(false),
+                    "r54-real: the raw/lsur members land REAL links (lossless, no U+FFFD)"
+                );
+            }
+            let lraw_t = std::fs::read_link(&lraw).unwrap();
+            assert_eq!(
+                lraw_t.as_os_str().as_bytes(),
+                [0xffu8, 0xfeu8],
+                "r54-real: the lraw target = the raw bytes ff fe"
+            );
+            let lsur_t = std::fs::read_link(&lsur).unwrap();
+            assert_eq!(
+                lsur_t.as_os_str().as_bytes(),
+                [0xED, 0xA0, 0x80],
+                "r54-real: the lsur target rides its 3-byte WTF-8 form"
             );
         }
     }
