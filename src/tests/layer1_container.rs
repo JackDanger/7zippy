@@ -29,7 +29,7 @@ fn parses_copy_only_archive() {
     assert_eq!(archive.file_count(), 1, "expected 1 file");
     assert_eq!(
         archive.file_name(0),
-        Some("8z-fixture-input.txt"),
+        Some(b"8z-fixture-input.txt".as_slice()),
         "file name mismatch"
     );
 
@@ -60,7 +60,7 @@ fn parses_copy_only_64k_archive() {
     let archive = Archive::parse(&bytes).expect("copy_only_64k.7z must parse without error");
 
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("random_64k.bin"));
+    assert_eq!(archive.file_name(0), Some(b"random_64k.bin".as_slice()));
 
     let container = ContainerArchive::parse(&bytes).expect("container parse failed");
     let ms = container.header.main_streams.as_ref().unwrap();
@@ -83,15 +83,15 @@ fn parses_solid_multi_lzma2_archive() {
     let archive = Archive::parse(&bytes).expect("solid_multi_lzma2.7z must parse");
     assert_eq!(archive.file_count(), 5, "dir + empty file + 3 files");
 
-    let names: Vec<&str> = (0..5).map(|i| archive.file_name(i).unwrap()).collect();
+    let names: Vec<&[u8]> = (0..5).map(|i| archive.file_name(i).unwrap()).collect();
     assert_eq!(
         names,
         [
-            "solid-fixture",
-            "solid-fixture/empty.txt",
-            "solid-fixture/alpha.txt",
-            "solid-fixture/beta.bin",
-            "solid-fixture/gamma.bin",
+            b"solid-fixture".as_slice(),
+            b"solid-fixture/empty.txt".as_slice(),
+            b"solid-fixture/alpha.txt".as_slice(),
+            b"solid-fixture/beta.bin".as_slice(),
+            b"solid-fixture/gamma.bin".as_slice(),
         ]
     );
 

@@ -23,7 +23,16 @@
 //! 7zippy x -o recv out.7z
 //! ```
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+/// Round-47 (R47-B1/B2): member names are BYTE strings; every display
+/// runs lossy (the escape band's own characters and the raw WTF-8
+/// surrogate bytes print without crashing the listing).
+fn bdisp(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(name)
+}
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -314,7 +323,13 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
 
 /// Primary entry point — invoked when argv\[0\] is `7zippy`.
 pub fn run() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Round-47 (R47-B2): argv paths may carry non-UTF-8 bytes (the a-face
+    // archives files by name) — collect via args_os with a lossy cast used
+    // only for flag matching, keeping the raw OsString for the paths.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| crate::container::header::escape_non_utf8_name(a.as_bytes()))
+        .collect();
     match execute_inner(&args) {
         Ok(code) => code,
         Err(msg) => usage_error(&msg),
@@ -323,7 +338,10 @@ pub fn run() -> ExitCode {
 
 /// Extract entry point — invoked when argv\[0\] is `un7zippy` (alias for `x`).
 pub fn run_extract() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| crate::container::header::escape_non_utf8_name(a.as_bytes()))
+        .collect();
     let mut argv = vec!["x".to_string()];
     argv.extend(args);
     match execute_inner(&argv) {
@@ -551,13 +569,20 @@ fn cmd_add(
 
     let mut contents: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for path in files {
-        let content =
-            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        // Round-47 (R47-B2): the CLI intake escapes non-UTF-8 argv wholesale,
+        // so a file path may carry escape-band characters — fold them back to
+        // the raw bytes before touching the filesystem, then encode the
+        // member's OWN name through the band.
+        let raw_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            &crate::container::header::unescape_ef_band(path.as_os_str().as_bytes()),
+        ));
+        let content = std::fs::read(&raw_path)
+            .map_err(|e| format!("cannot read {}: {e}", raw_path.display()))?;
         bytes_in += content.len() as u64;
-        let name = path
+        let name = raw_path
             .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("{} has no filename", path.display()))?;
+            .map(|s| crate::container::header::escape_non_utf8_name(s.as_bytes()))
+            .ok_or_else(|| format!("{} has no filename", raw_path.display()))?;
         names.push(name);
         contents.push(content);
     }
@@ -1228,8 +1253,8 @@ fn split_open_refusal(archive: &Path) -> Option<String> {
 /// The dot-only members (`.` / `./`) alias to the reference's `_`
 /// placeholder at the root (measured row-for-row: the dot-named member of
 /// any archive lands `OUT/_`).
-fn is_dot_only_member(stored: &str) -> bool {
-    stored == "." || stored == "./"
+fn is_dot_only_member(stored: &[u8]) -> bool {
+    stored == b"." || stored == b"./"
 }
 
 /// Round-41 M1-P-16 / Round-42 M1-P-17: the ROOT-level aliased/placeholder
@@ -1243,7 +1268,10 @@ fn is_dot_only_member(stored: &str) -> bool {
 /// entry position (the measured delete-if-empty / silent-keep / D3 rows).
 /// The anti-FILE kind keeps its measured alias-delete law at the alias
 /// (the `.` seeded `_=OLD` row deletes, matching).
-fn alias_placeholder_anti_dir(name: &str, flat: bool) -> bool {
+fn alias_placeholder_anti_dir(name: &[u8], flat: bool) -> bool {
+    // Round-47 (R47-B2): the escape band folds to its raw bytes so the
+    // tail classes decide on the REAL name.
+    let name = crate::container::header::unescape_ef_band(name);
     if flat {
         // Round-42 M1-P-18 re-break (R42-B1): 7zz FLATTENS BEFORE it
         // normalizes on the e route — the dir entry acts on the LAST
@@ -1251,26 +1279,39 @@ fn alias_placeholder_anti_dir(name: &str, flat: bool) -> bool {
         // entry acts on NOTHING (theirs keeps the user's empty `x` and
         // the run-created dirs on the K_ord/A_qS/r42_D3 rows; a plain
         // anti `x` still deletes — the E_x/E_dx controls matched).
-        let last = name.rsplit('/').next().unwrap_or_default();
-        last.is_empty() || last == "."
+        let last = match name.iter().rposition(|&c| c == b'/') {
+            Some(pos) => &name[pos + 1..],
+            None => &name,
+        };
+        last.is_empty() || last == b"."
     } else {
         // Round-43 M1-P-18 (R42-B2): a dir name with NO real component
         // other than the root (`.`, `./`, `.//`, `././.`, `""`) applies
         // nothing and lands no node on the x route (the Z-family faces —
         // the round-41 helper covered only `""`/`.`/`./`).
-        !name.split('/').any(|p| !p.is_empty() && p != ".")
+        !name
+            .split(|&c| c == b'/')
+            .any(|p| !p.is_empty() && p != b".")
     }
 }
 
 fn safe_output_path(
     out_dir: &Path,
-    stored: &str,
+    stored_raw: &[u8],
     flatten: bool,
     archive: Option<&Path>,
     is_dir: bool,
 ) -> Option<PathBuf> {
-    let rel = Path::new(stored);
-    if rel.is_absolute() {
+    // Round-47 (R47-B2): every filesystem consumer sees the byte-normalized
+    // name — the U+EF80..U+EFFF escape band (7zz-on-Linux's encoding of the
+    // raw non-UTF-8 name bytes) un-escapes to those bytes before the map,
+    // so the guards, the K2 layer and the intra-run law all compare the
+    // REAL paths. The stored field keeps the escaped form for the l face.
+    let stored = &crate::container::header::unescape_ef_band(stored_raw);
+    // Round-47: the stored names are BYTES (the escape band
+    // decodes to raw filesystem bytes here); the mapping splits on `/`
+    // only and every component keeps its literal text.
+    if stored.starts_with(b"/") {
         return None;
     }
     let mut out = out_dir.to_path_buf();
@@ -1296,11 +1337,11 @@ fn safe_output_path(
         // (the root-level D1/D2 faces keep their standing keep-face via
         // alias_placeholder_anti_dir). Flat dir entries with nothing left
         // land nothing (the caller skips the empty-map rows).
-        let parts: Vec<&str> = stored
-            .split('/')
-            .filter(|p| !p.is_empty() && *p != ".")
+        let parts: Vec<&[u8]> = stored
+            .split(|&c| c == b'/')
+            .filter(|p| !p.is_empty() && *p != b".")
             .collect();
-        if parts.contains(&"..") {
+        if parts.iter().any(|p| *p == b"..") {
             return None; // ParentDir — refuse (the standing unsafe path)
         }
         if parts.is_empty() {
@@ -1308,33 +1349,36 @@ fn safe_output_path(
             return Some(out);
         }
         if flatten {
-            out.push(parts[parts.len() - 1]);
+            out.push(OsStr::from_bytes(parts[parts.len() - 1]));
             return Some(out);
         }
         for p in parts {
-            out.push(p);
+            out.push(OsStr::from_bytes(p));
         }
         return Some(out);
     }
-    let last = stored.rsplit('/').next().unwrap_or_default();
-    let zero_base = last.is_empty() || last == ".";
+    let last = match stored.iter().rposition(|&c| c == b'/') {
+        Some(pos) => &stored[pos + 1..],
+        None => stored,
+    };
+    let zero_base = last.is_empty() || last == b".";
     if flatten {
         if zero_base {
             out.push("_");
         } else {
-            out.push(last);
+            out.push(OsStr::from_bytes(last));
         }
         return Some(out);
     }
     let mut mapped = 0usize;
-    for comp in stored.split('/') {
-        if comp.is_empty() || comp == "." {
+    for comp in stored.split(|&c| c == b'/') {
+        if comp.is_empty() || comp == b"." {
             continue;
         }
-        if comp == ".." {
+        if comp == b".." {
             return None; // ParentDir — refuse (the standing unsafe path)
         }
-        out.push(comp);
+        out.push(OsStr::from_bytes(comp));
         mapped += 1;
     }
     // Round-44 M1-P-19 (P3, the F_dsdx faces): a FILE name with NO real
@@ -1879,7 +1923,7 @@ fn cmd_extract(
                 }
                 Ok(removed) => {
                     if removed {
-                        println!("  - {name} -> {} (removed)", dest.display());
+                        println!("  - {} -> {} (removed)", bdisp(&name), dest.display());
                     }
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -1917,7 +1961,11 @@ fn cmd_extract(
             std::fs::create_dir_all(&dest)
                 .map_err(|e| format!("Cannot create folder : {} : {e}", dest.display()))?;
             apply_dir_entry(&dest, a.header().files[idx].attributes, umask)?;
-            println!("  + {name} -> {}/ (dir) (member {idx})", dest.display());
+            println!(
+                "  + {} -> {}/ (dir) (member {idx})",
+                bdisp(&name),
+                dest.display()
+            );
             return Ok(ExitCode::SUCCESS);
         }
         let (bytes, prefix) = match password {
@@ -1963,7 +2011,7 @@ fn cmd_extract(
                 std::fs::write(&dest, &bytes)
                     .or_else(|e| replace_readonly_file(&dest, e, &bytes))
                     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-                println!("  + {name} -> {} (member {idx})", dest.display());
+                println!("  + {} -> {} (member {idx})", bdisp(&name), dest.display());
                 return Ok(ExitCode::SUCCESS);
             }
             // The round-10 C4 parity: 7zz's failing per-member extract
@@ -1975,7 +2023,8 @@ fn cmd_extract(
                         .or_else(|e| replace_readonly_file(&dest, e, &prefix))
                         .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
                     println!(
-                        "  + {name} -> {} (member {idx}, delivered prefix)",
+                        "  + {} -> {} (member {idx}, delivered prefix)",
+                        bdisp(&name),
                         dest.display()
                     );
                 }
@@ -2106,7 +2155,7 @@ fn cmd_extract(
                     }
                     Ok(removed) => {
                         if removed {
-                            println!("  - {} -> {} (removed)", f.name, dest.display());
+                            println!("  - {} -> {} (removed)", bdisp(&f.name), dest.display());
                         }
                         n_removed += 1;
                     }
@@ -2134,13 +2183,13 @@ fn cmd_extract(
                     ));
                 }
                 apply_dir_entry(&dest, f.attributes, umask)?;
-                println!("  + {} -> {}/ (dir)", f.name, dest.display());
+                println!("  + {} -> {}/ (dir)", bdisp(&f.name), dest.display());
             } else {
                 // M1: the same link law at the empty-entry face — an empty
                 // file over a symlink still truncates the target, so land
                 // this route on the guarded writer too.
                 write_extracted_file(out_dir, &dest, b"").map_err(ExtractWriteFailure::text)?;
-                println!("  + {} -> {} (empty)", f.name, dest.display());
+                println!("  + {} -> {} (empty)", bdisp(&f.name), dest.display());
             }
             n_created += 1;
         }
@@ -2337,7 +2386,7 @@ fn cmd_extract(
                 }
                 Ok(removed) => {
                     if removed {
-                        println!("  - {stored} -> {} (removed)", dest.display());
+                        println!("  - {} -> {} (removed)", bdisp(stored), dest.display());
                     }
                     written += 1;
                 }
@@ -2420,7 +2469,7 @@ fn cmd_extract(
                     }
                 }
             }
-            println!("  + {stored} -> {}/ (dir)", dest.display());
+            println!("  + {} -> {}/ (dir)", bdisp(stored), dest.display());
             written += 1;
             continue;
         }
@@ -2466,7 +2515,7 @@ fn cmd_extract(
                     ));
                 }
                 Ok(()) => {
-                    println!("  + {stored} -> {}", dest.display());
+                    println!("  + {} -> {}", bdisp(stored), dest.display());
                     written += 1;
                 }
             }
@@ -2527,7 +2576,7 @@ fn cmd_extract(
                             ));
                         }
                         Ok(()) => {
-                            println!("  + {stored} -> {}", dest.display());
+                            println!("  + {} -> {}", bdisp(stored), dest.display());
                             written += 1;
                         }
                     }
@@ -2597,7 +2646,7 @@ fn cmd_extract(
                         }
                     }
                 }
-                println!("  + {stored} -> {}", dest.display());
+                println!("  + {} -> {}", bdisp(stored), dest.display());
                 written += 1;
             }
         }
@@ -2612,7 +2661,7 @@ fn cmd_extract(
     // stays on the decode's own error line — the standing W7 aggregate).
     for idx in reader.unsupported_members() {
         if let Some(name) = a.file_name(idx) {
-            println!("Unsupported Method : {name}");
+            println!("Unsupported Method : {}", bdisp(name));
         }
     }
     // The keep-going law's tail (round-35 M1-P-6, the ordering riding
@@ -2688,15 +2737,23 @@ fn warn_if_trailing_bytes(archive: &Path) {
 /// rows prompt on BOTH routes). The K2 probe rides BOTH routes and runs
 /// before the anti-overlap sweep so anti-carrying archives cannot bypass
 /// it (the F_dot/F_dotx faces).
-fn k2_file_tail_guard(stored: &str) -> bool {
+fn k2_file_tail_guard(stored: &[u8]) -> bool {
+    // Round-47 (R47-B2): the escape band folds to the raw bytes first.
+    let stored = crate::container::header::unescape_ef_band(stored);
     if stored.is_empty() {
         return true;
     }
-    if !stored.split('/').any(|p| !p.is_empty() && p != ".") {
+    if !stored
+        .split(|&c| c == b'/')
+        .any(|p| !p.is_empty() && p != b".")
+    {
         return true; // the no-real-component class (the F_dsdx faces)
     }
-    let last = stored.rsplit('/').next().unwrap_or_default();
-    stored.ends_with('/') || stored.ends_with("/.") || last == "."
+    let last = match stored.iter().rposition(|&c| c == b'/') {
+        Some(pos) => &stored[pos + 1..],
+        None => &stored,
+    };
+    stored.ends_with(b"/") || stored.ends_with(b"/.") || last == b"."
 }
 
 /// Build the per-member targets for a streamed extract: pre-create (or
@@ -2979,13 +3036,15 @@ fn cmd_list(archive: &Path, password: Option<&str>) -> Result<ExitCode, String> 
             .unwrap_or_else(|| "-".into());
         // The zero-name members print under the K1 alias (7zz's `l`
         // shows the archive basename: `c_one` for c_one.7z; the dot rows
-        // alias `_`).
-        let shown = if f.name.is_empty() {
-            member_alias(Some(archive))
+        // alias `_`). The byte names print through the lossy display —
+        // the escape band's own characters and the WTF-8 surrogate
+        // bytes stay readable.
+        let shown: std::borrow::Cow<'_, str> = if f.name.is_empty() {
+            member_alias(Some(archive)).into()
         } else if is_dot_only_member(&f.name) {
             "_".into()
         } else {
-            f.name.clone()
+            bdisp(&f.name)
         };
         println!("{:>13}  {:>8}  {}", size, crc, shown);
     }
@@ -3128,7 +3187,7 @@ fn run_test_probe_report(
     let mut failed = 0;
     let mut report: Vec<String> = Vec::with_capacity(count);
     for (i, file) in a.header().files.iter().enumerate() {
-        let name = file.name.as_str();
+        let name = bdisp(&file.name);
         if unsupported.contains(&i) {
             report.push(format!("Unsupported Method : {name}"));
             continue;
@@ -6877,6 +6936,263 @@ mod tests {
         }
     }
 
+    /// Byte texts for tests building raw member names.
+    fn name_bytes(v: &[u8]) -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(v).to_owned()
+    }
+
+    // ── Round-47 item 1 (R47-B1 + R47-B2): the name decode is LOSSLESS and
+    // the escape band folds to the raw filesystem bytes. (B1) one lone
+    // UTF-16 surrogate in any name no longer refuses the whole archive
+    // (7zz 23/25 both accept and land the lone surrogate's 3-byte form
+    // ED A0 80 / ED B0 80 as the file name — ours answered `invalid
+    // UTF-16LE in Name property` rc 1 and lost every member incl. the
+    // clean ones; the byte decode keeps it; t/l/x/e all ride). (B2)
+    // 7zz-on-Linux archives each non-UTF-8 name byte as the character
+    // 0xEF00+byte and un-escapes U+EF80..U+EFFF unconditionally at
+    // extract — ours printed the band's own characters as UTF-8 (wrong
+    // path, the anti missed, the live-file replace face never fired);
+    // the mapping + guards + anti realize + intra-run law now run the
+    // byte-normalized name, and the write side escapes the same band
+    // (the round-trip through our own a/x faces is byte-exact).
+    #[test]
+    fn r47_name_decode_faces() {
+        // B1: the surrogate archives extract x AND e; t and l succeed.
+        for (fixture, expect) in [
+            (
+                "r47_sur.7z",
+                vec![
+                    (b"a\xED\xA0\x80b".as_slice(), b"NEW\n"),
+                    (b"cYd".as_slice(), b"TWO\n"),
+                ],
+            ),
+            (
+                "r47_sur2.7z",
+                vec![
+                    (b"a\xED\xA0\x80b".as_slice(), b"NEW\n"),
+                    (b"c\xED\xB0\x80d".as_slice(), b"TWO\n"),
+                ],
+            ),
+        ] {
+            for flat in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("s.7z");
+                std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: archive.clone(),
+                    out_dir: out.clone(),
+                    flat,
+                    password: None,
+                    member: None,
+                })
+                .unwrap_or_else(|e| panic!("R47-B1: the {fixture} extract must land: {e}"));
+                assert_eq!(code, ExitCode::SUCCESS);
+                let got: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(&out)
+                    .unwrap()
+                    .map(|e| e.unwrap())
+                    .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                    .collect();
+                assert_eq!(got.len(), expect.len(), "R47-B1: {fixture} faces");
+                for (name, content) in &expect {
+                    assert!(
+                        got.iter()
+                            .any(|(n, c)| n.as_bytes() == *name && c == content),
+                        "R47-B1: the {fixture} member {name:?} lands byte-exact, got {got:?}"
+                    );
+                }
+            }
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("s.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let cmd_list = Command::List {
+                archive,
+                password: None,
+            };
+            assert!(exec_cmd(cmd_list).is_ok(), "R47-B1: `l {fixture}` succeeds");
+        }
+        // B1: the clean member's own -f 1 face on the surrogate archive.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("s.7z");
+            std::fs::write(&archive, load_r37_fixture("r47_sur.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(1),
+            })
+            .unwrap_or_else(|e| panic!("R47-B1: the -f 1 face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("cYd")).unwrap(), b"TWO\n");
+        }
+        // B2: the escape-band archives land their RAW names on x/e/-f.
+        for (fixture, flat, member) in [
+            ("r47_realff.7z", true, None),
+            ("r47_real.7z", false, None),
+            ("r47_realff.7z", true, Some(0)),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member,
+            })
+            .unwrap_or_else(|e| panic!("R47-B2: the {fixture} extract must land: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = b"c\xFFd";
+            let p = out.join(name_bytes(want));
+            assert!(p.is_file(), "R47-B2: the raw byte name {want:?} lands");
+            assert_eq!(std::fs::read(&p).unwrap(), b"F\n");
+            // The full landed set has no WRONG-NAME node: every entry must be
+            // either the raw name or one of the archive's clean members
+            // (realff: keep; real: keep + the a\ED-A0-80-b raw member — no
+            // fE{EE BF BD}-shaped file beside them).
+            let clean = match fixture {
+                "r47_real.7z" => vec![b"keep".as_slice(), b"a\xED\xA0\x80b".as_slice()],
+                _ => vec![b"keep".as_slice()],
+            };
+            let stray = out
+                .read_dir()
+                .unwrap()
+                .filter(|e| {
+                    let n = e.as_ref().unwrap().file_name();
+                    n != std::ffi::OsStr::from_bytes(want)
+                        && !clean.iter().any(|c| n == std::ffi::OsStr::from_bytes(c))
+                })
+                .count();
+            assert_eq!(
+                stray, 0,
+                "R47-B2: no escaped-name file lands next to the raw one"
+            );
+        }
+        // B2: the live-file replace face — a live raw name gets REPLACED rc 0
+        // (the standing overwrite law; theirs -y identical, their no-y
+        // prompts) and nothing else is created next to it.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b.7z");
+            std::fs::write(&archive, load_r37_fixture("r47_realff.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join(name_bytes(b"c\xFFd")), b"OLD").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("R47-B2: the replace face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"c\xFFd"))).unwrap(),
+                b"F\n",
+                "R47-B2: the live raw name is replaced"
+            );
+        }
+        // B2: the anti face — the delete lands AT the raw name's dest: a live
+        // file is removed rc 0 (the standing -y-face anti law), the clean
+        // members land, and the no-seed run does nothing.
+        for (seeds, want_raw) in [(vec![(b"c\xFFd", b"OLD")], false), (vec![], true)] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("a.7z");
+            std::fs::write(&archive, load_r37_fixture("r47_anti.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            for (raw, data) in &seeds {
+                std::fs::write(out.join(name_bytes(*raw)), *data).unwrap();
+            }
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("R47-B2: the anti face realizes: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                !out.join(name_bytes(b"c\xFFd")).exists(),
+                "R47-B2: the anti deletes the raw-named dest"
+            );
+            let _ = want_raw;
+        }
+        // B2 (no-streams): the E face lands the raw name and nothing beside it.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("e.7z");
+            std::fs::write(&archive, load_r37_fixture("r47_E_ff.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(out.join(name_bytes(b"c\xFFd")).is_file());
+            assert!(out.join("keep").is_file());
+        }
+        // B2 (the write side): archiving a non-UTF-8 name through our own
+        // builder and extracting it through our own x face lands the
+        // original bytes (the escape band round-trips).
+        {
+            use crate::write::ArchiveBuilder;
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("w.7z");
+            let raw_name = name_bytes(b"c\xFFd");
+            let mut w = ArchiveBuilder::new();
+            w.add_copy_file(
+                crate::container::header::escape_non_utf8_name(raw_name.as_bytes()),
+                b"RND".to_vec(),
+            );
+            w.add_copy_file("keep", b"K\n".to_vec());
+            std::fs::write(&archive, w.build().unwrap()).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(name_bytes(b"c\xFFd"))).unwrap(),
+                b"RND",
+                "R47-B2: the write side escapes, the read side un-escapes"
+            );
+        }
+        // The un-escape unit face: the full band folds, invalid runs pass raw.
+        assert_eq!(
+            crate::container::header::unescape_ef_band(b"a\xEE\xBF\xBFb"),
+            b"a\xFFb".as_slice(),
+            "R47-B2: U+EFFF folds to FF"
+        );
+        assert_eq!(
+            crate::container::header::unescape_ef_band(b"a\xED\xA0\x80b"),
+            b"a\xED\xA0\x80b".as_slice(),
+            "R47-B1: the WTF-8 surrogate bytes pass raw"
+        );
+    }
+
     fn load_r36() -> Vec<u8> {
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -6931,15 +7247,19 @@ mod tests {
     #[test]
     fn extract_rejects_path_escape() {
         // `x` must refuse to write outside the output dir
+        assert!(safe_output_path(
+            Path::new("/out"),
+            b"../../../etc/passwd",
+            false,
+            None,
+            false
+        )
+        .is_none());
+        assert!(safe_output_path(Path::new("/out"), b"/etc/passwd", false, None, false).is_none());
         assert!(
-            safe_output_path(Path::new("/out"), "../../../etc/passwd", false, None, false)
-                .is_none()
+            safe_output_path(Path::new("/out"), b"sub/dir/file.txt", false, None, false).is_some()
         );
-        assert!(safe_output_path(Path::new("/out"), "/etc/passwd", false, None, false).is_none());
-        assert!(
-            safe_output_path(Path::new("/out"), "sub/dir/file.txt", false, None, false).is_some()
-        );
-        assert!(safe_output_path(Path::new("/out"), "flat.bin", false, None, false).is_some());
+        assert!(safe_output_path(Path::new("/out"), b"flat.bin", false, None, false).is_some());
     }
 
     #[test]

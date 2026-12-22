@@ -313,8 +313,8 @@ impl Archive {
     }
 
     /// Name of the file at `idx`, or `None` if `idx` is out of range.
-    pub fn file_name(&self, idx: usize) -> Option<&str> {
-        self.header.files.get(idx).map(|f| f.name.as_str())
+    pub fn file_name(&self, idx: usize) -> Option<&[u8]> {
+        self.header.files.get(idx).map(|f| f.name.as_slice())
     }
 
     /// Access the parsed container header directly.
@@ -1126,7 +1126,8 @@ impl<'a> ArchiveReader<'a> {
                 if offset == 0 && decoded.len() == end {
                     return Ok(vec![(
                         idx,
-                        self.archive.file_name(idx).unwrap_or("").to_string(),
+                        String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                            .into_owned(),
                         decoded,
                     )]);
                 }
@@ -1147,7 +1148,8 @@ impl<'a> ArchiveReader<'a> {
                 }
                 out.push((
                     idx,
-                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                        .into_owned(),
                     decoded[offset as usize..end].to_vec(),
                 ));
             }
@@ -1247,7 +1249,8 @@ impl<'a> ArchiveReader<'a> {
             match slot {
                 Some(pair) => out.push(pair),
                 None => out.push((
-                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                        .into_owned(),
                     Vec::new(),
                 )),
             }
@@ -1541,7 +1544,8 @@ impl<'a> ArchiveReader<'a> {
                 let end = offset.checked_add(size).map_or(usize::MAX, |v| v as usize);
                 if offset == 0 && decoded.len() == end {
                     slots[idx] = Some((
-                        self.archive.file_name(idx).unwrap_or("").to_string(),
+                        String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                            .into_owned(),
                         std::mem::take(folder_out.get_mut(pi).unwrap()),
                     ));
                     continue;
@@ -1562,7 +1566,8 @@ impl<'a> ArchiveReader<'a> {
                     )));
                 }
                 slots[idx] = Some((
-                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                        .into_owned(),
                     decoded[offset as usize..end].to_vec(),
                 ));
             }
@@ -1585,7 +1590,8 @@ impl<'a> ArchiveReader<'a> {
             match slot {
                 Some(pair) => out.push(pair),
                 None => out.push((
-                    self.archive.file_name(idx).unwrap_or("").to_string(),
+                    String::from_utf8_lossy(self.archive.file_name(idx).unwrap_or(b""))
+                        .into_owned(),
                     Vec::new(),
                 )),
             }
@@ -3847,7 +3853,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
         let archive = Archive::parse(&bytes).unwrap();
         assert_eq!(archive.file_count(), 1);
-        assert_eq!(archive.file_name(0), Some("8z-fixture-input.txt"));
+        assert_eq!(
+            archive.file_name(0),
+            Some(b"8z-fixture-input.txt".as_slice())
+        );
 
         let content = archive.reader().extract(0).unwrap();
         assert_eq!(content, b"Hello, 7z umbrella!");
@@ -3860,7 +3869,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
         let archive = Archive::parse(&bytes).unwrap();
         assert_eq!(archive.file_count(), 1);
-        assert_eq!(archive.file_name(0), Some("random_64k.bin"));
+        assert_eq!(archive.file_name(0), Some(b"random_64k.bin".as_slice()));
 
         let content = archive.reader().extract(0).unwrap();
         assert_eq!(content.len(), 65536);
@@ -4839,7 +4848,7 @@ mod tests {
         aes_bytes[32 + 40] ^= 0x55;
         let aes = Archive::from_vec(aes_bytes).unwrap();
         assert_eq!(
-            aes.header().files.iter().position(|f| f.name == "f0.bin"),
+            aes.header().files.iter().position(|f| f.name == b"f0.bin"),
             Some(1),
             "premise: 7zz orders the empty member first"
         );

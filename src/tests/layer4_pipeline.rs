@@ -25,7 +25,7 @@ fn round_trip_copy_64k() {
 
     let archive = Archive::parse(&archive_bytes).unwrap();
     assert_eq!(archive.file_count(), 1);
-    assert_eq!(archive.file_name(0), Some("payload.bin"));
+    assert_eq!(archive.file_name(0), Some(b"payload.bin".as_slice()));
 
     let extracted = archive.reader().extract(0).unwrap();
     assert_slices_eq!(extracted, input);

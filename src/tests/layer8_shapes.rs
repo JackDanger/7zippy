@@ -288,7 +288,7 @@ fn we_read_seven_zips_empty_directory_archive() {
     let bytes = std::fs::read(&archive_path).expect("read archive");
     let archive = Archive::parse(&bytes).expect("parse");
     let names: Vec<String> = (0..archive.file_count())
-        .map(|i| archive.file_name(i).unwrap().to_string())
+        .map(|i| String::from_utf8_lossy(archive.file_name(i).unwrap()).into_owned())
         .collect();
     assert!(
         names.contains(&"parent/empty_child".to_string()),
@@ -416,7 +416,7 @@ fn delivered_p5(offset: usize, xor: u8) -> Vec<u8> {
                 .header()
                 .files
                 .get(*i)
-                .map(|f| f.name.ends_with("p5.bin"))
+                .map(|f| f.name.ends_with(b"p5.bin"))
                 .unwrap_or(false)
         })
         .expect("the fixture carries src/p5.bin");
@@ -439,7 +439,7 @@ fn r13_lzma1_solid_baseline_unpacks_complete() {
                 .header()
                 .files
                 .get(*i)
-                .map(|f| f.name.ends_with("p5.bin"))
+                .map(|f| f.name.ends_with(b"p5.bin"))
                 .unwrap_or(false)
         })
         .expect("the fixture carries src/p5.bin");
