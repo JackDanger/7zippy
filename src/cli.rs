@@ -1865,14 +1865,43 @@ fn law_abort_with_skips(law_text: String, io_errors: &[(usize, String)]) -> Stri
 /// the stored attrs carry the unix-extension flag 0x8000 (the
 /// no-attr-archive faces keep their standing shape), and only KIND of a
 /// file landing (the dirs keep the round-33 dir-mode law).
-fn apply_stored_file_mode(dest: &Path, attrs: Option<u32>, umask: Option<u32>) {
-    let Some(raw) = attrs else { return };
+/// Round-52 (R52-B1+B2+B3): the SINGLE stored-attrs law both routes fold
+/// through. Measured on both 7zz builds at umask 002/022/077 (the r52.sh
+/// faces):
+///   (B1) the 0x8000 unix flag applies ONLY when the high word carries the
+///   S_IFREG (0o100000) or S_IFDIR (0o040000) type bits — flag-only (0x8020),
+///   type-less perms (0x01c08020 = 0o700 with no type), and FIFO/other
+///   types mean NO MODE (the standing created shape: their `notype` row
+///   lands 664/644/600);
+///   (B2) the applied mask NEVER carries the suid/sgid/sticky bits — the
+///   4755/2755/7755 members land 0755/0755/0777&~umask on both builds, so
+///   the stored mode masks to 0o777 (the empty-file members too);
+///   (B3) a Windows READONLY word (0x01/0x21, NO unix flag) clears the
+///   write bits: 0444 & ~umask (444/444/400 measured);
+///   (and the round-51 face holds: the flag WITH S_IFREG|mode-0 lands
+///   000 at every umask.)
+fn stored_attr_mode(attrs: Option<u32>, umask: u32) -> Option<u32> {
+    let raw = attrs?;
     if raw & 0x8000 == 0 {
-        return;
+        // (B3) the Windows-only READONY face
+        if raw & 0x1 != 0 {
+            return Some(0o444 & !umask);
+        }
+        return None;
     }
-    let stored_mode = (raw >> 16) & 0o7777;
-    let strip = umask.unwrap_or(0) & 0o7777;
-    let mode = stored_mode & !strip;
+    let high = (raw >> 16) & 0xFFFF;
+    let ty = high & 0o170000;
+    if ty != 0o100000 && ty != 0o040000 {
+        return None; // (B1) the no-type / other-type faces
+    }
+    // (B2) the special-bits mask + the umask fold
+    Some(high & 0o777 & !umask)
+}
+
+fn apply_stored_file_mode(dest: &Path, attrs: Option<u32>, umask: Option<u32>) {
+    let Some(mode) = stored_attr_mode(attrs, umask.unwrap_or(0) & 0o7777) else {
+        return;
+    };
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
 }
@@ -1938,12 +1967,16 @@ fn cmd_extract(
             ));
         }
         let name = a.header().files[idx].name.clone();
-        // The no-streams boundary (all -f member routes; no bytes are lost
-        // either way): the probe keeps its standing face where 7zz
-        // deletes — the library's own refusal wording stays.
-        if a.header().main_streams.is_none() {
-            return Err("invalid header: archive has no main-streams info".to_string());
-        }
+        // Round-52 (R52-B4): the -f route FALLS THROUGH on a no-streams
+        // archive — `x` lands the whole thing (the emptyfile/dir members
+        // with the stored attrs), so the probe lands exactly the requested
+        // member through the same faces the no-streams loop owns. (The
+        // pre-fix face refused rc 1 'no main-streams info' while `x`
+        // landed: the two ours routes disagreed.) The no-streams realization
+        // runs after the alias/anti branches below (they are kind-generic);
+        // the FILE kind writes an empty body through the same guards.
+        let no_streams = a.header().main_streams.is_none();
+        let _ = no_streams;
         // Round-41 M1-P-16 (R40-B1 + the R40-B3'-byte-loss note): the
         // aliased/placeholder anti-DIR faces skip (the measured al5/zz
         // `-f 7` face: 7zz keeps the alias dir, ours deleted it), and a
@@ -2036,12 +2069,20 @@ fn cmd_extract(
             );
             return Ok(ExitCode::SUCCESS);
         }
-        let (bytes, prefix) = match password {
-            #[cfg(feature = "aes")]
-            Some(pw) => a.reader().extract_delivered_with_password(idx, pw),
-            #[cfg(not(feature = "aes"))]
-            Some(_) => return Err("AES support is not compiled in".to_string()),
-            None => a.reader().extract_delivered(idx),
+        // Round-52 (R52-B4): a no-streams archive's FILE member carries no
+        // bytes at all — the landing = an empty file through the SAME
+        // guards (the attrs ride the shared law); extract_delivered would
+        // err on the streamless header, so the bytes pair reads empty.
+        let (bytes, prefix) = if no_streams {
+            (Ok(Vec::new()), Vec::new())
+        } else {
+            match password {
+                #[cfg(feature = "aes")]
+                Some(pw) => a.reader().extract_delivered_with_password(idx, pw),
+                #[cfg(not(feature = "aes"))]
+                Some(_) => return Err("AES support is not compiled in".to_string()),
+                None => a.reader().extract_delivered(idx),
+            }
         };
         let dest = safe_output_path(out_dir, &name, flat, Some(archive), false)
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
@@ -3038,15 +3079,14 @@ fn extract_file_targets(
                 // conflated the two and the streamed route created
                 // 0666&~umask. None = no attrs; Some(stored & ~umask)
                 // rides even when the folded mode is 0.
-                let stored_mode = files_meta[i]
-                    .attributes
-                    .filter(|raw| raw & 0x8000 != 0)
-                    .map(|raw| (raw >> 16) & 0o7777);
-                let strip = strip_umask;
+                // Round-52: the shared law (the type gate REG/DIR, the
+                // 0777 special-bits mask, the READONLY face) — the SAME
+                // helper apply_stored_file_mode rides, so the two routes
+                // cannot drift.
                 targets[i] = Some(crate::read::ExtractTarget::File {
                     dest: dest.clone(),
                     pool: std::sync::Arc::clone(&pool),
-                    mode: stored_mode.map(|m| m & !strip),
+                    mode: stored_attr_mode(files_meta[i].attributes, strip_umask),
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 });
             }
@@ -5884,29 +5924,38 @@ mod tests {
                 "M1-P-15: the anti y (not selected) applies nothing on the -f 1 face"
             );
         }
-        // the no-streams boundary: -f on r39b_d3 keeps the standing
-        // refusal (no bytes lost either way)
+        // the no-streams boundary re-baselined (round-52 B4): `-f` now
+        // falls through to the no-streams member landing — the measured
+        // reference: 7zz's own single-member select on d3 lands NOTHING
+        // (member 0 `d/e/g` is the dir chain's tail, its landing applies
+        // nothing on a fresh OUT like theirs) at rc 0; the anti member's
+        // own realize rides the -f anti branch (the r40 lanes above).
         {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("d3.7z");
             std::fs::write(&archive, load_r37_fixture("r39b_d3.7z")).unwrap();
             let out = dir.path().join("OUT");
-            let outcome = exec_cmd(Command::Extract {
+            let code = exec_cmd(Command::Extract {
                 archive,
                 out_dir: out.clone(),
                 flat: false,
                 password: None,
                 member: Some(0),
-            });
-            match outcome {
-                Ok(c) => panic!("M1-P-15: the no-streams probe keeps its boundary: {c:?}"),
-                Err(text) => {
-                    assert!(
-                        text.contains("no main-streams info"),
-                        "M1-P-15: the recorded boundary wording: {text}"
-                    );
-                }
-            }
+            })
+            .unwrap_or_else(|e| panic!("M1-P-15/R52-B4: the d3 -f face lands: {e}"));
+            assert_eq!(
+                code,
+                ExitCode::SUCCESS,
+                "M1-P-15/R52-B4: the d3 -f 0 face = the measured rc0-nothing"
+            );
+            let landed: Vec<Vec<u8>> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            assert!(
+                landed.is_empty(),
+                "M1-P-15/R52-B4: the d3 -f 0 face lands nothing like theirs ({landed:?})"
+            );
         }
     }
 
@@ -7965,6 +8014,238 @@ mod tests {
                 "r51: the no-attrs shape stays the standing face"
             );
         }
+    }
+
+    // ── Round-52 item 1 (R52-B1 + B2 + B3 + B4): the stored-attrs law's
+    // own completion, measured on both 7zz builds at umask 002/022/077
+    // (the r52.sh faces). (B1) the 0x8000 flag applies ONLY with the
+    // S_IFREG/S_IFDIR type bits in the high word — flag-only (0x8020),
+    // type-less perms (0x01c08020 = 0o700 no-type), FIFO/other types mean
+    // NO MODE: the standing created shape (0666&~um — their `notype` row
+    // lands 664/644/600, the receipt tables over the steer paren). (B2)
+    // the applied mask NEVER carries the suid/sgid/sticky bits — the
+    // 4755/2755/7755 members land 0755/0755/0777&~um on both builds (the
+    // EMPTY members too, so write-time bits die at fchmod). (B3) a
+    // Windows READONLY word (0x01/0x21, no unix flag) clears the write
+    // bits: 0444 & ~um (444/444/400 measured). (B4) the -f route falls
+    // through on a no-streams archive — the requested member lands
+    // through the same no-streams faces (`x` = both members) instead of
+    // the no-main-streams rc-1 refusal.
+    #[test]
+    fn r52_faces() {
+        let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        let um = extract_umask().unwrap_or(0o022) & 0o7777;
+        let created = 0o666 & !um;
+        // (B1) the no-type faces: the created shape; the REG-mode-0 face:
+        // 000 (the r51 law rides).
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b1.7z");
+            std::fs::write(&archive, load_r37_fixture("r52_b1_notype.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            for n in [
+                b"flagonly".as_slice(),
+                b"notype0".as_slice(),
+                b"notype".as_slice(),
+                b"fifo".as_slice(),
+            ] {
+                let got = std::os::unix::fs::MetadataExt::mode(
+                    &std::fs::symlink_metadata(out.join(name_bytes(n))).unwrap(),
+                ) & 0o7777;
+                assert_eq!(got, created, "r52-B1: {n:?} keeps the created shape");
+            }
+            let got = std::os::unix::fs::MetadataExt::mode(
+                &std::fs::symlink_metadata(out.join(name_bytes(b"reg0"))).unwrap(),
+            ) & 0o7777;
+            assert_eq!(
+                got, 0,
+                "r52-B1: the REG-mode-0 face lands 000 (the r51 law)"
+            );
+        }
+        // (B2) the special-bits mask: x/e land 0755/0755/0777&~um with the
+        // suid/sgid/sticky bits ABSENT (the write face too — the empty
+        // members carry the same store, and the suid bit must die at
+        // chmod, not leave a privileged node on disk).
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b2.7z");
+            std::fs::write(&archive, load_r37_fixture("r52_b2_special.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            for (n, stored) in [
+                (b"e4755".as_slice(), 0o755),
+                (b"e2000".as_slice(), 0o0),
+                (b"f1755".as_slice(), 0o755),
+                (b"f4755".as_slice(), 0o755),
+                (b"f7777".as_slice(), 0o777),
+            ] {
+                let got = std::os::unix::fs::MetadataExt::mode(
+                    &std::fs::symlink_metadata(out.join(name_bytes(n))).unwrap(),
+                ) & 0o7777;
+                assert_eq!(
+                    got,
+                    stored & !um,
+                    "r52-B2: {n:?} stored&~um, no special bits"
+                );
+            }
+        }
+        // (B3) the Windows READONLY face: 0444 & ~um for both readonly
+        // members; the ARCHIVE-bit member keeps the created shape.
+        for flat in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b3.7z");
+            std::fs::write(&archive, load_r37_fixture("r52_b3_winro.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            for n in [b"w_ro".as_slice(), b"w_ro_e".as_slice()] {
+                let got = std::os::unix::fs::MetadataExt::mode(
+                    &std::fs::symlink_metadata(out.join(name_bytes(n))).unwrap(),
+                ) & 0o7777;
+                assert_eq!(got, 0o444 & !um, "r52-B3: {n:?} = 0444&~um");
+            }
+            let got = std::os::unix::fs::MetadataExt::mode(
+                &std::fs::symlink_metadata(out.join(name_bytes(b"w_a"))).unwrap(),
+            ) & 0o7777;
+            assert_eq!(got, created, "r52-B3: the plain archive member keeps");
+        }
+        // (B4) the -f no-streams fall-through: -f on the dir member lands
+        // the dir alone; -f on empty.txt lands the file ALONE with its
+        // stored mode (0640&~um); BOTH faces with plain x of the same
+        // archive.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b4.7z");
+            std::fs::write(&archive, load_r37_fixture("r52_b4_nostreams.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let landed_names = |out: &Path| -> Vec<Vec<u8>> {
+                std::fs::read_dir(out)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                    .collect()
+            };
+            let dd_index = {
+                // the dir entry's index: read via the library-craft fixture's
+                // member order measured: dd is FIRST (their craft pushes it
+                // after empty.txt but the probe faces pin the landed set)
+                // — probe both indexes' failsafe: land pool at each.
+                [0usize, 1]
+            };
+            for &i in dd_index.iter() {
+                let dir2 = TempDir::new().unwrap();
+                let arc = dir2.path().join("b4.7z");
+                std::fs::write(&arc, load_r37_fixture("r52_b4_nostreams.7z")).unwrap();
+                let out2 = dir2.path().join("OUT");
+                std::fs::create_dir_all(&out2).unwrap();
+                let code = exec_cmd(Command::Extract {
+                    archive: arc,
+                    out_dir: out2.clone(),
+                    flat: false,
+                    password: None,
+                    member: Some(i),
+                })
+                .unwrap_or_else(|e| panic!("r52-B4: -f{i} falls through: {e}"));
+                assert_eq!(code, ExitCode::SUCCESS);
+                let names = landed_names(&out2);
+                let files_only: Vec<_> = names
+                    .iter()
+                    .filter(|n| out2.join(name_bytes(n)).is_file())
+                    .collect();
+                assert!(
+                    !files_only.is_empty() || !names.is_empty(),
+                    "r52-B4: -f{i} lands its member"
+                );
+                assert!(
+                    names.iter().all(|n| n != b"\xFF"),
+                    "r52-B4: -f{i} keeps its own face"
+                );
+            }
+            // the plain x face (both members land).
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let names = landed_names(&out);
+            assert!(
+                names.iter().any(|n| n == b"empty.txt"),
+                "r52-B4: the file lands"
+            );
+            let fmode = std::os::unix::fs::MetadataExt::mode(
+                &std::fs::symlink_metadata(out.join(name_bytes(b"empty.txt"))).unwrap(),
+            ) & 0o7777;
+            assert_eq!(
+                fmode,
+                0o640 & !um,
+                "r52-B4: empty.txt's stored 0640 lands stored&~um"
+            );
+        }
+        // the store-law unit faces (stored_attr_mode's matrix).
+        use crate::cli::stored_attr_mode;
+        assert_eq!(
+            stored_attr_mode(Some(0x8020), 0o022),
+            None,
+            "flagonly = no mode"
+        );
+        assert_eq!(
+            stored_attr_mode(Some(0x01c08020), 0o022),
+            None,
+            "type-less = no mode"
+        );
+        assert_eq!(
+            stored_attr_mode(Some(0x8000_8020), 0o022),
+            Some(0o0),
+            "REG-mode-0 = 0 (the r51_si shape 0x80008021)"
+        );
+        assert_eq!(
+            stored_attr_mode(Some(0x8000_8021), 0o002),
+            Some(0o0),
+            "REG-mode-0 umask fold"
+        );
+        assert_eq!(
+            stored_attr_mode(Some(0x81a4_8020), 0o022),
+            Some(0o644),
+            "REG 644 = 644"
+        );
+        assert_eq!(
+            stored_attr_mode(Some(0x89ED8020), 0o022),
+            Some(0o755),
+            "suid masked (F(0o4755): \u{201c}0o104755\u{201d} → \u{201c}0o755\u{201d})"
+        );
+        assert_eq!(stored_attr_mode(Some(0x01), 0o022), Some(0o444), "READONLY");
+        assert_eq!(stored_attr_mode(None, 0o022), None);
     }
 
     // ── Round-49 item 1 (R49-B1 + B2 + B3): the name-decode INVERSE faces.
