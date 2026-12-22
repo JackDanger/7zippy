@@ -79,7 +79,7 @@ fn decode_utf16_lossless_blocks(units: &[u16]) -> Vec<Vec<u8>> {
 
 /// The 3-byte encoding of a scalar in U+0800..=U+FFFF, tolerated for the
 /// surrogate range (the WTF-8 face; those scalars have no legitimate UTF-8).
-fn push_wtf8_codepoint(cp: u32, out: &mut Vec<u8>) {
+pub(crate) fn push_wtf8_codepoint(cp: u32, out: &mut Vec<u8>) {
     out.push(0xE0 | ((cp >> 12) as u8));
     out.push(0x80 | (((cp >> 6) & 0x3F) as u8));
     out.push(0x80 | ((cp & 0x3F) as u8));
