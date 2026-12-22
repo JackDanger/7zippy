@@ -7671,6 +7671,11 @@ mod tests {
     // byte and wrote the WRONG file's bytes for both members at rc 0).
     #[test]
     fn r49_name_faces() {
+        // The raw-byte FACES need a filesystem that can LAND the raw bytes;
+        // a refuser (macos APFS, EILSEQ 92) takes the cannot-land branches
+        // (the leak-law receipts ride there; the Linux-side strict asserts
+        // stay exactly as they were).
+        let can = r47_fs_can();
         // (B1) both lossy-collapsing crafts land both members on x and e —
         // LINUX-strict: the raw-byte names must land byte-exact. Round-49's
         // macos CI face: APFS refuses a raw stray byte with EILSEQ (os
@@ -7810,7 +7815,7 @@ mod tests {
         }
         // (B2) the raw-byte-named archive opens on l/t/x; -o lands into the
         // raw byte dir; a's output writes at the raw byte name.
-        {
+        if can {
             let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
             let dir = TempDir::new().unwrap();
             let arc = dir.path().join(name_bytes(b"p\xFF.7z"));
@@ -7826,7 +7831,7 @@ mod tests {
             })
             .is_ok());
         }
-        {
+        if can {
             // the ATTACHED form `-o<rawdir>` as ONE arg: the inline value's
             // bytes ride the original OsString's own tail (the lossy
             // remainder would bake U+FFFD; both 7zz builds create `o\xFF`
@@ -7860,7 +7865,7 @@ mod tests {
                 "r49-B2: the attached -o raw-byte dir holds the raw landings"
             );
         }
-        {
+        if can {
             // -o DIR\xFF: the raw byte land.
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("m.7z");
@@ -7886,7 +7891,7 @@ mod tests {
                 "r49-B2: the -o raw byte dir holds the landings"
             );
         }
-        {
+        if can {
             // a's output archive at the raw byte name — every fs touch
             // byte-exact.
             use crate::write::ArchiveBuilder;
@@ -7910,7 +7915,10 @@ mod tests {
         // per-byte escapes EFEE EFBF EFBF next to the plain EFFF). The
         // pre-fix folded both members onto one stored name and wrote the
         // FF file's bytes for both at rc 0.
-        {
+        // the cannot-land face keeps the band-ALONE archive face measured:
+        // rc 0 + the band file's own bytes (the alone-face rc 1 was the
+        // pre-fix shape; the pair face needs a landing fs).
+        if can {
             let dir = TempDir::new().unwrap();
             let in_dir = dir.path().join("in");
             std::fs::create_dir_all(&in_dir).unwrap();
