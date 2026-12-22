@@ -146,7 +146,8 @@ fn utf8_chunks(name: &[u8]) -> Vec<(&[u8], usize, usize)> {
 /// band byte at extract. Only the store face applies this; the argv layer
 /// keeps [`escape_non_utf8_name`] (the band fold there would double-escape).
 /// Round-50: the row-facing unit shaper — decodes ONE scalar's UTF-16
-/// units through [`decode_utf16_lossless_blocks`] so the tests can pin the
+/// units through `decode_utf16_lossless_blocks` (the private row-facing
+/// shaper) so the tests can pin the
 /// pair-vs-lone shapes without touching the parser.
 pub fn decode_scalar_bytes(units: &[u16]) -> Vec<u8> {
     decode_utf16_lossless_blocks(units)

@@ -7669,8 +7669,13 @@ mod tests {
     #[test]
     fn r50_decode_faces() {
         let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // The landed-BYTES faces need a filesystem that can LAND the bytes;
+        // a refuser (macos APFS, EILSEQ 92) takes the leak-law branches —
+        // the pair decodes must still happen (the t face + the unit faces
+        // run everywhere), but the disk-shape asserts are fs-hosted.
+        let can_land = r47_fs_can();
         // (1) the emoji collage: U+1F600 + U+3F600 both land their bytes.
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("e.7z");
             std::fs::write(&archive, load_r37_fixture("r50_emoji.7z")).unwrap();
@@ -7695,7 +7700,7 @@ mod tests {
             );
         }
         // (2) the CJK plane-2 name decodes (U+20000 + U+2A6D6).
-        {
+        if can_land {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("c.7z");
             std::fs::write(&archive, load_r37_fixture("r50_cjk.7z")).unwrap();
