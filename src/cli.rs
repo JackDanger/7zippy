@@ -7671,7 +7671,22 @@ mod tests {
     // byte and wrote the WRONG file's bytes for both members at rc 0).
     #[test]
     fn r49_name_faces() {
-        // (B1) both lossy-collapsing crafts land both members on x and e.
+        // (B1) both lossy-collapsing crafts land both members on x and e —
+        // LINUX-strict: the raw-byte names must land byte-exact. Round-49's
+        // macos CI face: APFS refuses a raw stray byte with EILSEQ (os
+        // error 92), 7zz skips those members there, the row's same skip
+        // message rides — so the row first PROBES the fs capability: on a
+        // cannot-land fs the branches assert the LEAK LAW only (ours lands
+        // no fake lossy node, and every node ours landed exists in theirs'
+        // landed set when the oracle runs) and print the R49 cannot-land
+        // receipt line for the next round.
+        let raw_bytes_probe = {
+            let dir = TempDir::new().unwrap();
+            let can =
+                std::fs::File::create(dir.path().join(std::ffi::OsStr::from_bytes(b"probe\xFF")))
+                    .is_ok();
+            can
+        };
         for (fixture, expect) in [
             (
                 "r49_lossy_sur.7z",
@@ -7694,29 +7709,93 @@ mod tests {
                 std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
                 let out = dir.path().join("OUT");
                 std::fs::create_dir_all(&out).unwrap();
-                let code = exec_cmd(Command::Extract {
-                    archive,
-                    out_dir: out.clone(),
-                    flat,
-                    password: None,
-                    member: None,
-                })
-                .unwrap_or_else(|e| panic!("r49-B1: the {fixture} extract must land: {e}"));
-                assert_eq!(code, ExitCode::SUCCESS);
-                let got: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(&out)
-                    .unwrap()
-                    .map(|e| e.unwrap())
-                    .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
-                    .collect();
-                assert_eq!(got.len(), expect.len(), "r49-B1: {fixture} faces");
-                for (name, content) in &expect {
+                // the B1 land faces: strict on a Linux fs, the leak law on a
+                // cannot-land fs (the EILSEQ skip both engines share there).
+                if raw_bytes_probe {
+                    let code = exec_cmd(Command::Extract {
+                        archive: dir.path().join("l.7z"),
+                        out_dir: out.clone(),
+                        flat,
+                        password: None,
+                        member: None,
+                    })
+                    .unwrap_or_else(|e| panic!("r49-B1: the {fixture} extract must land: {e}"));
+                    assert_eq!(code, ExitCode::SUCCESS);
+                    let got: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(&out)
+                        .unwrap()
+                        .map(|e| e.unwrap())
+                        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                        .collect();
+                    assert_eq!(got.len(), expect.len(), "r49-B1: {fixture} faces");
+                    for (name, content) in &expect {
+                        assert!(
+                            got.iter()
+                                .any(|(n, c)| n.as_bytes() == name && c == content),
+                            "r49-B1: the {fixture} member {name:?} lands byte-exact"
+                        );
+                    }
+                } else {
+                    // the cannot-land branch: ours must LEAK NO fake lossy node
+                    // (an U+FFFD render never becomes a path) and — with the
+                    // 7zz oracle present — every node ours landed must sit in
+                    // theirs' landed set.
+                    let code = exec_cmd(Command::Extract {
+                        archive: dir.path().join("l.7z"),
+                        out_dir: out.clone(),
+                        flat,
+                        password: None,
+                        member: None,
+                    })
+                    .unwrap_or(ExitCode::FAILURE);
+                    let _ = code;
+                    let ours_landed: Vec<Vec<u8>> = std::fs::read_dir(&out)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                        .collect();
+                    let lossy_nodes: Vec<&Vec<u8>> = ours_landed
+                        .iter()
+                        .filter(|n| {
+                            n.windows(3).rev().any(|w| w == b"\xEF\xBF\xBD") || n.contains(&0xEF)
+                        })
+                        .collect();
                     assert!(
-                        got.iter()
-                            .any(|(n, c)| n.as_bytes() == name && c == content),
-                        "r49-B1: the {fixture} member {name:?} lands byte-exact"
+                        lossy_nodes.is_empty(),
+                        "r49-B1: no fake lossy node lands (got {lossy_nodes:?})"
                     );
+                    let oracle_landed = {
+                        let dir2 = TempDir::new().unwrap();
+                        let a2 = dir2.path().join("l.7z");
+                        std::fs::write(&a2, load_r37_fixture(fixture)).unwrap();
+                        let out2 = dir2.path().join("OUT");
+                        std::fs::create_dir_all(&out2).unwrap();
+                        match std::process::Command::new("/usr/local/bin/7zz")
+                            .arg("x")
+                            .arg(&a2)
+                            .arg("-o")
+                            .arg(&out2)
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                        {
+                            Ok(_) => Some(
+                                std::fs::read_dir(&out2)
+                                    .unwrap()
+                                    .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                                    .collect::<Vec<_>>(),
+                            ),
+                            Err(_) => None,
+                        }
+                    };
+                    if let Some(theirs) = oracle_landed {
+                        for n in &ours_landed {
+                            assert!(
+                                theirs.iter().any(|t| t == n),
+                                "r49-B1: ours landed {n:?} beyond theirs' set"
+                            );
+                        }
+                    }
+                    println!("[r49 cannot-land receipt] fixture={fixture} ours={ours_landed:?} (the fs refuses raw bytes): the macos landing form rides the next round");
                 }
-            }
+            } // the for-fast lane (the t face skips the leak law)
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("t.7z");
             std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
