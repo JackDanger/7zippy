@@ -121,6 +121,39 @@ fn utf8_chunks(name: &[u8]) -> Vec<(&[u8], usize, usize)> {
 
 /// Round-47 (R47-B2, the encode inverse): each non-UTF-8 byte rides its
 /// escape-band character `0xEF00 + byte`; valid runs keep their characters.
+/// Round-49 (R49-B3): a VALID character inside the [EF80..EFFF] fold band
+/// re-escapes per byte, or it would collide at extraction with the raw
+/// band byte of the same value (measured: U+EFFF's file — bytes EE BF BF —
+/// stores as EFEE EFBF EFBF, exactly 7zz's own a-face layout; U+EF01
+/// below the band stays the character).
+/// Round-49 (R49-B3): the ARCHIVE-store form of a member name. On top of
+/// [`escape_non_utf8_name`] it re-escapes the fold band's own characters —
+/// their `a`-face stores U+EFFF's file (bytes EE BF BF) as EFEE EFBF EFBF,
+/// so the stored name is a byte bijection and never collides with the raw
+/// band byte at extract. Only the store face applies this; the argv layer
+/// keeps [`escape_non_utf8_name`] (the band fold there would double-escape).
+pub fn escape_name_for_archive(name: &[u8]) -> String {
+    let mut s = String::with_capacity(name.len());
+    for (chunk, bad_start, len) in utf8_chunks(name) {
+        for ch in std::str::from_utf8(chunk).expect("validated chunk").chars() {
+            if (0xEF80u32..=0xEFFF).contains(&(ch as u32)) {
+                let mut buf = [0u8; 4];
+                for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                    s.push(char::from_u32(0xEF00u32 + *byte as u32).expect("u+c fits"));
+                }
+            } else {
+                s.push(ch);
+            }
+        }
+        for &b in &name[bad_start..bad_start + len] {
+            s.push(char::from_u32(0xEF00u32 + b as u32).expect("u+c fits"));
+        }
+    }
+    s
+}
+
+/// The argv layer's byte-lossless text form (the r47/r48 rule: invalid
+/// bytes ride the band; valid chars keep running).
 pub fn escape_non_utf8_name(name: &[u8]) -> String {
     let mut s = String::with_capacity(name.len());
     for (chunk, bad_start, len) in utf8_chunks(name) {
