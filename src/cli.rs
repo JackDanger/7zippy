@@ -1930,7 +1930,12 @@ fn cmd_extract(
         let dest = safe_output_path(out_dir, &name, flat, Some(archive), false)
             .ok_or_else(|| format!("unsafe path in archive: {name:?}"))?;
 
-        if (name.is_empty() || is_dot_only_member(&name)) && dest.is_file() {
+        // Round-45 M1-P-20 (R44-B1): the probe face gates with the K2
+        // FILE-TAIL guard, not the old bare-dot predicate — `-f 9` on the
+        // `./.`-family crafts (r44_F_dsdx, F_xdotx, B_xdd, B_pqd) refuses
+        // the live `_` overwrite rc-1 byte-exact where #253 landed at rc 0
+        // (7zz rc 255 both builds). Clear paths keep the rc-0 landing.
+        if k2_file_tail_guard(&name) && dest.is_file() {
             return Err(format!(
                 "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
                 dest.display()
@@ -2029,6 +2034,33 @@ fn cmd_extract(
     if a.header().main_streams.is_none() {
         let mut n_created = 0usize;
         let mut n_removed = 0usize;
+        // Round-45 M1-P-20 (R44-B2): the no-streams route carries its own
+        // hoisted K2 FILE-TAIL probe (this loop short-circuits before
+        // extract_file_targets is ever called). The seeded tail cells
+        // (E_dsd/E_xsd/E_psqsd/E_xsdsd) refuse rc-1 byte-exact where #253
+        // truncated the live `_` at rc 0; the anti entries keep their
+        // entry-order faces (the probe fires before anything lands, the
+        // F_dotx shape both routes share).
+        for f in &a.header().files {
+            if f.is_dir || f.is_anti {
+                continue;
+            }
+            if k2_file_tail_guard(&f.name) {
+                let do_refuse = match safe_output_path(out_dir, &f.name, flat, Some(archive), false)
+                {
+                    Some(dest) => std::path::Path::new(&dest).is_file(),
+                    None => false,
+                };
+                if do_refuse {
+                    let mapped = safe_output_path(out_dir, &f.name, flat, Some(archive), false)
+                        .expect("mapped a moment ago");
+                    return Err(format!(
+                        "Cannot replace {} : a file already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                        mapped.display()
+                    ));
+                }
+            }
+        }
         for f in &a.header().files {
             let dest = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
                 .ok_or_else(|| format!("unsafe path in archive: {:?}", f.name))?;
@@ -2683,9 +2715,6 @@ fn extract_file_targets(
 ) -> SevenZippyResult<Option<Vec<Option<crate::read::ExtractTarget>>>> {
     use std::collections::HashSet;
     let files = &a.header().files;
-    let Some(_) = a.header().main_streams.as_ref() else {
-        return Ok(None); // no stream region: the caller's header-loop owns it
-    };
     // Round-44 M1-P-19 (the F_dsdx/F_xdotx/F_dot faces): the K2 FILE-TAIL
     // guard rides BOTH routes and runs BEFORE the anti-overlap sweep so
     // anti-carrying archives cannot bypass it (the F_dot/F_dotx measured
@@ -2694,6 +2723,12 @@ fn extract_file_targets(
     // alias/placeholder node, refuses when a live file sits there —
     // 7zz's no-`-y` replace prompt (rc 255) and `-y` replace mirrored
     // at the standing rc-1, the file byte-exact.
+    // Round-45 M1-P-20 (R44-B2): the probe sits ABOVE the no-streams
+    // early return — a no-streams archive (every member an empty file;
+    // the E_dsd/E_xsd/E_psqsd/E_xsdsd crafts) refuses the live `_`
+    // overwrite rc-1 byte-exact on every tail cell, x/e/±y, where #253
+    // truncated the file at rc 0 (7zz rc 255 both builds, the row
+    // r45_k2_route_wiring_faces).
     for f in files {
         if f.is_dir || f.is_anti {
             continue;
@@ -2713,6 +2748,9 @@ fn extract_file_targets(
             }
         }
     }
+    let Some(_) = a.header().main_streams.as_ref() else {
+        return Ok(None); // no stream region: the caller's header-loop owns it
+    };
     // Round-39 M1-P-12 (R38-B1) + Round-40 M1-P-14 (R39-B3): the
     // anti-overlap sweep runs FIRST, before any per-member work — an
     // archive where an anti overlaps ANY other member's mapped
@@ -6459,6 +6497,153 @@ mod tests {
                 }
             }
             assert_eq!(std::fs::read(out.join("_")).unwrap(), b"OLD");
+        }
+    }
+
+    // ── Round-45 M1-P-20 (R44-B1 + R44-B2): the K2 FILE-TAIL guard rides
+    // EVERY route. B1: the `-f IDX` face gates with k2_file_tail_guard
+    // (the old bare-dot predicate let `-f 9` on the `./.`-family crafts
+    // overwrite the live alias at rc 0 — the #253 regression the rebreak
+    // caught; member 9 is the tail name in the stock F-shape crafts).
+    // B2: a no-streams archive (every member an empty file) never reaches
+    // extract_file_targets — cmd_extract's no-streams loop short-circuits
+    // before it — so it carries its own hoisted probe now; #253 truncated
+    // the seeded `_` to 0 bytes at rc 0 on that route. Their measured face
+    // (7zz 23.01 + 25.01, no -y, the r45 fix3/fix4 grids): the replace
+    // prompt rc 255 with the file byte-exact; a clear path lands `_` at
+    // rc 0. Ours refuses at the standing rc-1 with OLD intact, nothing
+    // else lands; the `-f` and no-streams clear landings keep the
+    // measured rc-0 shape (the r44 P3 rows on the streamed route).
+    #[test]
+    fn r45_k2_route_wiring_faces() {
+        // B1: the `-f 9` seeded faces on both routes + the dot control.
+        for (fixture, seed, flat, lane) in [
+            ("r44_F_dsdx.7z", "_", true, "dsdx e"),
+            ("r44_F_dsdx.7z", "_", false, "dsdx x"),
+            ("r44_F_xdotx.7z", "_", true, "xdotx e"),
+            ("r44_F_xdotx.7z", "x/_", false, "xdotx x"),
+            ("r45_B_xdd.7z", "_", true, "B_xdd e"),
+            ("r45_B_xdd.7z", "x/_", false, "B_xdd x"),
+            ("r45_B_pqd.7z", "_", true, "B_pqd e"),
+            ("r45_B_pqd.7z", "p/q/_", false, "B_pqd x"),
+            ("r44_F_dot.7z", "_", false, "dot control x"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b1.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(out.join(seed).parent().unwrap()).unwrap();
+            std::fs::write(out.join(seed), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: Some(9),
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-20 (R44-B1): the {lane} `-f 9` face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot replace") && text.contains("a file already exists"),
+                        "M1-P-20 (R44-B1): the {lane} wording: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join(seed)).unwrap(),
+                b"OLD",
+                "M1-P-20 (R44-B1): the {lane} seed stays byte-exact"
+            );
+        }
+        // B1 clear: the `-f 9` landing on a clear path keeps rc 0 + `_`.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b1c.7z");
+            std::fs::write(&archive, load_r37_fixture("r44_F_dsdx.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(9),
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"A\n");
+        }
+        // B2: the no-streams seeded faces on both routes + the dot control.
+        for (fixture, seed, flat, lane) in [
+            ("r45_E_dsd.7z", "_", false, "E_dsd x"),
+            ("r45_E_dsd.7z", "_", true, "E_dsd e"),
+            ("r45_E_xsd.7z", "_", true, "E_xsd e"),
+            ("r45_E_xsd.7z", "x/_", false, "E_xsd x"),
+            ("r45_E_psqsd.7z", "_", true, "E_psqsd e"),
+            ("r45_E_psqsd.7z", "p/q/_", false, "E_psqsd x"),
+            ("r45_E_xsdsd.7z", "_", true, "E_xsdsd e"),
+            ("r45_E_xsdsd.7z", "x/_", false, "E_xsdsd x"),
+            ("r45_E_d.7z", "_", false, "E_d control x"),
+            ("r45_E_d.7z", "_", true, "E_d control e"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b2.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::create_dir_all(out.join(seed).parent().unwrap()).unwrap();
+            std::fs::write(out.join(seed), b"OLD").unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            });
+            match outcome {
+                Ok(c) => panic!("M1-P-20 (R44-B2): the {lane} face refuses: {c:?}"),
+                Err(text) => {
+                    assert!(
+                        text.contains("Cannot replace") && text.contains("a file already exists"),
+                        "M1-P-20 (R44-B2): the {lane} wording: {text}"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(out.join(seed)).unwrap(),
+                b"OLD",
+                "M1-P-20 (R44-B2): the {lane} seed stays byte-exact"
+            );
+            // nothing else landed: the refusal fires before any entry write
+            let walked: Vec<_> = std::fs::read_dir(&out).unwrap().collect();
+            assert_eq!(
+                walked.len(),
+                1,
+                "M1-P-20 (R44-B2): the {lane} lands nothing"
+            );
+        }
+        // B2 clear: the no-streams landing keeps the measured rc-0 shape.
+        for (flat, lane) in [(false, "x"), (true, "e")] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("b2c.7z");
+            std::fs::write(&archive, load_r37_fixture("r45_E_dsd.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join("_").is_file(),
+                "M1-P-20: the {lane} clear `_` lands"
+            );
         }
     }
 
