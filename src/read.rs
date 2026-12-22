@@ -1834,7 +1834,7 @@ pub(crate) enum ExtractTarget {
         /// existing node fchmods to it at the first open — 7zz's landing
         /// shape (their `-y` overwrite sets the stored mask too). 0 = no
         /// attrs recorded: the landing keeps the plain 0666&~umask shape.
-        mode: u32,
+        mode: Option<u32>,
         /// Guards [seek](std::io::Seek)+write on platforms without positional
         /// writes (concurrent blocks stop fighting over the cursor); unused
         /// on unix where pwrite positions every write itself.
@@ -1966,7 +1966,7 @@ impl FdPool {
     fn get_or_open(
         &self,
         dest: &std::path::Path,
-        mode: u32,
+        mode: Option<u32>,
     ) -> std::io::Result<std::sync::Arc<std::fs::File>> {
         // M1 (7zz's link law): an open through a user symlink or a
         // hardlink destroys the file the link points at (or shares an
@@ -2015,8 +2015,12 @@ impl FdPool {
                 use std::os::unix::fs::OpenOptionsExt;
                 let mut opts = std::fs::OpenOptions::new();
                 opts.write(true).create(true).truncate(false);
-                if mode != 0 {
-                    opts.mode(mode);
+                // Round-51: `Some(0)` = the stored zero-permission face —
+                // the open mode CAN legally be 0 (both 7zz builds land
+                // 000 at every umask on the r51b1_si craft); only the
+                // attrs-ABSENT `None` takes the default created shape.
+                if let Some(m) = mode {
+                    opts.mode(m);
                 }
                 opts.open(p)
             }
@@ -2055,12 +2059,13 @@ impl FdPool {
                 // unix attrs (folded with the umask) settle here, an
                 // EXISTING node included: 7zz's -y overwrite sets the
                 // stored mask row-for-row (the live-face measured set).
-                if mode != 0 {
+                if let Some(m) = mode {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
+                        // Some(0) fchmods the node to 000 exactly like both
+                        // 7zz builds land the stored zero-permission face.
+                        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(m));
                     }
                 }
             }
@@ -4381,7 +4386,7 @@ mod tests {
                     Some(ExtractTarget::File {
                         dest,
                         pool: std::sync::Arc::new(crate::read::FdPool::new()),
-                        mode: 0,
+                        mode: None,
                         lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                     })
                 })
@@ -4623,7 +4628,7 @@ mod tests {
                     Some(ExtractTarget::File {
                         dest,
                         pool: std::sync::Arc::new(crate::read::FdPool::new()),
-                        mode: 0,
+                        mode: None,
                         lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                     })
                 })
@@ -4689,7 +4694,7 @@ mod tests {
                 Some(ExtractTarget::File {
                     dest,
                     pool: std::sync::Arc::new(FdPool::new()),
-                    mode: 0,
+                    mode: None,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })
@@ -4739,7 +4744,7 @@ mod tests {
                 Some(ExtractTarget::File {
                     dest: tmp.path().join(format!("b{i}.bin")),
                     pool: std::sync::Arc::new(crate::read::FdPool::new()),
-                    mode: 0,
+                    mode: None,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })
@@ -4767,7 +4772,7 @@ mod tests {
                 Some(ExtractTarget::File {
                     dest: dest.clone(),
                     pool: std::sync::Arc::new(crate::read::FdPool::new()),
-                    mode: 0,
+                    mode: None,
                     lock: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             })
