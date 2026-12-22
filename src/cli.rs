@@ -23,7 +23,7 @@
 //! 7zippy x -o recv out.7z
 //! ```
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -1316,7 +1316,7 @@ fn safe_output_path(
         }
         return Some(out);
     }
-    let last = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    let last = stored.rsplit('/').next().unwrap_or_default();
     let zero_base = last.is_empty() || last == ".";
     if flatten {
         if zero_base {
@@ -1327,15 +1327,15 @@ fn safe_output_path(
         return Some(out);
     }
     let mut mapped = 0usize;
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(p) => {
-                out.push(p);
-                mapped += 1;
-            }
-            Component::CurDir => {}
-            _ => return None, // ParentDir / RootDir / Prefix — refuse
+    for comp in stored.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
         }
+        if comp == ".." {
+            return None; // ParentDir — refuse (the standing unsafe path)
+        }
+        out.push(comp);
+        mapped += 1;
     }
     // Round-44 M1-P-19 (P3, the F_dsdx faces): a FILE name with NO real
     // component (`././.`, `.//./`) maps to the `_` alias/placeholder node
@@ -6644,6 +6644,236 @@ mod tests {
                 out.join("_").is_file(),
                 "M1-P-20: the {lane} clear `_` lands"
             );
+        }
+    }
+
+    // ── Round-46 item 1 (R46-B1): 7zz treats `\` as an ORDINARY character
+    // in a member name — the file/anti tails split on `/` ONLY. The old
+    // `rsplit(['/','\\'])` inside safe_output_path aliased the literal
+    // names onto the `_` node / the stem base (`x\.` → `_`, `a\q` → `q`,
+    // `p/x\.` → `x\.` across ALL routes) and the x route built placeholder
+    // dirs — every row-for-row measured face on 7zz 23.01 + 25.01 (e/x/
+    // -f/±y, the r46 grid) LANDS THE LITERAL NAME and keeps the seeds:
+    // (e) real_bs keeps `_=OLD` + `report=MINE` while `notes\.`/`dir\report`
+    // land; (x) `x\.`, `p/x\.` land a FILE not a placeholder dir;
+    // (-f 0) refuses nothing and leaves the seeds; (antis, ±y) a backslash
+    // anti realizes at its LITERAL dest — absent = nothing (record r44
+    // anti-delete law shape at our standing -y mirror), a live literal
+    // `x\.` = the -y delete face rc 0 (theirs no-y prompts rc 255; our
+    // standing anti-landing convention = the -y face); (no-streams)
+    // E_xdot keeps `_=OLD` and lands the literal empty `x\.`; (a\b + b)
+    // the intra-run replace law no longer sees a collision — both land rc 0.
+    #[test]
+    fn r46_backslash_tail_faces() {
+        // (e) every seeded face keeps its seeds and lands literal names.
+        for (fixture, seeds, wanted) in [
+            (
+                "r46_real_bs.7z",
+                vec![("_", b"OLD\n".as_slice()), ("report", b"MINE\n".as_slice())],
+                vec![(r"notes\.", "NEW"), (r"dir\report", "NEW2")],
+            ),
+            (
+                "r46_bs_xdot.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![("x\\.", "A")],
+            ),
+            (
+                "r46_bs_aq.7z",
+                vec![("q", b"OLD\n".as_slice())],
+                vec![("a\\q", "A")],
+            ),
+            (
+                "r46_bs_xslash.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![("x\\", "A")],
+            ),
+            (
+                "r46_bs_dotbs.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![("\\.", "A")],
+            ),
+            (
+                "r46_bs_dotslashdot.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![(".\\.", "A")],
+            ),
+            (
+                "r46_bs_bare.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![("\\", "A")],
+            ),
+            (
+                "r46_bs_pxd.7z",
+                vec![("_", b"OLD\n".as_slice())],
+                vec![("x\\.", "A")],
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("e.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            for (name, bytes) in &seeds {
+                std::fs::write(out.join(name), bytes).unwrap();
+            }
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("M1-P-20/r46-B1: the {fixture} e face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            for (name, bytes) in &seeds {
+                assert_eq!(
+                    &std::fs::read(out.join(name)).unwrap()[..bytes.len()],
+                    &bytes[..],
+                    "r46-B1: the {fixture} seed {name} stays byte-exact"
+                );
+            }
+            for (name, lead) in &wanted {
+                let p = out.join(name);
+                assert!(
+                    p.is_file(),
+                    "r46-B1: the {fixture} literal `{lead}` lands as a file"
+                );
+                assert!(
+                    std::fs::read(&p).unwrap().starts_with(lead.as_bytes()),
+                    "r46-B1: the {fixture} literal `{lead}` carries its bytes"
+                );
+            }
+        }
+        // (e) the anti faces: a backslash-name anti realizes at its
+        // literal dest — absent = nothing (the standing -y-face law);
+        // a live literal node = deleted rc 0 (their -y face; the no-y
+        // mirror is their replace prompt, the r38 anti convention).
+        for (fixture, untouched, wiped) in [
+            ("r46_anti_xdot.7z", vec!["_", "report"], vec!["x\\."]),
+            ("r46_anti_aq.7z", vec!["_", "q"], vec!["a\\q"]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("a.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            for n in &untouched {
+                std::fs::write(out.join(n), b"OLD\n").unwrap();
+            }
+            for n in &wiped {
+                std::fs::write(out.join(n), b"LIT\n").unwrap();
+            }
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r46-B1: the {fixture} anti face realizes: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            for n in &untouched {
+                assert_eq!(
+                    std::fs::read(out.join(n)).unwrap(),
+                    b"OLD\n",
+                    "r46-B1: the {fixture} live `{n}` stays byte-exact"
+                );
+            }
+            for n in &wiped {
+                assert!(
+                    !out.join(n).exists(),
+                    "r46-B1: the {fixture} literal `{n}` rides the anti delete (-y face)"
+                );
+            }
+        }
+        // (x) the literal names are FILES, not placeholder dirs.
+        for (fixture, over) in [
+            ("r46_bs_xdot.7z", "x\\."),
+            ("r46_bs_pxd.7z", "p/x\\."),
+            ("r46_real_bs.7z", r"notes\."),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("x.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD\n").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r46-B1: the {fixture} x face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            let p = out.join(over);
+            assert!(
+                p.is_file() && !p.is_dir(),
+                "r46-B1: the {fixture} lands the literal FILE {over}"
+            );
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"OLD\n");
+        }
+        // (-f 0) the probe face lands the literal name and keeps the seed.
+        for (fixture, seed, landed) in [
+            ("r46_bs_xdot.7z", "_", "x\\."),
+            ("r46_bs_aq.7z", "q", "a\\q"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("f.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join(seed), b"OLD\n").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: Some(0),
+            })
+            .unwrap_or_else(|e| panic!("r46-B1: the {fixture} -f 0 face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join(landed)).unwrap(), b"A\n");
+            assert_eq!(std::fs::read(out.join(seed)).unwrap(), b"OLD\n");
+        }
+        // (no-streams) the E face keeps `_=OLD` and lands the literal.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("e.7z");
+            std::fs::write(&archive, load_r37_fixture("r46_E_xdot.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("_"), b"OLD\n").unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(std::fs::read(out.join("_")).unwrap(), b"OLD\n");
+            assert!(out.join("x\\.").is_file());
+        }
+        // (a\b + b) the intra-run replace law no longer collides — both land.
+        for flat in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("d.7z");
+            std::fs::write(&archive, load_r37_fixture("r46_bs_aq_dup.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r46-B1: the a\\b+b intra-run face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(out.join("a\\b").is_file() && out.join("b").is_file());
         }
     }
 
