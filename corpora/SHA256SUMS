@@ -41,3 +41,9 @@ b75e7048e306846d6964a80d58fd15caf9cb650242d91867fa37084b58d95f65  fixtures/archi
 b23302145c68db1c9b91e78769c3887be688a9ac9caf9c2c6344da7bb6dfadb9  fixtures/archives/r48_b3.7z
 1a15136d74cb72e7b833215adb67d25368dfc49eaa12fdd500f3a9a5267d1123  fixtures/archives/r48_modes.7z
 0a9aa98c8b4a3b36bdb632dcbda62456e279a50fb6b243dc40e00686bb256585  fixtures/archives/r48_zero.7z
+
+# Round-49 name-inverse fixtures (r49_name_faces; /tmp/rb48/fx + /tmp/rb49):
+09b972df0c306b32b76958453bc917057f01ae0313e4cc8fe04a67db0c61d07b  fixtures/archives/r49_lossy_sur.7z
+239b4b39bac434616b39fc48fa8c091bc091f701eca89c215c7ce25d046ab800  fixtures/archives/r49_lossy_ff_fe.7z
+89ad61305e17f8c7100188e1fc485ff451f4c3685c93a78ec317b6c9d9271d56  fixtures/archives/r49_pair.7z
+954b7d96584480ef26a3f97cfa13597a1992b8e98f9a660c7b9361119ddeaa45  fixtures/archives/r49_p_ff.7z

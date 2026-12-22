@@ -1646,7 +1646,7 @@ fn seven_zip_reads_our_cli_chain_spec_archive() {
             arc.to_str().unwrap(),
             src.to_str().unwrap(),
         ]
-        .map(String::from)
+        .map(std::ffi::OsString::from)
         .as_slice(),
     )
     .expect("cmd_add chain run");
@@ -1663,7 +1663,7 @@ fn seven_zip_reads_our_cli_chain_spec_archive() {
 fn chain_spec_half_pair_is_a_cli_error() {
     let err = crate::cli::execute_inner(
         ["a", "-m0=arm", "out.7z", "file.bin"]
-            .map(String::from)
+            .map(std::ffi::OsString::from)
             .as_slice(),
     )
     .unwrap_err();
@@ -1674,7 +1674,7 @@ fn chain_spec_half_pair_is_a_cli_error() {
 
     let err = crate::cli::execute_inner(
         ["a", "-m1=lzma2", "out.7z", "file.bin"]
-            .map(String::from)
+            .map(std::ffi::OsString::from)
             .as_slice(),
     )
     .unwrap_err();

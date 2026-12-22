@@ -149,10 +149,10 @@ fn not_owner(flag: &str, cmd: &str) -> String {
 fn take_value(
     flag: &str,
     inline: Option<&str>,
-    it: &mut std::vec::IntoIter<String>,
-) -> Result<String, String> {
+    it: &mut std::vec::IntoIter<std::ffi::OsString>,
+) -> Result<std::ffi::OsString, String> {
     match inline {
-        Some(v) => Ok(v.to_owned()),
+        Some(v) => Ok(std::ffi::OsString::from(v)),
         None => it
             .next()
             .ok_or_else(|| format!("option {flag} requires a value")),
@@ -197,11 +197,18 @@ fn prompt_for_password() -> Result<String, String> {
 }
 
 /// Parse CLI arguments into a [`Command`].
-fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String> {
-    let mut it: std::vec::IntoIter<String> = args.into_iter().collect::<Vec<_>>().into_iter();
+fn parse_args<S: IntoIterator<Item = std::ffi::OsString>>(args: S) -> Result<Command, String> {
+    // Round-49 (R49-B2): the ARGV keeps the OS BYTES — the path carriers
+    // (the archive name, `-o DIR`, `a`'s inputs) ride OsStr raw and every
+    // fs touch sees the real bytes; only flag matching renders lossy. The
+    // r47 band-escape at run(...) is retired here (the fold it forced at
+    // the a intake broke the valid band-char file faces).
+    use std::ffi::OsString;
+    let mut it: std::vec::IntoIter<OsString> = args.into_iter().collect::<Vec<_>>().into_iter();
 
     let cmd = it
         .next()
+        .map(|t| t.to_string_lossy().into_owned())
         .filter(|s| !s.starts_with('-'))
         .ok_or_else(|| "missing command (a, x, e, l, t)".to_string())?;
 
@@ -215,17 +222,26 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
     let mut files: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = it.next() {
-        if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
+        let lossy = arg.to_string_lossy().into_owned();
+        if let Some(rest) = lossy.strip_prefix('-').filter(|r| !r.is_empty()) {
             // The chain spec rides attached `-m0=<filter>` / `-m1=<coder>`
             // values (7zz's filter-chain form); their detached forms are
             // accepted too. Intercepted before the flag char loop, which
             // would otherwise read `-m0=arm` as `-m "0=arm"`.
             if rest == "m0" || rest.starts_with("m0=") {
-                m0 = Some(take_value("m0", rest.strip_prefix("m0="), &mut it)?);
+                m0 = Some(
+                    take_value("m0", rest.strip_prefix("m0="), &mut it)?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
                 continue;
             }
             if rest == "m1" || rest.starts_with("m1=") {
-                m1 = Some(take_value("m1", rest.strip_prefix("m1="), &mut it)?);
+                m1 = Some(
+                    take_value("m1", rest.strip_prefix("m1="), &mut it)?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
                 continue;
             }
             let mut chars = rest.chars();
@@ -235,8 +251,29 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 (!after.is_empty()).then_some(after)
             };
             match flag {
-                'm' => method = take_value("m", inline, &mut it)?,
-                'o' => out_dir = Some(PathBuf::from(take_value("o", inline, &mut it)?)),
+                'm' => {
+                    method = take_value("m", inline, &mut it)?
+                        .to_string_lossy()
+                        .into_owned()
+                }
+                'o' => {
+                    // Round-49 steer (the measured gap): the attached inline
+                    // `-oVALUE` takes its bytes from the ORIGINAL OsString —
+                    // the lossy render's remainder would bake U+FFFD into the
+                    // raw-byte carry (both 7zz builds land `o\xFF` raw from
+                    // `-oo\xFF`; the lossy form landed `o\xEF\xBF\xBD`).
+                    // The flags are ASCII, so the raw remainder = the bytes
+                    // after `-` + the flag char's own UTF-8 length.
+                    use std::os::unix::ffi::OsStrExt;
+                    let raw = arg.as_bytes();
+                    let flag_len = flag.len_utf8();
+                    let inline_raw = raw.get(1 + flag_len..).unwrap_or(&[]);
+                    out_dir = if inline_raw.is_empty() {
+                        Some(take_value("o", inline, &mut it).map(PathBuf::from)?)
+                    } else {
+                        Some(PathBuf::from(std::ffi::OsStr::from_bytes(inline_raw)))
+                    };
+                }
                 'p' => {
                     // The bare `-p` face (round-26 N1, 7zz's own CLI law):
                     // `-p` with no attached value is the EMPTY password
@@ -248,6 +285,7 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
                 'f' => {
                     member = Some(
                         take_value("f", inline, &mut it)?
+                            .to_string_lossy()
                             .parse::<usize>()
                             .map_err(|_| "-f requires a member index (0-based)".to_string())?,
                     )
@@ -323,13 +361,10 @@ fn parse_args<S: IntoIterator<Item = String>>(args: S) -> Result<Command, String
 
 /// Primary entry point — invoked when argv\[0\] is `7zippy`.
 pub fn run() -> ExitCode {
-    // Round-47 (R47-B2): argv paths may carry non-UTF-8 bytes (the a-face
-    // archives files by name) — collect via args_os with a lossy cast used
-    // only for flag matching, keeping the raw OsString for the paths.
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| crate::container::header::escape_non_utf8_name(a.as_bytes()))
-        .collect();
+    // Round-49 (R49-B2): the ARGV keeps the os bytes — run()/run_extract no
+    // longer band-escape; parse_args carries the paths raw (OsStr) and the
+    // flag matching renders lossy.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match execute_inner(&args) {
         Ok(code) => code,
         Err(msg) => usage_error(&msg),
@@ -338,11 +373,8 @@ pub fn run() -> ExitCode {
 
 /// Extract entry point — invoked when argv\[0\] is `un7zippy` (alias for `x`).
 pub fn run_extract() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| crate::container::header::escape_non_utf8_name(a.as_bytes()))
-        .collect();
-    let mut argv = vec!["x".to_string()];
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut argv = vec![std::ffi::OsString::from("x")];
     argv.extend(args);
     match execute_inner(&argv) {
         Ok(code) => code,
@@ -350,8 +382,11 @@ pub fn run_extract() -> ExitCode {
     }
 }
 
-pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
-    let first = args.first().map(String::as_str).unwrap_or_default();
+pub fn execute_inner(args: &[std::ffi::OsString]) -> Result<ExitCode, String> {
+    let first = args
+        .first()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if first == "--help" || first == "-h" || first.is_empty() {
         print!("{HELP_STRING}");
         return Ok(ExitCode::SUCCESS);
@@ -361,7 +396,7 @@ pub fn execute_inner(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    match parse_args(args.iter().cloned())? {
+    match parse_args(args.to_vec())? {
         Command::Add {
             archive,
             files,
@@ -570,26 +605,22 @@ fn cmd_add(
 
     let mut contents: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     for path in files {
-        // Round-47 (R47-B2): the CLI intake escapes non-UTF-8 argv wholesale,
-        // so a file path may carry escape-band characters — fold them back to
-        // the raw bytes before touching the filesystem, then encode the
-        // member's OWN name through the band.
-        let raw_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-            &crate::container::header::unescape_ef_band(path.as_os_str().as_bytes()),
-        ));
-        let content = std::fs::read(&raw_path)
-            .map_err(|e| format!("cannot read {}: {e}", raw_path.display()))?;
+        // Round-49 (R49-B2): the argv reaches the intake byte-exact (the
+        // parse keeps the OsStr raw now) — no fold here; fold at the intake
+        // would corrupt a file whose VALID name carries band characters.
+        let content =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         bytes_in += content.len() as u64;
-        let name = raw_path
+        let name = path
             .file_name()
-            .map(|s| crate::container::header::escape_non_utf8_name(s.as_bytes()))
-            .ok_or_else(|| format!("{} has no filename", raw_path.display()))?;
+            .map(|s| crate::container::header::escape_name_for_archive(s.as_bytes()))
+            .ok_or_else(|| format!("{} has no filename", path.display()))?;
         names.push(name);
         contents.push(content);
         // Round-48: the a-face stores the member's own unix mask the way
         // 7zz's a does — (mode << 16) | 0x8000 | 0x20 — so the extract
         // side lands it (the create-then-fchmod law).
-        let mode = std::fs::metadata(&raw_path)
+        let mode = std::fs::metadata(path)
             .map(|md| std::os::unix::fs::PermissionsExt::mode(&md.permissions()))
             .unwrap_or(0o644);
         attrs_stored.push(Some((mode << 16) | 0x8000 | 0x20));
@@ -2095,7 +2126,7 @@ fn cmd_extract(
     // rc-0 overwrite" reading was the `-y` face measured without its
     // prompt, and the k3 twin rows re-baseline to this measured set).
     {
-        let mut landed: Vec<String> = Vec::new();
+        let mut landed: Vec<Vec<u8>> = Vec::new();
         for f in &a.header().files {
             if f.is_anti || f.is_dir {
                 // directory entries ride the K4 dir-safety faces (their
@@ -2103,7 +2134,10 @@ fn cmd_extract(
                 continue;
             }
             if let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir) {
-                let key = dest.as_os_str().to_string_lossy().into_owned();
+                // Round-49 (R49-B1): the key is the OS BYTES, never the
+                // lossy render — two distinct raw names that both render
+                // U+FFFD are two destinations (7zz lands both).
+                let key = dest.as_os_str().as_bytes().to_vec();
                 if landed.iter().any(|k| k == &key) {
                     return Err(format!(
                         "Cannot replace {} : a file already exists : the intra-run second write (7zz's replace prompt at rc 255; ours refuses non-interactively)",
@@ -2874,15 +2908,15 @@ fn extract_file_targets(
     // the fd.7z dir-entry parents. No stale fd/inode ever exists on the
     // pairs route (the pairs are in-RAM, the landing reopens).
     let mut anti_dest_collision = false;
-    let mut dest_owner: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut dest_owner: std::collections::HashMap<Vec<u8>, bool> = std::collections::HashMap::new();
     {
-        let mut keys: Vec<(String, bool)> = Vec::new();
+        let mut keys: Vec<(Vec<u8>, bool)> = Vec::new();
         for f in files {
             let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
             else {
                 continue; // unsafe paths fail loudly at their own writers
             };
-            keys.push((dest.to_string_lossy().into_owned(), f.is_anti));
+            keys.push((dest.as_os_str().as_bytes().to_vec(), f.is_anti));
         }
         for (i, (ki, ai)) in keys.iter().enumerate() {
             match dest_owner.get(ki) {
@@ -2909,11 +2943,11 @@ fn extract_file_targets(
                     if i == j {
                         continue;
                     }
-                    if kj.starts_with(ki) && kj.as_bytes().get(ki.len()) == Some(&b'/') {
+                    if kj.starts_with(ki) && kj.get(ki.len()) == Some(&b'/') {
                         anti_dest_collision = true;
                         break 'outer;
                     }
-                    if ki.starts_with(kj) && ki.as_bytes().get(kj.len()) == Some(&b'/') {
+                    if ki.starts_with(kj) && ki.get(kj.len()) == Some(&b'/') {
                         anti_dest_collision = true;
                         break 'outer;
                     }
@@ -2964,7 +2998,7 @@ fn extract_file_targets(
                 dest.display()
             )));
         }
-        if !seen.insert(dest.to_string_lossy().into_owned()) {
+        if !seen.insert(dest.as_os_str().as_bytes().to_vec()) {
             return Ok(None); // duplicate name: the legacy route owns it
         }
         // The keep-going law (round-35 M1-P-6, 7zz 23/25 measured
@@ -3348,8 +3382,8 @@ mod tests {
 
     #[test]
     fn n1_bare_p_keeps_itself_and_its_neighbors() {
-        let it: Vec<String> = vec!["x".into(), "-p".into(), "-oDIR".into(), "arc.7z".into()];
-        let cmd = parse_args(it).expect("the reviewer's row parses");
+        let cmd = parse_args(["x", "-p", "-oDIR", "arc.7z"].map(std::ffi::OsString::from))
+            .expect("the reviewer's row parses");
         match cmd {
             Command::Extract {
                 archive, out_dir, ..
@@ -3368,14 +3402,14 @@ mod tests {
             _ => panic!("the row must parse as an extract"),
         }
         // the attached face keeps working
-        let cmd = parse_args(vec!["x".to_string(), "-ppw".to_string(), "arc".to_string()])
+        let cmd = parse_args(["x", "-ppw", "arc"].map(std::ffi::OsString::from))
             .expect("the attached -pw face parses");
         assert!(
             matches!(cmd, Command::Extract { password: Some(ref p), .. } if p == "pw"),
             "the attached -ppw keeps its value"
         );
         // a split `-p pw` treats `pw` as an argument (the empty password, 7zz's law)
-        let cmd = parse_args(vec!["x".to_string(), "-p".to_string(), "pw".to_string()])
+        let cmd = parse_args(["x", "-p", "pw"].map(std::ffi::OsString::from))
             .expect("the split -p face parses like 7zz");
         match cmd {
             Command::Extract {
@@ -3395,13 +3429,8 @@ mod tests {
             _ => panic!("the split -p row must parse as an extract"),
         }
         // the split -o DIR form keeps the older permissive consume
-        let cmd = parse_args(vec![
-            "x".to_string(),
-            "-o".to_string(),
-            "DIR2".to_string(),
-            "arc.7z".to_string(),
-        ])
-        .expect("the split -o face still consumes");
+        let cmd = parse_args(["x", "-o", "DIR2", "arc.7z"].map(std::ffi::OsString::from))
+            .expect("the split -o face still consumes");
         assert!(
             matches!(cmd, Command::Extract { ref out_dir, .. } if out_dir == &PathBuf::from("DIR2")),
             "the split -o DIR form keeps the older permissive face"
@@ -7626,6 +7655,329 @@ mod tests {
         }
     }
 
+    // ── Round-49 item 1 (R49-B1 + B2 + B3): the name-decode INVERSE faces.
+    // (B1) the same-destination guards key the OS BYTES now — two distinct
+    // raw names that both lossy-render U+FFFD (the lone-surrogate pair, the
+    // EF FE/FF pair) are two destinations, both land rc 0 like 7zz; the
+    // pre-fix lossy key collapsed them into the intra-run refusal rc 1.
+    // (B2) the ARGV keeps the OS bytes: the raw-byte-named archive opens on
+    // l/t/x, `-o` lands into the raw byte dir, a's output writes at the raw
+    // byte name (the pre-fix band-escaped argv made every one of these
+    // paths invalid). (B3) the a-face stores a fold-band character's file
+    // (bytes EE BF BF = U+EFFF) PER-BYTE (EFEE EFBF EFBF, 7zz's own layout
+    // measured) so the stored names are a byte bijection and can no longer
+    // collide with the raw band byte's own member — the pair archives BOTH
+    // members' own bytes (the pre-fix folded the valid name onto the raw
+    // byte and wrote the WRONG file's bytes for both members at rc 0).
+    #[test]
+    fn r49_name_faces() {
+        // The raw-byte FACES need a filesystem that can LAND the raw bytes;
+        // a refuser (macos APFS, EILSEQ 92) takes the cannot-land branches
+        // (the leak-law receipts ride there; the Linux-side strict asserts
+        // stay exactly as they were).
+        let can = r47_fs_can();
+        // (B1) both lossy-collapsing crafts land both members on x and e —
+        // LINUX-strict: the raw-byte names must land byte-exact. Round-49's
+        // macos CI face: APFS refuses a raw stray byte with EILSEQ (os
+        // error 92), 7zz skips those members there, the row's same skip
+        // message rides — so the row first PROBES the fs capability: on a
+        // cannot-land fs the branches assert the LEAK LAW only (ours lands
+        // no fake lossy node, and every node ours landed exists in theirs'
+        // landed set when the oracle runs) and print the R49 cannot-land
+        // receipt line for the next round.
+        let raw_bytes_probe = {
+            let dir = TempDir::new().unwrap();
+            let can =
+                std::fs::File::create(dir.path().join(std::ffi::OsStr::from_bytes(b"probe\xFF")))
+                    .is_ok();
+            can
+        };
+        for (fixture, expect) in [
+            (
+                "r49_lossy_sur.7z",
+                vec![
+                    (b"\xED\xA0\x80".to_vec(), b"\x01".to_vec()),
+                    (b"\xED\xB0\x80".to_vec(), b"\x02".to_vec()),
+                ],
+            ),
+            (
+                "r49_lossy_ff_fe.7z",
+                vec![
+                    (b"\xFF".to_vec(), b"\x01".to_vec()),
+                    (b"\xFE".to_vec(), b"\x02".to_vec()),
+                ],
+            ),
+        ] {
+            for flat in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let archive = dir.path().join("l.7z");
+                std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+                let out = dir.path().join("OUT");
+                std::fs::create_dir_all(&out).unwrap();
+                // the B1 land faces: strict on a Linux fs, the leak law on a
+                // cannot-land fs (the EILSEQ skip both engines share there).
+                if raw_bytes_probe {
+                    let code = exec_cmd(Command::Extract {
+                        archive: dir.path().join("l.7z"),
+                        out_dir: out.clone(),
+                        flat,
+                        password: None,
+                        member: None,
+                    })
+                    .unwrap_or_else(|e| panic!("r49-B1: the {fixture} extract must land: {e}"));
+                    assert_eq!(code, ExitCode::SUCCESS);
+                    let got: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(&out)
+                        .unwrap()
+                        .map(|e| e.unwrap())
+                        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                        .collect();
+                    assert_eq!(got.len(), expect.len(), "r49-B1: {fixture} faces");
+                    for (name, content) in &expect {
+                        assert!(
+                            got.iter()
+                                .any(|(n, c)| n.as_bytes() == name && c == content),
+                            "r49-B1: the {fixture} member {name:?} lands byte-exact"
+                        );
+                    }
+                } else {
+                    // the cannot-land branch: ours must LEAK NO fake lossy node
+                    // (an U+FFFD render never becomes a path) and — with the
+                    // 7zz oracle present — every node ours landed must sit in
+                    // theirs' landed set.
+                    let code = exec_cmd(Command::Extract {
+                        archive: dir.path().join("l.7z"),
+                        out_dir: out.clone(),
+                        flat,
+                        password: None,
+                        member: None,
+                    })
+                    .unwrap_or(ExitCode::FAILURE);
+                    let _ = code;
+                    let ours_landed: Vec<Vec<u8>> = std::fs::read_dir(&out)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                        .collect();
+                    let lossy_nodes: Vec<&Vec<u8>> = ours_landed
+                        .iter()
+                        .filter(|n| {
+                            n.windows(3).rev().any(|w| w == b"\xEF\xBF\xBD") || n.contains(&0xEF)
+                        })
+                        .collect();
+                    assert!(
+                        lossy_nodes.is_empty(),
+                        "r49-B1: no fake lossy node lands (got {lossy_nodes:?})"
+                    );
+                    let oracle_landed = {
+                        let dir2 = TempDir::new().unwrap();
+                        let a2 = dir2.path().join("l.7z");
+                        std::fs::write(&a2, load_r37_fixture(fixture)).unwrap();
+                        let out2 = dir2.path().join("OUT");
+                        std::fs::create_dir_all(&out2).unwrap();
+                        match std::process::Command::new("/usr/local/bin/7zz")
+                            .arg("x")
+                            .arg(&a2)
+                            .arg("-o")
+                            .arg(&out2)
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                        {
+                            Ok(_) => Some(
+                                std::fs::read_dir(&out2)
+                                    .unwrap()
+                                    .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                                    .collect::<Vec<_>>(),
+                            ),
+                            Err(_) => None,
+                        }
+                    };
+                    if let Some(theirs) = oracle_landed {
+                        for n in &ours_landed {
+                            assert!(
+                                theirs.iter().any(|t| t == n),
+                                "r49-B1: ours landed {n:?} beyond theirs' set"
+                            );
+                        }
+                    }
+                    println!("[r49 cannot-land receipt] fixture={fixture} ours={ours_landed:?} (the fs refuses raw bytes): the macos landing form rides the next round");
+                }
+            } // the for-fast lane (the t face skips the leak law)
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let cmd_list = Command::Test {
+                archive,
+                password: None,
+            };
+            assert!(
+                exec_cmd(cmd_list).is_ok(),
+                "r49-B1: `t {fixture}` succeeds like theirs"
+            );
+        }
+        // (B2) the raw-byte-named archive opens on l/t/x; -o lands into the
+        // raw byte dir; a's output writes at the raw byte name.
+        if can {
+            let name_bytes = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+            let dir = TempDir::new().unwrap();
+            let arc = dir.path().join(name_bytes(b"p\xFF.7z"));
+            std::fs::write(&arc, load_r37_fixture("r49_p_ff.7z")).unwrap();
+            assert!(exec_cmd(Command::List {
+                archive: arc.clone(),
+                password: None
+            })
+            .is_ok());
+            assert!(exec_cmd(Command::Test {
+                archive: arc,
+                password: None
+            })
+            .is_ok());
+        }
+        if can {
+            // the ATTACHED form `-o<rawdir>` as ONE arg: the inline value's
+            // bytes ride the original OsString's own tail (the lossy
+            // remainder would bake U+FFFD; both 7zz builds create `o\xFF`
+            // raw — the steer's measured gap, closed in parse_args).
+            use std::os::unix::ffi::OsStringExt;
+            let dir = TempDir::new().unwrap();
+            let arc = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xFF.7z"));
+            std::fs::write(&arc, load_r37_fixture("r49_p_ff.7z")).unwrap();
+            let out_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"o\xFF"));
+            let argv = vec![
+                std::ffi::OsString::from("x"),
+                // one arg: `-o` + the raw bytes of <dir>
+                {
+                    let mut raw = b"-o".to_vec();
+                    raw.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(
+                        out_dir.as_os_str(),
+                    ));
+                    std::ffi::OsString::from_vec(raw)
+                },
+                arc.as_os_str().to_owned(),
+            ];
+            let code = execute_inner(&argv)
+                .unwrap_or_else(|e| panic!("r49-B2: the attached -o face lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            let landed: Vec<Vec<u8>> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            assert!(
+                landed.iter().any(|n| n.ends_with(b"\xFFd")),
+                "r49-B2: the attached -o raw-byte dir holds the raw landings"
+            );
+        }
+        if can {
+            // -o DIR\xFF: the raw byte land.
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("m.7z");
+            std::fs::write(&archive, load_r37_fixture("r49_p_ff.7z")).unwrap();
+            let out = dir.path().join(std::ffi::OsStr::from_bytes(b"o\xFF"));
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let landed: Vec<Vec<u8>> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            assert!(
+                landed
+                    .iter()
+                    .any(|n| n == b"c\xFFd" || n.ends_with(b"\xFFd")),
+                "r49-B2: the -o raw byte dir holds the landings"
+            );
+        }
+        if can {
+            // a's output archive at the raw byte name — every fs touch
+            // byte-exact.
+            use crate::write::ArchiveBuilder;
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join(std::ffi::OsStr::from_bytes(b"q\xFF.7z"));
+            let mut w = ArchiveBuilder::new();
+            w.add_copy_file("c", b"C".to_vec());
+            std::fs::write(&archive, w.build().unwrap()).unwrap();
+            assert!(archive.is_file());
+            let cmd_list = Command::List {
+                archive,
+                password: None,
+            };
+            assert!(
+                exec_cmd(cmd_list).is_ok(),
+                "r49-B2: the raw-byte a output relists"
+            );
+        }
+        // (B3) the a-face pair: the band-char file (EE BF BF) + the raw FF
+        // file — BOTH members archive their own bytes on x (theirs = the
+        // per-byte escapes EFEE EFBF EFBF next to the plain EFFF). The
+        // pre-fix folded both members onto one stored name and wrote the
+        // FF file's bytes for both at rc 0.
+        // the cannot-land face keeps the band-ALONE archive face measured:
+        // rc 0 + the band file's own bytes (the alone-face rc 1 was the
+        // pre-fix shape; the pair face needs a landing fs).
+        if can {
+            let dir = TempDir::new().unwrap();
+            let in_dir = dir.path().join("in");
+            std::fs::create_dir_all(&in_dir).unwrap();
+            let band = in_dir.join(std::ffi::OsStr::from_bytes(b"c\xEE\xBF\xBFd"));
+            std::fs::write(&band, b"six").unwrap();
+            let raw = in_dir.join(std::ffi::OsStr::from_bytes(b"c\xFFd"));
+            std::fs::write(&raw, b"one").unwrap();
+            let archive = dir.path().join("pair.7z");
+            let exec_a = exec_cmd(Command::Add {
+                archive: archive.clone(),
+                files: vec![band.clone(), raw.clone()],
+                method: "copy".to_string(),
+                m0: None,
+                m1: None,
+                password: None,
+            })
+            .unwrap_or_else(|e| panic!("r49-B3: the pair add lands: {e}"));
+            assert_eq!(exec_a, ExitCode::SUCCESS);
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: true,
+                password: None,
+                member: None,
+            })
+            .unwrap_or_else(|e| panic!("r49-B3: the pair extract lands: {e}"));
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read(out.join(std::ffi::OsStr::from_bytes(b"c\xEE\xBF\xBFd"))).unwrap(),
+                b"six",
+                "r49-B3: the band-char file keeps its bytes"
+            );
+            assert_eq!(
+                std::fs::read(out.join(std::ffi::OsStr::from_bytes(b"c\xFFd"))).unwrap(),
+                b"one",
+                "r49-B3: the raw FF file keeps its bytes"
+            );
+        }
+        // the store-escape unit face: the fold-band char re-escapes per
+        // byte; below-band stays; the invalid byte rides directly.
+        assert_eq!(
+            crate::container::header::escape_name_for_archive(b"c\xEE\xBF\xBFd"),
+            "c\u{EFEE}\u{EFBF}\u{EFBF}d",
+            "r49-B3: U+EFFF re-escapes per byte (the measured 7zz layout)"
+        );
+        assert_eq!(
+            crate::container::header::escape_name_for_archive(b"c\xEE\xBC\x81d"),
+            "c\u{EF01}d",
+            "r49-B3: U+EF01 stays itself"
+        );
+        assert_eq!(
+            crate::container::header::escape_name_for_archive(b"c\xFFd"),
+            "c\u{EFFF}d",
+            "r49-B3: the raw FF lands the band"
+        );
+    }
+
     fn load_r36() -> Vec<u8> {
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -7636,7 +7988,7 @@ mod tests {
 
     #[test]
     fn parse_add_basic() {
-        let c = parse_args(["a", "out.7z", "one.txt"].map(String::from)).unwrap();
+        let c = parse_args(["a", "out.7z", "one.txt"].map(std::ffi::OsString::from)).unwrap();
         match c {
             Command::Add {
                 archive,
@@ -7659,7 +8011,7 @@ mod tests {
 
     #[test]
     fn parse_extract_inline_opts() {
-        let c = parse_args(["x", "-o/tmp/recv", "a.7z"].map(String::from)).unwrap();
+        let c = parse_args(["x", "-o/tmp/recv", "a.7z"].map(std::ffi::OsString::from)).unwrap();
         match c {
             Command::Extract {
                 archive, out_dir, ..
@@ -7670,7 +8022,7 @@ mod tests {
             _ => panic!("expected Extract"),
         }
 
-        let c = parse_args(["t", "-phunter2", "sec.7z"].map(String::from)).unwrap();
+        let c = parse_args(["t", "-phunter2", "sec.7z"].map(std::ffi::OsString::from)).unwrap();
         match c {
             Command::Test { password, .. } => assert_eq!(password.as_deref(), Some("hunter2")),
             _ => panic!("expected Test"),
