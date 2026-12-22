@@ -48,6 +48,17 @@ b23302145c68db1c9b91e78769c3887be688a9ac9caf9c2c6344da7bb6dfadb9  fixtures/archi
 89ad61305e17f8c7100188e1fc485ff451f4c3685c93a78ec317b6c9d9271d56  fixtures/archives/r49_pair.7z
 954b7d96584480ef26a3f97cfa13597a1992b8e98f9a660c7b9361119ddeaa45  fixtures/archives/r49_p_ff.7z
 
+# Round-53 link/type fixtures (r53_faces; the sonnet's own crafts + their
+# real `7zz a -snl` archive):
+1e61534dc9015667843dae497e00bed4382ebd0cbedcbb2d800aadd5108849c4  fixtures/archives/r53_c1_ftype.7z
+0bbf264d43d782bf2a248b2d45607b57d862186cd26be3c0f608449d224d4a32  fixtures/archives/r53_c2_dtype.7z
+309a213b210d8f949eef0a8f5fbd5734e3cc9fabe5b003dd00a6b5324a570d88  fixtures/archives/r53_c5_nest.7z
+6a6b96fe9d8967835e465f77cf267d4bea71adf3737a0119b5a0f1e93896cf2d  fixtures/archives/r53_l1_links.7z
+027a83a334e3d305e20b1bac6d891c02091943ad3249ec3e03e0263b1aaf51b9  fixtures/archives/r53_l2_through.7z
+e0b1765391890e6917d180c1359b8ec4607dbabe7d6bdf5cc252d0774fa8c8ba  fixtures/archives/r53_l3_reparse.7z
+2d2e236b61cd406fd6ded5159e68252fc9c26df61eb68b2d8719d3cc8f8f365b  fixtures/archives/r53_l4_wsym.7z
+ca904bffd8e7fb9c0b170cdb03dc3c8d940bfe84fe46513c9f4c3d38cb66534c  fixtures/archives/r53_snl.7z
+
 # Round-50 astral-name fixtures (r50_decode_faces; the sonnet's own a-face
 # crafts recommitted):
 11c05f4aa4ba20170debd861aa8c35b9f4efae9ecb7062dd8145cfa5f51f007e  fixtures/archives/r50_emoji.7z
