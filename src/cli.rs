@@ -9877,7 +9877,19 @@ mod tests {
         }
         // (B1) the cap face: 1361 band chars (4083 stored bytes, under the
         // 4096-cutoff), every one stored.
-        {
+        // The cap face lands a 4083-byte TARGET link: a filesystem whose
+        // symlink-target cap sits below that (macos APFS, ENAMETOOLONG 63)
+        // cannot create it — the capability probe gates the cap face (the
+        // small-band faces above run everywhere).
+        let cap_ok = {
+            let d = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(
+                std::path::Path::new(&"t".repeat(1400)),
+                d.path().join("probe"),
+            )
+            .is_ok()
+        };
+        if cap_ok {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("t.7z");
             std::fs::write(&archive, load_r37_fixture("r58_b1_wsl_band_cap.7z")).unwrap();
