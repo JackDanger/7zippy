@@ -54,13 +54,15 @@ the trailing link hits the replace face; ours matched both).
 fmt/clippy `-D warnings` green; battery `cargo test --workspace`
 410/0/2 (lib 409 + 1 doc-test; +1 = the new `r56_faces` row); m1 diff-0 vs the
 round-50 golden; cap diff-0; dmx 375/375 OK. The oo differential vs the
-merged-main `eb0bfb0` baseline: OO_COUNT.
+merged-main `eb0bfb0` baseline: 5946 faces, 74 movers, every mover in a
+named class (the B1..B4 reparse/cutoff faces, the B5 slot-order t-chains
+and the junction landing faces w_junc/g3).
 
 ## This close's receipt — the fix lane tip (premerge)
 
-`zfleet probe --rows all` at the fix56 lane tip: 9/9 rows `counts=[0]`
-with `a4_compound [23, 3, 3, 1760]` (trio
-`zfleet-DL-<sha>-<ts>`, digest `<dg>`).
+`zfleet probe --rows all` at the fix56 lane tip `d937614`: 9/9 rows
+`counts=[0]` with `a4_compound [23, 3, 3, 1760]` (trio
+`zfleet-DL-d937614-1797985209`, digest `96ff120ef87060db`).
 
 ## NOT COUNTED (the standing splits, banked with the re-break receipt)
 
