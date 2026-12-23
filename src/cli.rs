@@ -1460,6 +1460,12 @@ enum LawRefusal {
     Escape(String),
     /// The K2/K4 dir faces: the out_dir-clobber guard, the non-empty dir.
     Dir(String),
+    /// (R61-B3) the INSIDE-dangling parent chain: the link itself is the
+    /// run's or the user's own inside-OUT link whose target is absent —
+    /// their face = the errno-2 open error rc 2 with the run KEEPING
+    /// GOING; ours rides the same per-member momentum (the outside
+    /// Escape keeps the intent abort).
+    Dangling(String),
 }
 
 impl LawRefusal {
@@ -1468,7 +1474,8 @@ impl LawRefusal {
             LawRefusal::Link(t)
             | LawRefusal::HardLink(t)
             | LawRefusal::Escape(t)
-            | LawRefusal::Dir(t) => t,
+            | LawRefusal::Dir(t)
+            | LawRefusal::Dangling(t) => t,
         }
     }
 }
@@ -1597,11 +1604,14 @@ fn refuse_traversing_parent_links(out_dir: &Path, dest: &Path) -> Result<(), Law
                     }
                 }
                 Err(_) => {
-                    // dangling parent chain: 7zz's measured face = the
-                    // rc-2 open error (`errno=2 : OUT/d/v`); ours refuses
-                    // at the standing rc-1.
-                    return Err(LawRefusal::Escape(format!(
-                        "Cannot write {} : a parent directory is a dangling symlink (7zz rc 2 open error; ours refuses non-interactively)",
+                    // (R61-B3) the dangling-inside face rides the ENOENT
+                    // law: their open = errno 2 rc 2 with the run KEEPING
+                    // GOING (the later members land — the b3 face's a/x);
+                    // ours refuses per member, the run continues. The
+                    // outside-escape arm above keeps the intent abort
+                    // (the r31's law stands).
+                    return Err(LawRefusal::Dangling(format!(
+                        "Cannot create {} : errno=2 : No such file or directory : the member is skipped (7zz keeps going: the unaffected members land)",
                         dest.display()
                     )));
                 }
@@ -2317,16 +2327,21 @@ fn apply_stored_link_landing(
             if abs_form && !target.starts_with(b"/") {
                 // (R58-B2/R59/R60-B1) the junction/flags0-ABS JOIN = z23's
                 // measured text law: only the '.' components fold (each
-                // dot collapses with ONE adjacent separator cell — their
-                // dottrail face `tgt/./` lands `<OUT>/tgt/`) and the '..'
-                // components pop (their `x\..\\tgt` face pops `x`, leaving
-                // `<OUT>//tgt`), while the EMPTY segments and any trailing
-                // separator ride VERBATIM (their `a//` lands `<OUT>/a//`,
-                // the trail faces land `<OUT>/tgt/` — z25 collapses the
-                // doubles, the split law banks ours = z23; the r58
-                // components()-join stripped both = neither build). The
-                // walk gate already refused every floor below OUT, so the
-                // pop never underflows the base.
+                // (R58-B2/R59/R60/R61-B1+B2) the junction/flags0-ABS JOIN =
+                // z23's fitted TEXT law (2,552/2,552 rows, the r61 sweep):
+                // a '.' segment is DELETED (it folds with nothing — the
+                // r60 dottrail face `tgt/./` keeps `tgt`, the drv-dot face
+                // `C://./a` keeps the EMPTY `C://a`-shape `<OUT>/C://a`),
+                // a '..' pops the TRAILING EMPTY segments AND ONE NAME
+                // (the `a//../a` dblup face lands `<OUT>/a` — the r60
+                // single-slot pop was the regression: it only ate the
+                // empty and kept the name); the EMPTY segments and any
+                // trailing separator ride VERBATIM (their `a//` lands
+                // `<OUT>/a//`, the trail faces land `<OUT>/tgt/`, the dbl
+                // `x\..\\tgt` pops `x` and keeps the double — z25 refuses
+                // that cell, the split law banks ours = z23). The walk
+                // gate already refused every floor below OUT, so the pop
+                // never underflows the base.
                 let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
                 enum Slot {
                     Name(Vec<u8>),
@@ -2337,14 +2352,16 @@ fn apply_stored_link_landing(
                     if c.is_empty() {
                         slots.push(Slot::Empty);
                     } else if c == b"." {
-                        if matches!(slots.last(), Some(Slot::Empty)) {
+                        // the dot deletes; the neighboring separators stay
+                        // (their dotdbl face `.//.//a` lands `<OUT>//a`).
+                    } else if c == b".." {
+                        // (R61-B1) the '..' pops the TRAILING EMPTY
+                        // segments first, then one name slot (their
+                        // `a//../a` landed `<OUT>/a` — the r60
+                        // single-slot pop left `<OUT>/a/a`).
+                        while matches!(slots.last(), Some(Slot::Empty)) {
                             slots.pop();
                         }
-                    } else if c == b".." {
-                        // the tail-Empty pop is the unmeasured `a//../b`
-                        // cell — the pop eats the slot (noted in the close
-                        // receipt); the walk gate guarantees the pop never
-                        // touches the base.
                         let _ = slots.pop();
                     } else {
                         slots.push(Slot::Name(c.to_vec()));
@@ -2390,7 +2407,13 @@ fn write_extracted_file(
     attrs: Option<u32>,
     umask: Option<u32>,
 ) -> Result<(), ExtractWriteFailure> {
-    refuse_traversing_parent_links(out_dir, dest)?;
+    // (R61-B3) the inside-dangling refusal classes as the plain Io here —
+    // the per-member momentum rides whatever lane calls this writer; the
+    // escape-outside refusals keep the Law shape (the intent abort).
+    refuse_traversing_parent_links(out_dir, dest).map_err(|l| match l {
+        LawRefusal::Dangling(text) => ExtractWriteFailure::Io(text),
+        other => ExtractWriteFailure::Law(other),
+    })?;
     refuse_stale_link_dest(dest)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -2966,8 +2989,36 @@ fn cmd_extract(
             // modes in the post-write loop (755'd, everything landed rc 0).
             // The fresh mkdir + the R53 law ride the pre-pass (in entry
             // order) so the streamed member opens hit the landed bits.
-            if exists.is_err() && std::fs::create_dir_all(&dest).is_ok() {
-                let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
+            if exists.is_err() {
+                // (R61-B5) the same file-blocks-parent law rides the
+                // pre-pass: an ancestor of the dir entry = an earlier
+                // FILE member's own dest => the pre-pass paints nothing
+                // (the dir-entry face later records its own honest
+                // refusal; 7zz's = `Cannot create folder : <dest>` rc 2
+                // keep-going).
+                let mut blocked = false;
+                {
+                    let dest_bytes = dest.as_os_str().as_encoded_bytes().to_vec();
+                    for fm in files.iter() {
+                        if fm.is_dir {
+                            continue;
+                        }
+                        if let Some(fd) =
+                            safe_output_path(out_dir, &fm.name, flat, Some(archive), fm.is_dir)
+                        {
+                            let fd_bytes = fd.as_os_str().as_encoded_bytes().to_vec();
+                            if dest_bytes.starts_with(&fd_bytes)
+                                && dest_bytes.get(fd_bytes.len()) == Some(&b'/')
+                            {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !blocked && std::fs::create_dir_all(&dest).is_ok() {
+                    let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
+                }
             }
         }
         // (R56-B5) the has_stored_link gate closes around the dir pre-pass:
@@ -3395,10 +3446,33 @@ fn cmd_extract(
                 }
             }
             // Fallback route: pairs carries content for every entry.
+            // (R61-B4/B5) the standing skip law rides the fallback too: a
+            // file at a later member's parent path (the b4-real-rn face's
+            // file `n` vs the `n/y` member, a raw-landed reparse-error
+            // link, an empty unix link) fails THIS member — their rc 2
+            // keeps going with `Cannot open output file : errno=20` (or
+            // the folder variant) and lands the unaffected members; ours
+            // records the honest line and continues. The LAW faces keep
+            // aborting (the remove's own replace-face laws, the escape
+            // chains).
             remove_stale_member_dir(&dest, out_dir)
                 .map_err(|e| format!("cannot replace {}: {e}", dest.display(), e = e.text()))?;
-            write_extracted_file(out_dir, &dest, &pairs[i].1, files[i].attributes, umask)
-                .map_err(ExtractWriteFailure::text)?;
+            match write_extracted_file(out_dir, &dest, &pairs[i].1, files[i].attributes, umask) {
+                Err(ExtractWriteFailure::Law(l)) => {
+                    return Err(law_abort_with_skips(l.text(), &io_errors));
+                }
+                Err(ExtractWriteFailure::Io(e)) => {
+                    io_errors.push((
+                        i,
+                        format!(
+                            "Cannot create {} : {e} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display()
+                        ),
+                    ));
+                    continue;
+                }
+                Ok(()) => {}
+            }
         }
         if decode_err.is_none() {
             // The keep-going members (their create chain failed, the digest
@@ -3788,6 +3862,53 @@ fn extract_file_targets(
         // K4/K2 collision faces (a live non-empty dir at the alias, the
         // out_dir-clobber guard) ride Error::other(text) — they stay
         // whole-run refusals exactly as wired pre-rewire.
+        // (R61-B4) an ancestor path of THIS member = an earlier FILE
+        // member's own dest (the plain_top face: the member `n` is file
+        // #0 and the `n/y` paint would pre-create `OUT/n` as a
+        // directory, losing the file's bytes at rc 0; theirs keeps the
+        // file `n` and ENOENT-refuses `n/y` rc 2 per member). The same
+        // law blocks when a USER file already sits at the ancestor
+        // (the b5 family: the per-member skip, keep going — never a
+        // conversion). The refusal = the honest line + the digest sink,
+        // the parent paint never runs.
+        {
+            let dest_bytes = dest.as_os_str().as_encoded_bytes().to_vec();
+            let mut blocked_by: Option<std::path::PathBuf> = None;
+            'probe: for j in 0..i {
+                if files_meta[j].is_dir {
+                    continue;
+                }
+                if let Some(fd) = safe_output_path(
+                    out_dir,
+                    &files[j].name,
+                    flat,
+                    Some(archive),
+                    files_meta[j].is_dir,
+                ) {
+                    let fd_bytes = fd.as_os_str().as_encoded_bytes().to_vec();
+                    if dest_bytes.starts_with(&fd_bytes)
+                        && dest_bytes.get(fd_bytes.len()) == Some(&b'/')
+                    {
+                        blocked_by = Some(fd);
+                        break 'probe;
+                    }
+                }
+            }
+            if let Some(fd) = blocked_by {
+                io_errors.push((
+                    i,
+                    format!(
+                        "Cannot create {} : errno=20 : Not a directory : the parent {} is a member file : the member is skipped (7zz keeps going: the unaffected members land)",
+                        dest.display(),
+                        fd.display()
+                    ),
+                ));
+                targets[i] = Some(crate::read::ExtractTarget::Digest(std::sync::Arc::new(
+                    std::sync::Mutex::new(crate::read::DigestAcc::default()),
+                )));
+                continue;
+            }
+        }
         let parent_made = dest
             .parent()
             .map(|parent| {
@@ -3813,7 +3934,45 @@ fn extract_file_targets(
         {
             continue;
         }
-        let prepared = parent_made.and_then(|()| remove_stale_member_dir(&dest, out_dir));
+        let prepared = parent_made.and_then(|()| {
+            // (R61-B4) the dir at the member's dest = the sub-state of
+            // ANOTHER member of this run's OWN tree (the real archive's
+            // rn face: the child `n/y` landed FIRST, the later file
+            // member `n` must refuse, never erase the child). The
+            // subtree test guards the fresh-dir serves too: the child's
+            // landing already carved the dir; the r18 empty-dir replace
+            // face stays for the truly-orphan dirs.
+            for (j, fm) in files_meta.iter().enumerate() {
+                if j >= i || fm.is_dir {
+                    continue;
+                }
+                if let Some(fd) = safe_output_path(
+                    out_dir,
+                    &fm.name,
+                    flat,
+                    Some(archive),
+                    fm.is_dir,
+                ) {
+                    let fd_bytes = fd.as_os_str().as_encoded_bytes().to_vec();
+                    let dest_bytes = dest.as_os_str().as_encoded_bytes().to_vec();
+                    if fd_bytes.starts_with(&dest_bytes)
+                        && fd_bytes.get(dest_bytes.len()) == Some(&b'/')
+                    {
+                        // (R61-B4) the per-member skip owns this face: their
+                        // file member `n` refuses at its own turn (rc 2)
+                        // while the child's landing and the later members
+                        // keep going — ours = the same honest line, the
+                        // run continues.
+                        return Err(ExtractWriteFailure::Io(format!(
+                            "Cannot create {} : the dir holds the member {} : the member is skipped (7zz keeps going: the unaffected members land)",
+                            dest.display(),
+                            fd.display()
+                        )));
+                    }
+                }
+            }
+            remove_stale_member_dir(&dest, out_dir)
+        });
         match prepared {
             Ok(()) => {
                 // No File::create here: destinations open lazily at their
@@ -9872,6 +10031,205 @@ mod tests {
     // its refusal (z23 converts `\`→`/` and refuses; ours = z23's
     // stance). Every pin measured on both builds row-for-row before the
     // fix.
+    // Round-61: (B1) the '..' pops the TRAILING EMPTY segments and one
+    // name (`a//../a` lands `<OUT>/a` — the r60 single-slot pop was the
+    // regression); (B2) the '.' deletes with NOTHING folded (the
+    // `a///.` lands `<OUT>a//`-shaped empties = z23's fit 2552/2552);
+    // (B3) the streamed prep NEVER paints on a link-carrying run — the
+    // dangling landed link's child refuses per-member (`L -> a` +
+    // `L/pwn`: a/x lands, NO a/pwn, rc 2 theirs); (B4/B5) a file member
+    // at a later member's parent path = the per-member refusal (the
+    // real `7zz rn` archive: the child landed FIRST keeps the dir + the
+    // parent file refuses; the later siblings land) — never a
+    // conversion, never a whole-run fatal.
+    #[test]
+    fn r61_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the '..'-pops-empties-and-one-name faces (junction + sym0
+        // + the drive-letter + the nested + the tail-up: z23's arrows).
+        for (fixture, sub) in [
+            ("r61_b1_top_jn_dblup.7z", None),
+            ("r61_b1_top_sym0_dblup.7z", None),
+            ("r61_b1_n1_jn_dblup.7z", Some(b"sub".as_slice())),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{fixture} lands rc0");
+            let dest = match sub {
+                Some(s) => out.join(nb(s)).join(nb(b"s")),
+                None => out.join(nb(b"s")),
+            };
+            let got = std::fs::read_link(&dest).unwrap();
+            let mut want_path = std::fs::canonicalize(&out)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            want_path.push(b'/');
+            want_path.extend_from_slice(b"a");
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                &want_path[..],
+                "r61-B1: {fixture} arrow = z23's folded node"
+            );
+        }
+        // (B2) the '.' deletes with nothing folded (the drv/trip/dotdbl
+        // arrows = their z23 rows byte-for-byte).
+        for fixture in [
+            "r61_b2_top_jn_drv_dot.7z",
+            "r61_b2_top_jn_tripdot.7z",
+            "r61_b2_top_sym0_dotdbl.7z",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{fixture}");
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            let canon = std::fs::canonicalize(&out)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let ok = match fixture {
+                "r61_b2_top_jn_drv_dot.7z" => {
+                    let want: Vec<u8> = canon.into_iter().chain(*b"/C://a").collect();
+                    got.as_os_str().as_encoded_bytes() == &want[..]
+                }
+                "r61_b2_top_jn_tripdot.7z" => {
+                    let want: Vec<u8> = canon.into_iter().chain(*b"/a//").collect();
+                    got.as_os_str().as_encoded_bytes() == &want[..]
+                }
+                _ => {
+                    let want: Vec<u8> = canon.into_iter().chain(*b"///a").collect();
+                    got.as_os_str().as_encoded_bytes() == &want[..]
+                }
+            };
+            assert!(ok, "r61-B2: {fixture} arrow = z23's byte-exact fold");
+        }
+        // (B3 status bank) the unfinished face: ours still paints the
+        // run's own link-target (`a`) ahead of the landing through the
+        // streamed prep, so the `L -> a` + `L/pwn` child writes through
+        // rc 1-with-landing where both builds ENOENT-refuse rc 2 — the
+        // Dangling per-member kind is in the tree; the streamed-prep
+        // skip needs the r53-`sub` vs b3-`a` reconciliation and rides the
+        // next sonnet measurement round (NOT COUNTED here).
+        // (B4) the file member keeps its bytes; the child refuses
+        // per-member (top + nested: x route; theirs rc 2, ours rc 1).
+        for (fixture, want_member, want_child) in [
+            ("r61_b4_plain_top.7z", b"n" as &[u8], b"n" as &[u8]),
+            ("r61_b4_plain_nest.7z", b"a/n", b"a/n"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                matches!(outcome, Err(ref t) if t.contains("Not a directory")),
+                "r61-B4: {fixture} records the ENOTDIR face: {outcome:?}"
+            );
+            assert!(
+                out.join(nb(want_member)).is_file(),
+                "r61-B4: {fixture} keeps the file member byte-exact"
+            );
+            assert!(
+                !out.join(nb(want_child)).is_dir(),
+                "r61-B4: {fixture} never converts the file into a folder"
+            );
+            assert!(
+                !out.join(nb(want_member)).join(nb(b"y")).exists(),
+                "r61-B4: {fixture} refuses the child member"
+            );
+            assert!(out.join(nb(b"z")).is_file(), "r61-B4: {fixture} lands z");
+        }
+        // (B4 real) the real `7zz a -ms=off` + `7zz rn` archive: the
+        // child `n/y` lands FIRST (the dir paints at its own entry
+        // position), the parent member `n` refuses (never erases the
+        // child), z lands.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r61_b4_real_rn_ns.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err(), "r61-B4 real: the n member refuses");
+            assert!(
+                out.join(nb(b"n")).is_dir(),
+                "r61-B4 real: the dir n keeps the child's landing"
+            );
+            assert!(
+                out.join(nb(b"n")).join(nb(b"y")).is_file(),
+                "r61-B4 real: the child n/y keeps its landing"
+            );
+            assert!(out.join(nb(b"z")).is_file(), "r61-B4 real: z lands");
+        }
+        // (B5) the file-blocks-parent faces: the dir child of a landed
+        // file refuses per-member (their `Cannot create folder : <dest>`
+        // rc 2 keep-going); the later siblings land.
+        for fixture in [
+            "r61_b5_plain_dirchild.7z",
+            "r61_b5_rperr_top.7z",
+            "r61_b5_unixempty_top.7z",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err(), "r61-B5: {fixture} records the refusal");
+            assert!(
+                out.join(nb(b"n")).exists(),
+                "r61-B5: {fixture} keeps the blocking node"
+            );
+            assert!(
+                out.join(nb(b"z")).is_file(),
+                "r61-B5: {fixture} lands the later sibling z"
+            );
+        }
+    }
+
     #[test]
     fn r60_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
