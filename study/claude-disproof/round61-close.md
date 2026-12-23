@@ -42,8 +42,10 @@ NOT-COUNTED bank inside the row.
 
 ## This close's receipt — fix61 lane tip
 
-`zfleet probe --rows all`: 9/9 rows `counts=[0]` with `a4_compound [23,
-3, 3, 1760]` (trio banked at docs/board/fleet-receipts/).
+`zfleet probe --rows all` at `36c142e` (p19 rebuilt detached at the
+pushed fix61 tip): 9/9 rows `counts=[0]` with `a4_compound [23, 3, 3,
+1760]` (trio `zfleet-DL-36c142e-1798027589`, digest `aaf0cd8956db5f8b`,
+banked at docs/board/fleet-receipts/).
 
 ## Gates
 
