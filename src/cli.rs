@@ -1928,6 +1928,9 @@ fn stored_attr_mode(attrs: Option<u32>, umask: u32) -> Option<u32> {
 enum StoredLinkFace {
     /// a real link: the target OS bytes (raw; the band unescapes applied)
     Link(Vec<u8>),
+    /// a real link whose ROOTLESS stored text resolves against OUT
+    /// (the R56-B2 flags=0 / junction law): the landing joins out_dir
+    LinkAbs(Vec<u8>),
     /// the reparse-word error face (R53-B4)
     ReparseErr,
     /// the bytes are a regular landing
@@ -1971,6 +1974,14 @@ fn utf16le_lossless(units: &[u16]) -> Vec<u8> {
 fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
     const REPARSE_FLAG: u32 = 0x400;
     const S_IFLNK: u32 = 0o120000;
+    // (R56-B4) the LINK-DATA CUTOFF: at 4096 bytes and above the member is
+    // NOT a link — the data lands as a regular file at rc 0 like
+    // theirs (the exact continuation: 4095 unix / 4092 windows bytes
+    // still land a link; 4096 lands a file — measured row-for-row on
+    // both builds). The gate rides BEFORE the type detection.
+    if data.len() >= 4096 {
+        return StoredLinkFace::NotLink;
+    }
     if let Some(raw) = attrs {
         // (R54-B6) the TYPE BIT alone decides the unix symlink landing —
         // the 0x8000 flag is OPTIONAL (their no-flag 0o120777 member lands
@@ -1982,80 +1993,120 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
             return StoredLinkFace::Link(crate::container::header::unescape_ef_band(data));
         }
         if raw & REPARSE_FLAG != 0 && !data.is_empty() {
-            // the Windows reparse buffer: Tag u32, len u16, reserve u16, the
-            // symlink body (sub-off u16, sub-len u16, two u16, flags u32,
-            // then the UTF-16-LE target).
+            // the Windows reparse buffer: Tag u32, len u16, reserve u16,
+            // then the per-tag body. (R55-B3) the length-field validation:
+            // the declared total length must match the stored data exactly
+            // (one byte short, a cut second name, two extra bytes or a
+            // wrong length field all refuse on both builds with the
+            // 'Incorrect reparse stream' face + the raw data landing as a
+            // regular file).
             let raw_tag = if data.len() >= 4 {
                 u32::from_le_bytes([data[0], data[1], data[2], data[3]])
             } else {
                 0
             };
-            if raw_tag == 0xA000000C {
-                // (R55-B3) the LENGTH-FIELD validation: the declared
-                // reparse total length must match the stored data exactly
-                // — one byte short, a cut second name, two extra bytes or
-                // a wrong length field all refuse on both builds with the
-                // 'Incorrect reparse stream' face + the raw data landing
-                // as a regular file (ours pre-fix fabricated a real link
-                // from the damaged buffer). Faces measured both builds.
-                let len_field_ok = if data.len() >= 6 {
-                    data.len() == 8 + u16::from_le_bytes([data[4], data[5]]) as usize
-                } else {
-                    false
-                };
-                if len_field_ok {
-                    if let (Some(so), Some(sl)) = (
-                        data.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]])),
-                        data.get(10..12).map(|b| u16::from_le_bytes([b[0], b[1]])),
-                    ) {
-                        let so = so as usize;
-                        let base = 8 + 12 + so;
-                        let end = base.checked_add(sl as usize);
-                        if let Some(end) = end {
-                            if end <= data.len() {
-                                // (the second-name fit: the print-name
-                                // fields must land inside the declared
-                                // body — the cut-off second name forces
-                                // the invalid face on theirs too)
-                                if let (Some(pt_off), Some(pt_len)) = (
-                                    data.get(12..14).map(|b| u16::from_le_bytes([b[0], b[1]])),
-                                    data.get(12..14 + 2)
-                                        .map(|b| u16::from_le_bytes([b[2], b[3]])),
-                                ) {
-                                    let pt_end = 8 + 12 + pt_off as usize + pt_len as usize;
-                                    if pt_end > data.len() {
-                                        return StoredLinkFace::ReparseErr;
-                                    }
-                                }
-                                let units: Vec<u16> = data[base..end]
-                                    .chunks(2)
-                                    .filter(|c| c.len() == 2)
-                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                    .collect();
-                                // (R54-B5) the lossless decode; (R54-B4) the
-                                // Windows backslash separators convert to '/'
-                                // BEFORE the laws (sub\tgt → sub/tgt lands;
-                                // ..\esc → ../esc then refused); (R54-B7) the
-                                // target cuts at the first NUL (their law:
-                                // 'tg\x00t' lands 'tg').
-                                let mut text = utf16le_lossless(&units);
-                                for b in text.iter_mut() {
-                                    if *b == b'\\' {
-                                        *b = b'/';
-                                    }
-                                }
-                                if let Some(nul) = text.iter().position(|&b| b == 0) {
-                                    text.truncate(nul);
-                                }
-                                return StoredLinkFace::Link(
-                                    crate::container::header::unescape_ef_band(&text),
-                                );
+            let len_field_ok = if data.len() >= 6 {
+                data.len() == 8 + u16::from_le_bytes([data[4], data[5]]) as usize
+            } else {
+                false
+            };
+            match raw_tag {
+                0xA000000C | 0xA0000003 => {
+                    // (R56-B2) the WINDOW symlink (0xC) and the JUNCTION
+                    // (0x3) both parse the offset/length names; the
+                    // junction body has no flags field (the shared
+                    // [sub-off u16, sub-len u16, print-off u16,
+                    // print-len u16] prefix) — their junction face lands
+                    // the ROOTLESS target at <OUT>/..., like the
+                    // flags=0 symlink face (r8/r6b measured).
+                    let body_prefix: usize = if raw_tag == 0xA000000C { 12 } else { 8 };
+                    let abs_form = raw_tag == 0xA0000003
+                        || (raw_tag == 0xA000000C && {
+                            data.len() >= 20
+                                && u32::from_le_bytes([data[16], data[17], data[18], data[19]]) & 1
+                                    == 0
+                        });
+                    if len_field_ok && data.len() >= 8 + body_prefix {
+                        if let (Some(so), Some(sl), Some(po), Some(pl)) = (
+                            data.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]])),
+                            data.get(10..12).map(|b| u16::from_le_bytes([b[0], b[1]])),
+                            data.get(12..14).map(|b| u16::from_le_bytes([b[0], b[1]])),
+                            data.get(14..16).map(|b| u16::from_le_bytes([b[0], b[1]])),
+                        ) {
+                            let (so, sl, po, pl) =
+                                (so as usize, sl as usize, po as usize, pl as usize);
+                            // (R56-B1) the ALIGNMENT law: the TARGET-name
+                            // and DISPLAY-name OFFSETS must be EVEN (the
+                            // UTF-16 layout) — an odd offset = the
+                            // 'Incorrect reparse stream' invalid face +
+                            // the raw bytes landing (the r1/r2 faces).
+                            // The name LENGTHS may ride odd (the r12
+                            // face, both builds accept the odd-length
+                            // cut).
+                            if so % 2 != 0 || po % 2 != 0 {
+                                return StoredLinkFace::ReparseErr;
                             }
+                            // the name extents fit inside the buffer:
+                            // the base = 8 + the body prefix; the base +
+                            // the offsets + the lengths stay inside.
+                            let name_base = 8 + body_prefix;
+                            if name_base + so + sl > data.len() || name_base + po + pl > data.len()
+                            {
+                                return StoredLinkFace::ReparseErr;
+                            }
+                            let base = name_base + so;
+                            let end = base + sl;
+                            let units: Vec<u16> = data[base..end]
+                                .chunks(2)
+                                .filter(|c| c.len() == 2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            let mut text = utf16le_lossless(&units);
+                            for b in text.iter_mut() {
+                                if *b == b'\\' {
+                                    *b = b'/';
+                                }
+                            }
+                            if let Some(nul) = text.iter().position(|&b| b == 0) {
+                                text.truncate(nul);
+                            }
+                            let text = crate::container::header::unescape_ef_band(&text);
+                            if abs_form && !text.is_empty() && !text.starts_with(b"/") {
+                                // (R56-B2) the flags=0 / junction rootless
+                                // face: their landing = the ABSOLUTE
+                                // `<OUT>/text` link (r5/r5n/r8 measured;
+                                // ours pre-fix kept the relative text or
+                                // refused). The `\??\`-prefixed and
+                                // already-absolute faces keep the
+                                // standing dangerous law.
+                                return StoredLinkFace::LinkAbs(text);
+                            }
+                            return StoredLinkFace::Link(text);
                         }
                     }
+                    return StoredLinkFace::ReparseErr;
                 }
+                0xA000001D => {
+                    // (R56-B3) the WSL tag (IO_REPARSE_TAG_LX_SYMLINK):
+                    // the body = [version u32] + the UTF-8 target; their
+                    // face = a real symlink landing (r9 → tgt, the NUL cut
+                    // r9d → tg, the dangerous face r9b → refused like the
+                    // unix face). The version != 2 = the invalid face
+                    // (ours' standing r53 law, both builds agree).
+                    if len_field_ok && data.len() >= 12 {
+                        let ver = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                        if ver == 2 {
+                            let mut text = crate::container::header::unescape_ef_band(&data[12..]);
+                            if let Some(nul) = text.iter().position(|&b| b == 0) {
+                                text.truncate(nul);
+                            }
+                            return StoredLinkFace::Link(text);
+                        }
+                    }
+                    return StoredLinkFace::ReparseErr;
+                }
+                _ => return StoredLinkFace::ReparseErr, // (R53-B4) the bad-reparse face
             }
-            return StoredLinkFace::ReparseErr; // (R53-B4) the bad-reparse face
         }
     }
     StoredLinkFace::NotLink
@@ -2106,6 +2157,7 @@ enum StoredLandingErr {
 /// dangerous wording appsends the raw stored target after the member
 /// name (7zz 23+25: `... ignored : ln : .`).
 fn apply_stored_link_landing(
+    out_dir: &Path,
     dest: &Path,
     name: &str,
     attrs: Option<u32>,
@@ -2114,7 +2166,11 @@ fn apply_stored_link_landing(
     match stored_link_face(attrs, stored_data) {
         StoredLinkFace::NotLink => Ok(None),
         StoredLinkFace::ReparseErr => Ok(Some("Incorrect reparse stream")),
-        StoredLinkFace::Link(mut target) => {
+        StoredLinkFace::Link(mut target) | StoredLinkFace::LinkAbs(mut target) => {
+            let abs_form = matches!(
+                stored_link_face(attrs, stored_data),
+                StoredLinkFace::LinkAbs(_)
+            );
             // (R54-B7) the target cuts at the first NUL — their law
             // ('tg\x00t' lands the link 'tg' at rc 0; symlink() itself
             // could never carry the NUL). Reparse targets already cut in
@@ -2125,14 +2181,46 @@ fn apply_stored_link_landing(
             // (R55-B2/B3) the EMPTY-target face (a NUL-LEADED target cut
             // to nothing, an all-dot-empty decode, a zero-length
             // substitute name): their measured law = "Incorrect reparse
-            // stream" + the member's RAW bytes land as a regular file
-            // (rstrip the member-lose rc-1 face) — the same Ok(Some(msg))
-            // route the bad-reparse face rides, so the wiring lands the
-            // bytes + records the line.
+            // stream" + the member's RAW bytes land as a regular file —
+            // the same Ok(Some(msg)) route the bad-reparse face rides, so
+            // the wiring lands the bytes + records the line.
             if target.is_empty() {
                 return Ok(Some("Incorrect reparse stream"));
             }
-            if dangerous_stored_link(&target) {
+            // (R56-B2) the flags=0 / junction ROOTLESS face resolves the
+            // stored text against OUT — their landing = the absolute
+            // `<OUT>/<text>` link (r5/r5n/r8 measured row-for-row; the
+            // arrow text = the RESOLVED absolute out_dir path, theirs
+            // prints the canonical form even when -o is relative). The
+            // DANGEROUS gate rides the ORIGINAL rootless text (their
+            // absolute resolution is inside OUT by construction; a
+            // `..`-storeform target still refuses as dangerous, the
+            // unmeasured-but-lawful face).
+            let mut dangerous_target = target.clone();
+            if abs_form && !target.starts_with(b"/") {
+                dangerous_target = target.clone();
+                let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+                target = base
+                    .join(std::ffi::OsStr::from_bytes(&target))
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec();
+            }
+            // (R56-B6) the REPLACE face comes FIRST — their u3 face: the
+            // run's own dir entry lands at `a`, then the link member `a ->
+            // ..` (a DANGEROUS target) still prompts at the replace face:
+            // "the replace prompt comes before the dangerous refusal".
+            // Ours pre-56 checked the dangerous gate first and kept going
+            // (losing the prompt's stop semantics, with a/x landing).
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(StoredLandingErr::Law(LawRefusal::Link(format!(
+                    "Cannot replace {} : the destination already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                    dest.display()
+                ))));
+            }
+            if dangerous_stored_link(&target)
+                && (!abs_form || dangerous_stored_link(&dangerous_target))
+            {
                 // the refusal: no landing, the member is skipped, the run
                 // continues (their keep-going law face: even when ALL other
                 // members landed the run exits with the error set)
@@ -2140,17 +2228,6 @@ fn apply_stored_link_landing(
                     "Dangerous link path was ignored : {name} : {}",
                     String::from_utf8_lossy(&target)
                 )));
-            }
-            // (R54-B1) the REPLACE face: anything at the destination (a
-            // file, a dir, a link) is their rc-255 replace prompt with the
-            // user's node untouched — ours refuses non-interactively at
-            // the typed law; the wording stays generic because the face
-            // covers every existing node kind.
-            if std::fs::symlink_metadata(dest).is_ok() {
-                return Err(StoredLandingErr::Law(LawRefusal::Link(format!(
-                    "Cannot replace {} : the destination already exists : 7zz prompts for the replace; ours refuses non-interactively",
-                    dest.display()
-                ))));
             }
             std::path::Path::new(dest)
                 .parent()
@@ -2387,6 +2464,7 @@ fn cmd_extract(
                 // the same realize the x/e faces run (the dangerous/reparse
                 // faces ride the same wording).
                 match apply_stored_link_landing(
+                    out_dir,
                     &dest,
                     &String::from_utf8_lossy(&name),
                     a.header().files[idx].attributes,
@@ -2640,88 +2718,132 @@ fn cmd_extract(
     // at one file descriptor — those keep the collect route (decode all,
     // then write all) with identical semantics, just its old memory shape.
     let files = &a.header().files;
-    // (R55-B4) the LINK-DEST set: every stored link member's mapped own
-    // path. 7zz lands links at their ENTRY positions — any later member
-    // whose path crosses a link member's slot writes THROUGH the landed
-    // link (f11/b1/b2/c5 measured row-for-row), and the dir-entry modes
-    // that reach the link slot refuse there WITHOUT touching the node.
-    // Ours pre-fix painted a real directory at slot members' paths (the
-    // streamed prep's parent create, the dir pre-pass's paint + chmod) so
-    // the link always lost. The set feeds all three skips below.
-    let link_dests: std::collections::HashSet<Vec<u8>> = files
-        .iter()
-        .filter(|f| {
-            f.attributes
-                .is_some_and(|raw| ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0)
-        })
-        .filter_map(|f| safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir))
-        .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
-        .collect();
-    // (R55-B4) the pre-pass skip: a dir entry whose own path is a LINK
-    // member's slot never paints here — the link lands at its entry
-    // position, and the dir-entry arm's own refusal face (c5's "Cannot
-    // create folder") rides after the link without either build touching
-    // a live dir whose mode they'd refuse (the c5 seed-DIR face: the
-    // user's 775 dir stays untouched on both builds on the refused face).
-    let is_link_slot =
-        |dest: &std::path::Path| link_dests.contains(dest.as_os_str().as_encoded_bytes());
-    // Round-34 M1-P-4 (the dir-entry APPLY ORDER, 7zz's measured law):
-    // their walk fchmods EVERY dir entry in entry order BEFORE any member
-    // write descends into them (the m755 strace on the PRE=000 face:
-    // five fchmodat calls in entry order, the first file openat after
-    // the last one). Ours' streamed route pre-created the member files
-    // first and applied dir modes only in the post-extract loop, so a
-    // pre-existing unsearchable dir (mode 000, the round-33 C2 class)
-    // failed the member opens (EACCES) before any chmod could reopen
-    // them. The pre-pass rides the formula over PRE-EXISTING REAL-DIR
-    // dests only, in entry order: missing dirs stay for the write pass's
-    // create+apply (the fresh faces), and symlink/file dests stay
-    // untouched here so the dir-entry law's own refusal faces ride their
-    // standing post-loop positions unchanged.
-    for f in files.iter().filter(|f| f.is_dir && !f.is_anti) {
-        let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir) else {
-            continue;
+    // (R56-B5) has_stored_link moves UP: when the run rides the PAIRS
+    // route (link slots present), the dir pre-pass does NOT paint or
+    // chmod anything — the ordering pedantry rides the per-member walk
+    // (their t2 face: the a/b link lands THROUGH `a` only while `r` is
+    // still absent, so their a/b/a-b-c members fail errno 2 and the
+    // later dir entries paint in entry order; a global pre-pass would
+    // pre-create `r` and hand the links a parent they must not have).
+    // The icon streamed route (no link slots) keeps its r34/r53
+    // pre-existing/fresh pre-pass faces untouched.
+    let has_stored_link_early = files.iter().any(|f| {
+        f.attributes
+            .is_some_and(|raw| ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0)
+    });
+    if !has_stored_link_early {
+        // (R55-B4) the LINK-DEST set: every stored link member's mapped own
+        // path. 7zz lands links at their ENTRY positions — any later member
+        // whose path crosses a link member's slot writes THROUGH the landed
+        // link (f11/b1/b2/c5 measured row-for-row), and the dir-entry modes
+        // that reach the link slot refuse there WITHOUT touching the node.
+        // Ours pre-fix painted a real directory at slot members' paths (the
+        // streamed prep's parent create, the dir pre-pass's paint + chmod) so
+        // the link always lost. The set feeds all three skips below.
+        let link_dests: std::collections::HashSet<Vec<u8>> = files
+            .iter()
+            .filter(|f| {
+                f.attributes
+                    .is_some_and(|raw| ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0)
+            })
+            .filter_map(|f| safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir))
+            .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
+            .collect();
+        // (R55-B4) the pre-pass skip: a dir entry whose own path is a LINK
+        // member's slot never paints here — the link lands at its entry
+        // position, and the dir-entry arm's own refusal face (c5's "Cannot
+        // create folder") rides after the link without either build touching
+        // a live dir whose mode they'd refuse (the c5 seed-DIR face: the
+        // user's 775 dir stays untouched on both builds on the refused face).
+        let is_link_slot =
+            |dest: &std::path::Path| link_dests.contains(dest.as_os_str().as_encoded_bytes());
+        // (R56-B5) the slot-order law extended: a dir entry whose PROPER
+        // ANCESTORS ride a link slot also never paints here — 7zz's dir
+        // painting runs at the dir entry's own position, and the dirs under a
+        // landed link materialize THROUGH it (t4: y/sub paints x/sub; t5:
+        // p/e through p; t10: a/b + a/b/c through a — theirs rc 0 = ours
+        // rc 0 row-for-row). The pre-pass pre-fixed created the REAL
+        // directory first and the link always lost (`Cannot replace OUT/y
+        // ...` abort at rc 1, the user's link gone).
+        let crosses_link_slot_pre = |dest: &std::path::Path, out: &Path| -> bool {
+            let mut cur = dest.to_path_buf();
+            while let Some(p) = cur.parent() {
+                if p == out || p.as_os_str().is_empty() {
+                    return false;
+                }
+                if link_dests.contains(p.as_os_str().as_encoded_bytes()) {
+                    return true;
+                }
+                cur = p.to_path_buf();
+            }
+            false
         };
-        // Round-35 M1-P-5: the escape law gates FIRST. The dest path's
-        // parent chain routes through refuse_traversing_parent_links (the
-        // same law the write path enforces — a bare symlink_metadata only
-        // sees the FINAL component, so the #229 pre-pass resolved OUT/L/
-        // sub through OUT/L -> VIC and fchmodatted the outside dir before
-        // the run refused: an outside side effect the ae9602c face never
-        // carried). A discovering-escape entry is skipped without any fs
-        // effect; the run's dir-entry loop refuses it later at its
-        // standing position with its own wording. Inside-pointing and
-        // plain chains keep the chmod (the measured rc-0 mirrored faces).
-        if refuse_traversing_parent_links(out_dir, &dest).is_err() {
-            continue;
+        let skip_link_slot =
+            |dest: &std::path::Path| is_link_slot(dest) || crosses_link_slot_pre(dest, out_dir);
+        // Round-34 M1-P-4 (the dir-entry APPLY ORDER, 7zz's measured law):
+        // their walk fchmods EVERY dir entry in entry order BEFORE any member
+        // write descends into them (the m755 strace on the PRE=000 face:
+        // five fchmodat calls in entry order, the first file openat after
+        // the last one). Ours' streamed route pre-created the member files
+        // first and applied dir modes only in the post-extract loop, so a
+        // pre-existing unsearchable dir (mode 000, the round-33 C2 class)
+        // failed the member opens (EACCES) before any chmod could reopen
+        // them. The pre-pass rides the formula over PRE-EXISTING REAL-DIR
+        // dests only, in entry order: missing dirs stay for the write pass's
+        // create+apply (the fresh faces), and symlink/file dests stay
+        // untouched here so the dir-entry law's own refusal faces ride their
+        // standing post-loop positions unchanged.
+        for f in files.iter().filter(|f| f.is_dir && !f.is_anti) {
+            let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
+            else {
+                continue;
+            };
+            // Round-35 M1-P-5: the escape law gates FIRST. The dest path's
+            // parent chain routes through refuse_traversing_parent_links (the
+            // same law the write path enforces — a bare symlink_metadata only
+            // sees the FINAL component, so the #229 pre-pass resolved OUT/L/
+            // sub through OUT/L -> VIC and fchmodatted the outside dir before
+            // the run refused: an outside side effect the ae9602c face never
+            // carried). A discovering-escape entry is skipped without any fs
+            // effect; the run's dir-entry loop refuses it later at its
+            // standing position with its own wording. Inside-pointing and
+            // plain chains keep the chmod (the measured rc-0 mirrored faces).
+            if refuse_traversing_parent_links(out_dir, &dest).is_err() {
+                continue;
+            }
+            if alias_placeholder_anti_dir(&f.name, flat) {
+                continue;
+            }
+            // (R55-B4) a dir entry whose own path is a LINK member's slot
+            // never paints here on either branch — the link lands at its
+            // entry position (f11/b1/b2/c5), and the refused face leaves the
+            // node untouched (the c5 seed-DIR face: the user's 775 dir stays
+            // on both builds; ours pre-fix chmodded it 755 before refusing).
+            if skip_link_slot(&dest) {
+                continue;
+            }
+            let exists = std::fs::symlink_metadata(&dest);
+            let is_dir = exists.as_ref().map(|md| md.is_dir()).unwrap_or(false);
+            if is_dir {
+                let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
+                continue;
+            }
+            // Round-53 (R53-B2, the c5 face): a FRESH dir with the S_IFREG
+            // type word takes its VERBATIM mode BEFORE the member writes —
+            // theirs lands a REG-typed 0555 dir at 555 and the inner-file
+            // member then fails per-member rc 2; ours pre-fix applied the
+            // modes in the post-write loop (755'd, everything landed rc 0).
+            // The fresh mkdir + the R53 law ride the pre-pass (in entry
+            // order) so the streamed member opens hit the landed bits.
+            if exists.is_err() && std::fs::create_dir_all(&dest).is_ok() {
+                let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
+            }
         }
-        if alias_placeholder_anti_dir(&f.name, flat) {
-            continue;
-        }
-        // (R55-B4) a dir entry whose own path is a LINK member's slot
-        // never paints here on either branch — the link lands at its
-        // entry position (f11/b1/b2/c5), and the refused face leaves the
-        // node untouched (the c5 seed-DIR face: the user's 775 dir stays
-        // on both builds; ours pre-fix chmodded it 755 before refusing).
-        if is_link_slot(&dest) {
-            continue;
-        }
-        let exists = std::fs::symlink_metadata(&dest);
-        let is_dir = exists.as_ref().map(|md| md.is_dir()).unwrap_or(false);
-        if is_dir {
-            let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
-            continue;
-        }
-        // Round-53 (R53-B2, the c5 face): a FRESH dir with the S_IFREG
-        // type word takes its VERBATIM mode BEFORE the member writes —
-        // theirs lands a REG-typed 0555 dir at 555 and the inner-file
-        // member then fails per-member rc 2; ours pre-fix applied the
-        // modes in the post-write loop (755'd, everything landed rc 0).
-        // The fresh mkdir + the R53 law ride the pre-pass (in entry
-        // order) so the streamed member opens hit the landed bits.
-        if exists.is_err() && std::fs::create_dir_all(&dest).is_ok() {
-            let _ = apply_dir_entry_mode(&dest, f.attributes, umask);
-        }
+        // (R56-B5) the has_stored_link gate closes around the dir pre-pass:
+        // with link slots the entry loop owns every dir paint/mode in entry
+        // order (walk() above ran for pre-existing dirs' chmod at their
+        // entry positions too; the pairs route writes everything after the
+        // slot landings, so the entry-order painting is sufficient).
     }
     // The keep-going law's per-member IO record (round-35 M1-P-6): the
     // streamed route's per-member create/cleanup failures collect here
@@ -3102,6 +3224,7 @@ fn cmd_extract(
             // dangerous face = the keep-going record; the reparse error
             // face = the bytes land + the recorded line).
             match apply_stored_link_landing(
+                out_dir,
                 &dest,
                 &String::from_utf8_lossy(stored),
                 files[i].attributes,
@@ -9547,6 +9670,528 @@ mod tests {
     // refuses per-member while a user's pre-existing dir stays untouched
     // (the c5 seed-DIR face: the 775 dir stays 775; ours pre-fix chmodded
     // it 755 before refusing on neither face).
+    // ── Round-56 item 1 (M1-P-31 = R56-B1..B6, from the banked round-55
+    // sonnet re-break, study/claude-disproof/round55-rebreak.md):
+    // (B1) the odd name OFFSETS (subofs/prtofs) inside a reparse buffer =
+    // the invalid face + the raw bytes land (like R55-B3's damage law;
+    // ours pre-56 fabricated a link); the odd LENGTHS stay legal (r12).
+    // (B2) the flags=0 symlink + the JUNCTION tag land the ROOTLESS
+    // target at the absolute `<OUT>/text` (ours pre-56 kept it relative
+    // / refused the junction). (B3) the WSL tag lands like a symlink
+    // (the NUL cut + the dangerous face ride). (B4) link data at 4096
+    // bytes and above = a regular file (4095 unix / 4092 windows stay
+    // links). (B5) the slot ordering: the LINK lands at its entry
+    // position and the through-members write through it (t2/t4/t5/t10 =
+    // theirs 23's tree row-for-row; the build-split rows follow the
+    // delaying pre-pass gone). (B6) the replace face comes BEFORE the
+    // dangerous gate (their u3 prompt face: the dir entry has landed and
+    // the link member prompts on its replace, the dangerous gate rides
+    // after). The real-order controls (t4_real/u3_real) put the folders
+    // first and match both builds row-for-row.
+    #[test]
+    fn r56_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the odd-offset faces: `Incorrect reparse stream` + the raw
+        // 28 bytes land as a regular file.
+        for fx in ["r56_b1_odd_subofs.7z", "r56_b1_odd_prtofs.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fx)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert_eq!(
+                std::fs::read(out.join(nb(b"tgt"))).unwrap(),
+                b"T",
+                "r56-B1: the ordinary member lands ({fx})"
+            );
+            let st = out.join(nb(b"s"));
+            assert!(
+                st.is_file()
+                    && !st
+                        .symlink_metadata()
+                        .map(|md| md.is_symlink())
+                        .unwrap_or(true)
+                    && std::fs::read(&st).unwrap_or_default().len() == 28,
+                "r56-B1: {fx} the raw 28-byte reparse data lands as a regular file"
+            );
+            match outcome {
+                Ok(c) => panic!("r56-B1: {fx} the invalid face records (theirs rc 2): {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Incorrect reparse stream"),
+                    "r56-B1: {fx} the wording rides: {text}"
+                ),
+            }
+        }
+        // (B2) the flags=0 / junction-rootless faces: the link lands with
+        // the target = the ABSOLUTE `<OUT>/tgt` (the resolved out_dir).
+        for fx in ["r56_b2_flags0.7z", "r56_b2_junction_rel.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fx)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out)
+                .unwrap()
+                .join(std::ffi::OsStr::from_bytes(b"tgt"));
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                want,
+                "r56-B2: {fx} the link target = the absolute <OUT>/tgt row (theirs)"
+            );
+        }
+        // (B3) the WSL tag: lands like a symlink; the NUL cut rides; the
+        // dangerous escape face refuses like the unix face (z23's shape:
+        // nothing lands).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b3_wsl.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                std::ffi::OsString::from("tgt"),
+                "r56-B3: the WSL tag lands s -> tgt like both builds"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b3_wsl_nul.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                std::ffi::OsString::from("tg"),
+                "r56-B3: the WSL NUL cut rides (s -> tg)"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b3_wsl_esc.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s")).exists(),
+                "r56-B3: the WSL escape face lands nothing (z23's shape)"
+            );
+            match outcome {
+                Ok(c) => panic!("r56-B3: the WSL escape face refuses: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : ../up"),
+                    "r56-B3: the dangerous wording rides: {text}"
+                ),
+            }
+        }
+        // (B4) the 4096 cutoff: at/above 4096 = the regular file (rc Ok);
+        // below = the link (4095 unix / 4092 windows measured). The face is
+        // fs-hosted at the CUT region: a filesystem whose symlink target
+        // cap sits below 4096 (macos APFS, ENAMETOOLONG 63) cannot create
+        // the below-cutoff link — the capability probe gates the link-side
+        // faces while the raw-bytes side runs everywhere.
+        let big_link_ok = {
+            let d = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(
+                std::path::Path::new(&"t".repeat(4095)),
+                d.path().join("probe"),
+            )
+            .is_ok()
+        };
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b4_link4096.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let lk = out.join(nb(b"lk"));
+            assert!(
+                lk.is_file() && std::fs::read(&lk).unwrap_or_default().len() == 4096,
+                "r56-B4: the 4096-byte unix link lands AS A FILE (theirs)"
+            );
+        }
+        if big_link_ok {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b4_link4095.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let lk = out.join(nb(b"lk"));
+            assert!(
+                lk.symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false)
+                    && std::fs::read_link(&lk)
+                        .unwrap()
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .len()
+                        == 4095,
+                "r56-B4: 4095 still lands the LINK (the exact continuation)"
+            );
+        }
+        if big_link_ok {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b4_link4096_dang.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let lk = out.join(nb(b"lk"));
+            assert!(
+                lk.is_file() && std::fs::read(&lk).unwrap_or_default().len() == 4096,
+                "r56-B4: the 4096 ../-brim link lands as a file (no dangerous face)"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b4_noflag_big.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join(nb(b"lk")).is_file(),
+                "r56-B4: the no-flag 5000-byte link lands as a file"
+            );
+        }
+        for (fx, want_len, is_link) in [
+            ("r56_b4_rp4092.7z", 4092usize, true),
+            ("r56_b4_rp4096.7z", 4096usize, false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fx)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let s = out.join(nb(b"s"));
+            if is_link {
+                assert!(
+                    s.symlink_metadata()
+                        .map(|md| md.is_symlink())
+                        .unwrap_or(false)
+                        && std::fs::read_link(&s)
+                            .unwrap()
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .len()
+                            == (want_len - 20) / 4,
+                    "r56-B4: {fx} the 4092-byte windows buffer still lands the LINK"
+                );
+            } else {
+                assert!(
+                    s.is_file() && std::fs::read(&s).unwrap_or_default().len() == want_len,
+                    "r56-B4: {fx} the 4096-byte windows buffer lands the FILE"
+                );
+            }
+        }
+        // (B5) the slot-order faces: the link lands at its entry position
+        // and the later members write THROUGH it (theirs 23's tree = ours
+        // row-for-row); the receding pre-pass painting is gone.
+        {
+            // t4: [d x, l y->x, d y/sub, f y/sub/f] — theirs: y = link;
+            // x/sub + x/sub/f through; rc 0.
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b5_t4.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join(nb(b"y"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r56-B5: t4 lands the y link at its slot"
+            );
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"y"))).unwrap(),
+                std::ffi::OsString::from("x")
+            );
+            assert_eq!(
+                std::fs::read(out.join(nb(b"x")).join(nb(b"sub")).join(nb(b"f")))
+                    .unwrap_or_default(),
+                b"T",
+                "r56-B5: t4's through-member lands inside x/sub (z23's tree)"
+            );
+            // no separate real tree under y: through the landed link the
+            // OUT/y/sub path ALIASES x/sub (one node, two names) — the
+            // landed-set parity above is the law.
+        }
+        {
+            // t5: [l p->r, d r, p/e (the empty-stream dir)] — theirs: p
+            // = link, r/e = a directory through it; rc 0.
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b5_t5.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join(nb(b"p"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r56-B5: t5 lands the p link"
+            );
+            assert!(
+                out.join(nb(b"r")).join(nb(b"e")).is_dir(),
+                "r56-B5: t5's empty-dir member lands THROUGH the link (r/e)"
+            );
+        }
+        {
+            // t10: [d r, l a->r, d a/b, d a/b/c, f a/b/c/x] — theirs: a =
+            // link; r/b, r/b/c dirs through; r/b/c/x lands; rc 0.
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b5_t10.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(
+                out.join(nb(b"a"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r56-B5: t10 lands the a link"
+            );
+            assert_eq!(
+                std::fs::read(
+                    out.join(nb(b"r"))
+                        .join(nb(b"b"))
+                        .join(nb(b"c"))
+                        .join(nb(b"x"))
+                )
+                .unwrap_or_default(),
+                b"T",
+                "r56-B5: t10's through-members paint r/b + r/b/c and land the file"
+            );
+        }
+        {
+            // t2: [l a->r, l a/b->q, l a/b/c->z, d r, d r/q, d r/q/z, f
+            // a/b/c/x] — their z23: the a/b + a/b/c link members FAIL
+            // (their proposal `r` is still absent at those entry
+            // positions), the dirs paint at their positions, and the file
+            // member's create-chain paints r/b + r/b/c THROUGH the a link
+            // and lands r/b/c/x; rc 0. The pre-pass paint pre-fix handed
+            // the links the parent too early and ours landed a THIRD
+            // tree.
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b5_t2.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                out.join(nb(b"a"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r56-B5: t2 lands the a link"
+            );
+            assert!(
+                !out.join(nb(b"a"))
+                    .join(nb(b"b"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(true),
+                "r56-B5: t2's a/b link member fails like theirs (no painted parent)"
+            );
+            assert_eq!(
+                std::fs::read(
+                    out.join(nb(b"r"))
+                        .join(nb(b"b"))
+                        .join(nb(b"c"))
+                        .join(nb(b"x"))
+                )
+                .unwrap_or_default(),
+                b"T",
+                "r56-B5: t2's file member paints r/b + r/b/c through the a link"
+            );
+            match outcome {
+                Ok(c) => panic!("r56-B5: t2's failed a/b members record rc: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("cannot create symlink") || text.contains("link parent"),
+                    "r56-B5: t2's per-member skip wording rides: {text}"
+                ),
+            }
+        }
+        {
+            // the real-order control: t4_real puts the folders first and
+            // matches both builds row-for-row (the dirs take their entry
+            // positions; the LAST link member hits the replace face = the
+            // run stops with the dirs landed).
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b5_t4_real.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                out.join(nb(b"x")).is_dir() && out.join(nb(b"y")).is_dir(),
+                "r56-B5: t4_real's folder entries land in order"
+            );
+            assert!(
+                outcome.is_err(),
+                "r56-B5: t4_real's trailing link refuses (theirs prompt)"
+            );
+        }
+        // (B6) the replace face comes first: the dir entry lands at `a`, then
+        // the link member `a -> ..` prompts at the REPLACE face even
+        // though its target is dangerous — theirs stops the run (a/x
+        // unlanded); ours pre-56 checked the dangerous gate first and
+        // grounded a/x. The law: the replace refusal = the typed stop.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r56_b6_u3.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                out.join(nb(b"a")).is_dir(),
+                "r56-B6: the dir entry lands first"
+            );
+            assert!(
+                !out.join(nb(b"a")).join(nb(b"x")).exists(),
+                "r56-B6: a/x does NOT land after the replace-prompt stop (theirs)"
+            );
+            match outcome {
+                Ok(c) => panic!("r56-B6: the replace face stops the run: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("the destination already exists"),
+                    "r56-B6: the replace refusal wording rides: {text}"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn r55_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
