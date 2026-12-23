@@ -2125,11 +2125,23 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
                     if len_field_ok && data.len() >= 12 {
                         let ver = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                         if ver == 2 {
-                            // (R58-B1) the WSL target bytes land AS-IS (no
-                            // band un-escape on the target text).
+                            // (R58-B1) the target bytes ride RAW (no band
+                            // un-escape on the target text).
                             let mut text = data[12..].to_vec();
                             if let Some(nul) = text.iter().position(|&b| b == 0) {
                                 text.truncate(nul);
+                            }
+                            // (R63-B3) the WSL target takes z23's SINGLE
+                            // conversion law — every '\' becomes '/' at
+                            // the decode face. The lead-`\` faces become
+                            // the '/…' absolute shape (z23's lead refusal
+                            // rides the standing '/' law), the '..\x'
+                            // escape walk reads ../x (final-0 = refuse)
+                            // and `a\b`/`C:\x` land as `a/b`/`C:/x`.
+                            for b in text.iter_mut() {
+                                if *b == b'\\' {
+                                    *b = b'/';
+                                }
                             }
                             return StoredLinkFace::Link(text);
                         }
@@ -2972,7 +2984,11 @@ fn cmd_extract(
         // create+apply (the fresh faces), and symlink/file dests stay
         // untouched here so the dir-entry law's own refusal faces ride their
         // standing post-loop positions unchanged.
-        for f in files.iter().filter(|f| f.is_dir && !f.is_anti) {
+        for (di_index, f) in files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_dir && !f.is_anti)
+        {
             let Some(dest) = safe_output_path(out_dir, &f.name, flat, Some(archive), f.is_dir)
             else {
                 continue;
@@ -3016,16 +3032,24 @@ fn cmd_extract(
             // order) so the streamed member opens hit the landed bits.
             if exists.is_err() {
                 // (R61-B5) the same file-blocks-parent law rides the
-                // pre-pass: an ancestor of the dir entry = an earlier
-                // FILE member's own dest => the pre-pass paints nothing
-                // (the dir-entry face later records its own honest
-                // refusal; 7zz's = `Cannot create folder : <dest>` rc 2
+                // pre-pass: an ancestor of the dir entry = an EARLIER FILE
+                // member's own dest => the pre-pass paints nothing (the
+                // dir-entry face later records its own honest refusal;
+                // 7zz's = `Cannot create folder : <dest>` rc 2
                 // keep-going).
+                // (R63-B1) the scan must respect ENTRY ORDER: the
+                // [b/x (dir), b (file)] face creates D:b + D:b/x at the
+                // dir member's own position and only the LATER file `b`
+                // refuses (both builds row-for-row, with and without -y)
+                // — the pre-63 scan keyed on ANY file member's dest
+                // anywhere in the archive and skipped the paint, leaving
+                // the file to write FIRST (the strace openat-before-
+                // mkdirat order) and the dir to refuse with ENOTDIR.
                 let mut blocked = false;
                 {
                     let dest_bytes = dest.as_os_str().as_encoded_bytes().to_vec();
-                    for fm in files.iter() {
-                        if fm.is_dir {
+                    for (di, fm) in files.iter().enumerate() {
+                        if di >= di_index || fm.is_dir {
                             continue;
                         }
                         if let Some(fd) =
@@ -3899,6 +3923,46 @@ fn extract_file_targets(
         {
             let dest_bytes = dest.as_os_str().as_encoded_bytes().to_vec();
             let mut blocked_by: Option<std::path::PathBuf> = None;
+            // (R63-B1) the DIR-CHILD twin: an EARLIER DIR member whose own
+            // dest lies UNDER this member's dest — the [b/x (dir), b
+            // (file)] face: both builds carve D:b + D:b/x at the dir
+            // member's own position (the pre-pass, entry order) and the
+            // later FILE `b` refuses (their -y row lands no file b). The
+            // member's write would clobber the run's own carved subtree.
+            'probe: for j in 0..i {
+                if !files_meta[j].is_dir {
+                    continue;
+                }
+                if let Some(fd) = safe_output_path(
+                    out_dir,
+                    &files[j].name,
+                    flat,
+                    Some(archive),
+                    files_meta[j].is_dir,
+                ) {
+                    let fd_bytes = fd.as_os_str().as_encoded_bytes().to_vec();
+                    if fd_bytes.starts_with(&dest_bytes)
+                        && fd_bytes.get(dest_bytes.len()) == Some(&b'/')
+                    {
+                        blocked_by = Some(fd);
+                        break 'probe;
+                    }
+                }
+            }
+            if let Some(fd) = blocked_by {
+                io_errors.push((
+                    i,
+                    format!(
+                        "Cannot create {} : errno=21 : Is a directory : the dir {} carved by the run's own member holds this path : the member is skipped (7zz keeps going: the unaffected members land)",
+                        dest.display(),
+                        fd.display()
+                    ),
+                ));
+                targets[i] = Some(crate::read::ExtractTarget::Digest(std::sync::Arc::new(
+                    std::sync::Mutex::new(crate::read::DigestAcc::default()),
+                )));
+                continue;
+            }
             'probe: for j in 0..i {
                 if files_meta[j].is_dir {
                     continue;
@@ -3983,6 +4047,19 @@ fn extract_file_targets(
             // face stays for the truly-orphan dirs.
             for (j, fm) in files_meta.iter().enumerate() {
                 if j >= i || fm.is_dir {
+                    continue;
+                }
+                if fm
+                    .attributes
+                    .is_some_and(|raw| ((raw >> 16) & 0o170000) == 0o120000 || raw & 0x400 != 0)
+                {
+                    // (R63-B2) a LINK member's dest is never carved tree:
+                    // its slot refuses or lands a SYMLINK — nothing ever
+                    // materializes under it, and the lander's r62-B2
+                    // parent paint leaves the ancestor dir EMPTY. Counting
+                    // the slot as a holder false-positived the 'the dir
+                    // holds the member' skip on the painted-dir face where
+                    // z23's -y overwrites the dir with the file (rc 0).
                     continue;
                 }
                 if let Some(fd) = safe_output_path(
@@ -10226,6 +10303,183 @@ mod tests {
                 la.as_os_str().as_encoded_bytes(),
                 &want[..],
                 "r62-B2 real: the La arrow = z23's fold"
+            );
+        }
+    }
+
+    // Round-63: (B1) a dir member whose path collides with a later file
+    // member's own path = the dir materializes FIRST at its entry position
+    // (the carved D:b + D:b/x) and the later file `b` refuses per-member
+    // (their -y row lands nothing for b; z23's no-y prompt face = ours at
+    // the standing rc-1). (B2) the lander-painted dirs behave like real
+    // dirs on both faces: the later file overwrites rc 0 with the honest
+    // line (the false 'the dir holds the member' skip receded with the
+    // link-members-never-hold guard), and the later link refuses with the
+    // standing replace wording. (B3) the WSL target = z23's single law:
+    // every '\' converts to '/' at the decode (lead-`\` = the '/…' lead
+    // refusal, '..\x' = the ../x final-0 refusal, 'a\b' = a/b, 'C:\x' =
+    // C:/x). Fixes + fixtures ride the same commit; rc rides the standing
+    // ours-1-on-their-2 law.
+    #[test]
+    fn r63_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        let extract = |fixture: &str| -> (std::path::PathBuf, bool, TempDir) {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            let err = outcome.is_err();
+            (out, err, dir)
+        };
+        // (B1) the dir member's materialization leads the file's refusal.
+        for fixture in ["r63_b1_childdir.7z", "r63_b1_real_rn_dirchild.7z"] {
+            let (out, err, _keep) = extract(fixture);
+            assert!(err, "r63-B1: {fixture} records rc-1");
+            assert!(
+                out.join(nb(b"b")).is_dir(),
+                "r63-B1: {fixture} creates the dir b"
+            );
+            assert!(
+                out.join(nb(b"b")).join(nb(b"x")).is_dir(),
+                "r63-B1: {fixture} creates the dir b/x"
+            );
+            assert!(
+                !out.join(nb(b"b")).is_file(),
+                "r63-B1: {fixture} never lands the file b"
+            );
+        }
+        {
+            let (out, err, _keep) = extract("r63_b1_childdir2.7z");
+            assert!(err);
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(out.join(nb(b"b")).join(nb(b"x")).is_dir());
+            assert!(out.join(nb(b"b")).join(nb(b"x")).join(nb(b"y")).is_dir());
+            assert!(!out.join(nb(b"b")).is_file());
+        }
+        {
+            // the dir-first law + the UNRELATED sibling keeps landing
+            // (z23's -y shape).
+            let (out, err, _keep) = extract("r63_b1_childdir_sib.7z");
+            assert!(err);
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(out.join(nb(b"b")).join(nb(b"x")).is_dir());
+            assert!(!out.join(nb(b"b")).is_file());
+            assert!(out.join(nb(b"z")).is_file());
+        }
+        {
+            // deepdir [a/b/c/d ...]: the whole chain carves at entry
+            // order.
+            let (out, err, _keep) = extract("r63_b1_deepdir.7z");
+            assert!(err);
+            for p in [
+                std::path::PathBuf::from("a"),
+                std::path::PathBuf::from("a/b"),
+                std::path::PathBuf::from("a/b/c"),
+                std::path::PathBuf::from("a/b/c/d"),
+            ] {
+                assert!(out.join(&p).is_dir(), "r63-B1 deepdir: {p:?} is a dir");
+            }
+            assert!(
+                !out.join(nb(b"a")).join(nb(b"b")).is_file(),
+                "r63-B1 deepdir: no file at a/b"
+            );
+        }
+        // (B2) the painted-dir walks: the file overwrites rc-0-style (+
+        // with the honest line, no false skip); the painted dirs stay
+        // z23's shapes at the dangerous slots; the link face refuses.
+        {
+            let (out, err, _keep) = extract("r63_b2_reap_deep.7z");
+            assert!(err, "r63-B2 reap_deep records rc-1 (the typed stop)");
+            assert!(
+                out.join(nb(b"a")).is_file(),
+                "r63-B2 reap_deep: the file a overwrites the painted dir"
+            );
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(out.join(nb(b"b")).join(nb(b"c")).is_dir());
+            assert!(
+                !out.join(nb(b"z")).exists(),
+                "r63-B2 reap_deep: the later members never offered past the stop"
+            );
+        }
+        {
+            let (out, err, _keep) = extract("r63_b2_reap_then_linkabort.7z");
+            assert!(err);
+            assert!(out.join(nb(b"a")).is_file());
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(
+                !out.join(nb(b"b")).is_file() && std::fs::read_link(out.join(nb(b"b"))).is_err(),
+                "r63-B2 linkabort: no link lands at the painted dir b"
+            );
+        }
+        {
+            let (out, err, _keep) = extract("r63_b2_reap_then_linkabort_sib.7z");
+            assert!(err);
+            assert!(out.join(nb(b"a")).is_file());
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(
+                !std::fs::read_link(out.join(nb(b"b"))).is_ok(),
+                "r63-B2 sib: the link face refuses at the painted dir"
+            );
+        }
+        // (B3) the WSL conversion law = z23's rows byte-for-byte.
+        {
+            let (out, err, _keep) = extract("r63_b3_wsl_dang_rel.7z");
+            assert!(err, "r63-B3 wsl_dang_rel: z23's rc-2 face at ours-1");
+            let la = std::fs::read_link(out.join(nb(b"s2"))).unwrap();
+            assert_eq!(
+                la.as_os_str().as_encoded_bytes(),
+                b"a/b",
+                "r63-B3: the WSL \\ converts to / at the landing"
+            );
+            assert!(
+                !out.join(nb(b"s1")).exists(),
+                "r63-B3: the other member rides z23's refusal"
+            );
+        }
+        {
+            let (out, err, _keep) = extract("r63_b3_wsl_lead_dotdot.7z");
+            assert!(err, "r63-B3 wsl_lead_dotdot: z23's rc-2 face");
+            assert!(
+                out.join(nb(b"tgt")).is_file(),
+                "r63-B3: the unaffected member lands"
+            );
+            assert!(
+                std::fs::read_link(out.join(nb(b"s1"))).is_err()
+                    && std::fs::read_link(out.join(nb(b"s2"))).is_err(),
+                "r63-B3: the lead-\\ and the ..\\ escapes refuse (z23's law)"
+            );
+        }
+        {
+            let (out, err, _keep) = extract("r63_b3_wsl_lead_rel.7z");
+            assert!(err);
+            assert!(out.join(nb(b"tgt")).is_file());
+            let la = std::fs::read_link(out.join(nb(b"s2"))).unwrap();
+            assert_eq!(
+                la.as_os_str().as_encoded_bytes(),
+                b"a/b",
+                "r63-B3: a\\b lands a/b like z23"
+            );
+            assert!(
+                std::fs::read_link(out.join(nb(b"s1"))).is_err(),
+                "r63-B3: the lead-\\ face refuses like z23"
+            );
+        }
+        // (N1) the real 7zz-a -snl + rn archive with the dangling dir
+        // child: z23's -y shape lands b as the file.
+        {
+            let (out, err, _keep) = extract("r63_n1_real_rn_dangchild.7z");
+            assert!(err);
+            assert!(
+                out.join(nb(b"b")).is_file(),
+                "r63-N1: the dangerous child's real-rn face = z23's -y tree"
             );
         }
     }
