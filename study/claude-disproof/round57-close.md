@@ -37,8 +37,9 @@ flag-word faces).
 
 ## This close's receipt — the fix lane tip (premerge)
 
-`zfleet probe --rows all` at the fix57 lane tip: 9/9 rows `counts=[0]`
-with `a4_compound [23, 3, 3, 1760]` (trio, filled at push).
+`zfleet probe --rows all` at the fix57 lane tip `8424c53`: 9/9 rows
+`counts=[0]` with `a4_compound [23, 3, 3, 1760]` (trio
+`zfleet-DL-8424c53-1797992523`, digest `289f7cc443cee5d0`).
 
 ## NOT COUNTED (the standing notes, banked with the re-break receipt)
 
