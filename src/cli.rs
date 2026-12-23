@@ -1706,26 +1706,33 @@ fn apply_dir_entry_mode(dest: &Path, attrs: Option<u32>, umask: Option<u32>) -> 
 ///    constant; the extract never widens a landing beyond what the
 ///    user's own mask produces.
 ///
-/// The value is measured ONCE per extract run (the round-35 cache) and
-/// threaded through the dir-mode sites.
+/// The value is memoized ONCE PER PROCESS (a `OnceLock`): the first
+/// caller initializes it and every later caller — including CONCURRENT
+/// ones (the parallel test harness runs many extractions in one process)
+/// — reads the same value without touching the syscall again. The old
+/// per-run dance raced the two-instruction `umask(0)`+restore window
+/// against another run's read, and a reader landing inside the window
+/// returned 000 (the round-52-B3 macOS CI flake: one extract landed 0644
+/// while the other recorded the mask 000 and created 0666).
 fn extract_umask() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    if let Some(mask) = procfs_umask() {
-        return Some(mask);
-    }
-    #[cfg(unix)]
-    unsafe {
-        // The classic dance: read the mask, put it back. The pair is the
-        // only effect and it is thread-hostile only transiently (the set
-        // window is two instructions wide); the callers hold it once per
-        // run, before any decode threads spawn. mode_t is u32 on Linux,
-        // u16 on macOS — from() covers both.
-        let old = libc::umask(0o000);
-        libc::umask(old);
-        Some((old as u32) & 0o777)
-    }
-    #[cfg(not(unix))]
-    None
+    static MASK: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = procfs_umask() {
+            return Some(mask);
+        }
+        #[cfg(unix)]
+        unsafe {
+            // The classic dance: read the mask, put it back. mode_t is u32
+            // on Linux, u16 on macOS — from() covers both. The dance runs
+            // exactly once per process now (inside the OnceLock init).
+            let old = libc::umask(0o000);
+            libc::umask(old);
+            Some((old as u32) & 0o777)
+        }
+        #[cfg(not(unix))]
+        None
+    })
 }
 
 /// Linux: the `Umask:` line of /proc/self/status (octal, no leading 0o).
@@ -2126,12 +2133,18 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
     StoredLinkFace::NotLink
 }
 
-/// The DANGEROUS-target gate (7zz's refusal, the r53-r59 receipts): bare
+/// The DANGEROUS-target gate (7zz's refusal, the r53-r60 receipts): bare
 /// dot targets (`.`, `./` — R54-B2, both builds refuse), absolute targets
-/// and the '..'-ESCAPE walk (R59-B1/B2: 23.01's fitted low-water law) are
-/// refused; safe relative links land. The target rides as RAW OS bytes
-/// (R54-B3).
-fn stored_link_dangerous(target: &[u8], prefix_depth: usize, abs_form: bool) -> bool {
+/// and (non-unix) backslash targets and the '..'-ESCAPE walk (R59-B1/B2:
+/// 23.01's fitted low-water law) are refused; safe relative links and
+/// (R60-B2) unix-typed backslash targets land. The target rides as RAW OS
+/// bytes (R54-B3).
+fn stored_link_dangerous(
+    target: &[u8],
+    prefix_depth: usize,
+    abs_form: bool,
+    unix_typed: bool,
+) -> bool {
     // (R55-B1) their rule: a target with NO REAL NAME in it is dangerous
     // — '.'/'./' are only the exact spellings; `./.`, `././`, `.//`,
     // `.//.`, `./././`, `.///` and the real-snl `. /.`-family all refuse
@@ -2144,7 +2157,14 @@ fn stored_link_dangerous(target: &[u8], prefix_depth: usize, abs_form: bool) -> 
     if !has_real_name {
         return true;
     }
-    if target.starts_with(b"/") || target.starts_with(b"\\") {
+    // (R60-B2) the lead laws are PER-TYPE: an ABSOLUTE unix target ('/',
+    // any type) stays dangerous; a LEADING BACKSLASH is a WINDOWS-form
+    // face (the WSL conversion path rides it — ours keeps z23's refusal
+    // stance there) — the UNIX-TYPED form lands the stored bytes AS-IS
+    // (backslash is an ordinary POSIX name char: both builds land `\tgt`,
+    // `\`, `\..\..\etc`, `\\srv\share` rc 0; the real `a -snl` trees hit
+    // it without crafting).
+    if target.starts_with(b"/") || (!unix_typed && target.starts_with(b"\\")) {
         return true;
     }
     // (R59-B1/B2) the '..' gate = 23.01's measured WALK (the sonnet's
@@ -2282,7 +2302,7 @@ fn apply_stored_link_landing(
             // ABS forms walk from 0 — the r58 ABS lead-'..' special case
             // is a sub-case of the low-water rule now (their d_nest_jn_upsub
             // face refuses, the top_jn_inup arrow lands).
-            if stored_link_dangerous(&dangerous_target, prefix_depth, abs_form) {
+            if stored_link_dangerous(&dangerous_target, prefix_depth, abs_form, unix) {
                 // the refusal: no landing, the member is skipped, the run
                 // continues (their keep-going law face: even when ALL other
                 // members landed the run exits with the error set). The
@@ -2295,34 +2315,49 @@ fn apply_stored_link_landing(
                 )));
             }
             if abs_form && !target.starts_with(b"/") {
-                // (R58-B2/R59) the junction/flags0-ABS join NORMALIZES the
-                // dot components lexically — their `x/../tgt` face lands
-                // the arrow `<OUT>/tgt` (folded), not the raw joined text
-                // (the r58_b2_top_jn_inup face). The base = the resolved
-                // OUT (absolute); '..' pops lexically — the gate above
-                // already refused every walk that would floor below OUT,
-                // so the pop cannot underflow the base.
+                // (R58-B2/R59/R60-B1) the junction/flags0-ABS JOIN = z23's
+                // measured text law: only the '.' components fold (each
+                // dot collapses with ONE adjacent separator cell — their
+                // dottrail face `tgt/./` lands `<OUT>/tgt/`) and the '..'
+                // components pop (their `x\..\\tgt` face pops `x`, leaving
+                // `<OUT>//tgt`), while the EMPTY segments and any trailing
+                // separator ride VERBATIM (their `a//` lands `<OUT>/a//`,
+                // the trail faces land `<OUT>/tgt/` — z25 collapses the
+                // doubles, the split law banks ours = z23; the r58
+                // components()-join stripped both = neither build). The
+                // walk gate already refused every floor below OUT, so the
+                // pop never underflows the base.
                 let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
-                let mut stack: Vec<Vec<u8>> = base
-                    .components()
-                    .map(|c| c.as_os_str().as_encoded_bytes().to_vec())
-                    .collect();
-                for c in std::path::Path::new(std::ffi::OsStr::from_bytes(&target)).components() {
-                    use std::path::Component::*;
-                    match c {
-                        CurDir => {}
-                        ParentDir => {
-                            stack.pop();
+                enum Slot {
+                    Name(Vec<u8>),
+                    Empty,
+                }
+                let mut slots: Vec<Slot> = Vec::new();
+                for c in target.split(|&b| b == b'/') {
+                    if c.is_empty() {
+                        slots.push(Slot::Empty);
+                    } else if c == b"." {
+                        if matches!(slots.last(), Some(Slot::Empty)) {
+                            slots.pop();
                         }
-                        RootDir | Prefix(_) => {} // the base carries the root
-                        Normal(n) => stack.push(n.as_encoded_bytes().to_vec()),
+                    } else if c == b".." {
+                        // the tail-Empty pop is the unmeasured `a//../b`
+                        // cell — the pop eats the slot (noted in the close
+                        // receipt); the walk gate guarantees the pop never
+                        // touches the base.
+                        let _ = slots.pop();
+                    } else {
+                        slots.push(Slot::Name(c.to_vec()));
                     }
                 }
-                let mut joined = std::path::PathBuf::new();
-                for seg in &stack {
-                    joined.push(std::ffi::OsStr::from_bytes(seg));
+                let mut arrow = base.as_os_str().as_encoded_bytes().to_vec();
+                for slot in &slots {
+                    arrow.push(b'/');
+                    if let Slot::Name(n) = slot {
+                        arrow.extend_from_slice(n);
+                    }
                 }
-                target = joined.as_os_str().as_encoded_bytes().to_vec();
+                target = arrow;
             }
             std::path::Path::new(dest)
                 .parent()
@@ -9826,6 +9861,296 @@ mod tests {
     // measured on 7zz 23 (+ 25 for the split rc note); ours = z23
     // row-for-row. The ERR faces print the dangerous wording for the raw
     // target and land NOTHING; the through face lands the pwn sibling.
+    // Round-60: (B1) the ABS-join text law — the arrow keeps z23's EXACT
+    // shape: only '.' folds (with one adjacent separator cell) and '..'
+    // pops; the EMPTY segments and any trailing separator ride VERBATIM
+    // (`tgt\` lands `<OUT>/tgt/`, `a//` would land `<OUT>/a//`, the dbl
+    // `x\..\\tgt` lands `<OUT>//tgt` — z25 collapses the doubles, the
+    // split law banks ours = z23). (B2) the lead-backslash law is
+    // per-type: the UNIX-typed form lands the stored bytes AS-IS (both
+    // builds rc 0; the real `a -snl` trees hit it) — the WSL form keeps
+    // its refusal (z23 converts `\`→`/` and refuses; ours = z23's
+    // stance). Every pin measured on both builds row-for-row before the
+    // fix.
+    #[test]
+    fn r60_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the trailing-separator faces: the arrow keeps the trailing
+        // `/` (the r58 components-join stripped it = neither build).
+        for fixture in [
+            "r60_b1_top_jn_trail.7z",
+            "r60_b1_top_sym0_trail.7z",
+            "r60_b1_top_sym0_dottrail.7z",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{fixture} lands rc0");
+            let want = std::fs::canonicalize(&out)
+                .unwrap()
+                .join("tgt")
+                .to_string_lossy()
+                .into_owned()
+                + "/";
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s")))
+                    .unwrap()
+                    .to_string_lossy(),
+                want,
+                "r60-B1: {fixture} keeps z23's trailing separator"
+            );
+        }
+        // (B1) the dir-trail face: `<OUT>/dir/` with the sibling file.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r60_b1_top_jn_dirtrail.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out)
+                .unwrap()
+                .join("dir")
+                .to_string_lossy()
+                .into_owned()
+                + "/";
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s")))
+                    .unwrap()
+                    .to_string_lossy(),
+                want,
+                "r60-B1: the dirtrail face keeps the trailing separator"
+            );
+            assert!(
+                out.join(nb(b"dir")).join(nb(b"x")).is_file(),
+                "r60-B1: the dir/x sibling lands"
+            );
+        }
+        // (B1) the nested trail: junction member sub/s with the target
+        // `sub\tgt\` folds to `<OUT>/sub/tgt/`.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r60_b1_n1_jn_trail.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out)
+                .unwrap()
+                .join(nb(b"sub"))
+                .join(nb(b"tgt"))
+                .to_string_lossy()
+                .into_owned()
+                + "/";
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"sub")).join(nb(b"s")))
+                    .unwrap()
+                    .to_string_lossy(),
+                want,
+                "r60-B1: the nested trail arrow keeps the trailing separator"
+            );
+        }
+        // (B1) the dbl face: `x\..\\tgt` pops `x`, keeps BOTH empties'
+        // separators — the arrow `<OUT>//tgt` (z25 refuses this cell — the
+        // split law banks ours = z23's landing).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r60_b1_top_jn_dbl.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            let arrow = got.as_os_str().as_encoded_bytes();
+            let canon = std::fs::canonicalize(&out)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let want: Vec<u8> = canon.into_iter().chain(*b"//tgt").collect();
+            assert_eq!(
+                arrow,
+                &want[..],
+                "r60-B1: the dbl face keeps the EMPTY separator cell verbatim"
+            );
+        }
+        // (B2) the unix backslash faces: BOTH builds land the stored
+        // bytes verbatim rc 0 — the unix-typed form takes NO backslash
+        // gate.
+        for (fixture, want) in [
+            ("r60_b2_top_unix_bstgt.7z", vec![b'\\', b't', b'g', b't']),
+            ("r60_b2_top_unix_bs.7z", vec![b'\\']),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{fixture} lands rc0 on ours");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s")))
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                &want[..],
+                "r60-B2: {fixture} lands the stored bytes verbatim"
+            );
+        }
+        // (B2) the nested up-backslash and the UNC shape.
+        for (fixture, path, want) in [
+            (
+                "r60_b2_n1_unix_bsup.7z",
+                ("sub", "s"),
+                vec![
+                    b'\\', b'.', b'.', b'\\', b'.', b'.', b'\\', b'e', b't', b'c',
+                ],
+            ),
+            (
+                "r60_b2_top_unix_unc.7z",
+                ("", "s"),
+                vec![
+                    b'\\', b'\\', b's', b'r', b'v', b'\\', b's', b'h', b'a', b'r', b'e',
+                ],
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS, "{fixture} lands rc0");
+            let dest = if path.0.is_empty() {
+                out.join(nb(path.1.as_bytes()))
+            } else {
+                out.join(nb(path.0.as_bytes())).join(nb(path.1.as_bytes()))
+            };
+            assert_eq!(
+                std::fs::read_link(&dest)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                &want[..],
+                "r60-B2: {fixture} lands the stored bytes verbatim"
+            );
+        }
+        // (B2 real) the real `7zz a -snl` tree: every link lands bytes
+        // verbatim (bs1 `\tgt`, bs2 `\`, bs3 `\..\..\etc`, sub/bs4
+        // `\\srv\share` = z23's exact tree).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r60_real_backslash.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let check = |path: &[u8], want: &Vec<u8>| {
+                let p = out.join(std::ffi::OsStr::from_bytes(path));
+                std::fs::read_link(&p)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    == &want[..]
+            };
+            assert!(check(b"bs1", &vec![b'\\', b't', b'g', b't']));
+            assert!(check(b"bs2", &vec![b'\\']));
+            assert!(check(
+                b"bs3",
+                &vec![b'\\', b'.', b'.', b'\\', b'.', b'.', b'\\', b'e', b't', b'c']
+            ));
+            let sub_bs4 = std::fs::read_link(out.join(nb(b"sub")).join(nb(b"bs4"))).unwrap();
+            assert_eq!(
+                sub_bs4.as_os_str().as_encoded_bytes(),
+                vec![b'\\', b'\\', b's', b'r', b'v', b'\\', b's', b'h', b'a', b'r', b'e']
+                    .as_slice(),
+                "r60-B2 real: the sub/bs4 UNC link lands verbatim"
+            );
+            assert!(
+                out.join(nb(b"tgt")).is_file(),
+                "r60-B2 real: the plain sibling lands"
+            );
+        }
+        // (B2 split) the WSL backslash face keeps the refusal (z23
+        // converts `\`→`/` and walks — the dangerous face; z25 lands the
+        // wrong-way raw — ours = z23's stance, nothing lands).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r60_b2_top_wsl_bstgt.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(!out.join(nb(b"s")).symlink_metadata().is_ok());
+            assert!(
+                matches!(outcome, Err(ref t) if t.contains("Dangerous link path was ignored : s : ")),
+                "r60-B2: the WSL backslash face keeps the dangerous refusal"
+            );
+        }
+    }
+
     #[test]
     fn r59_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
