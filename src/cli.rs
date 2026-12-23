@@ -9826,7 +9826,19 @@ mod tests {
             }
         }
         // (B4) the 4096 cutoff: at/above 4096 = the regular file (rc Ok);
-        // below = the link (4095 unix / 4092 windows measured).
+        // below = the link (4095 unix / 4092 windows measured). The face is
+        // fs-hosted at the CUT region: a filesystem whose symlink target
+        // cap sits below 4096 (macos APFS, ENAMETOOLONG 63) cannot create
+        // the below-cutoff link — the capability probe gates the link-side
+        // faces while the raw-bytes side runs everywhere.
+        let big_link_ok = {
+            let d = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(
+                std::path::Path::new(&"t".repeat(4095)),
+                d.path().join("probe"),
+            )
+            .is_ok()
+        };
         {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("t.7z");
@@ -9848,7 +9860,7 @@ mod tests {
                 "r56-B4: the 4096-byte unix link lands AS A FILE (theirs)"
             );
         }
-        {
+        if big_link_ok {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("t.7z");
             std::fs::write(&archive, load_r37_fixture("r56_b4_link4095.7z")).unwrap();
@@ -9877,7 +9889,7 @@ mod tests {
                 "r56-B4: 4095 still lands the LINK (the exact continuation)"
             );
         }
-        {
+        if big_link_ok {
             let dir = TempDir::new().unwrap();
             let archive = dir.path().join("t.7z");
             std::fs::write(&archive, load_r37_fixture("r56_b4_link4096_dang.7z")).unwrap();
