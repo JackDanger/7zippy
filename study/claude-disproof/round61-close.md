@@ -24,6 +24,20 @@ banked rc law.
 
 ## This close's receipt — merged main b3bfa4b
 
-`zfleet probe --rows all` at `b3bfa4b`: 9/9 rows `counts=[0]` with
-`a4_compound [23, 3, 3, 1760]` (trio `zfleet-DL-b3bfa4b-1798028822`, digest
-`d7fb748a8bc3b64b`). The lane's pre-merge receipt rode the PR.
+## This close's receipt — fix61 lane tip
+
+`zfleet probe --rows all` at `36c142e` (p19 rebuilt detached at the
+pushed fix61 tip): 9/9 rows `counts=[0]` with `a4_compound [23, 3, 3,
+1760]` (trio `zfleet-DL-36c142e-1798027589`, digest `aaf0cd8956db5f8b`,
+banked at docs/board/fleet-receipts/).
+
+## Gates
+
+- fmt/clippy -D warnings clean; battery 414/0/2 (lib 413 + the doc
+  test); m1 diff-0 vs the round-50 golden; cap diff-0; dmx diff-0
+  150/150;
+- the oo differential vs the fix60-tip build (their receipt's own
+  binary ead7915b…): 8868 faces, 3 movers on ONE archive (B_xd_x) =
+  ours-new lands z23's exact tree `x/_` (z23 measured the same tree rc
+  2; the fix60 build was MISSING x/_) — an improvement mover, every
+  other archive untouched.
