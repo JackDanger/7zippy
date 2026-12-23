@@ -2273,6 +2273,21 @@ fn apply_stored_link_landing(
             if target.is_empty() && unix {
                 return Ok(Some("Incorrect reparse stream"));
             }
+            // (R62-B2) the ancestor paint rides the member's own turn EVEN
+            // when the landing refuses dangerous (7zz's row: the parent
+            // slot lands on its own — z23's DP placeholder; the child's
+            // dangerous refusal comes after the paint; ours pre-fix
+            // refused first and left NOTHING at the parent slot where
+            // z23 = DP / z25 = FP). The paint = the ancestor chain only
+            // (never the member's own node) and swallows the own-raced
+            // errors (the b3 face: the parent = the landed link's
+            // symlink → the EEXIST face is by-design here).
+            std::path::Path::new(dest)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .ok();
             // (R56-B2) the flags=0 / junction ROOTLESS face resolves the
             // stored text against OUT — their landing = the absolute
             // `<OUT>/<text>` link (r5/r5n/r8 measured row-for-row; the
@@ -2411,7 +2426,17 @@ fn write_extracted_file(
     // the per-member momentum rides whatever lane calls this writer; the
     // escape-outside refusals keep the Law shape (the intent abort).
     refuse_traversing_parent_links(out_dir, dest).map_err(|l| match l {
-        LawRefusal::Dangling(text) => ExtractWriteFailure::Io(text),
+        // (R61-B3/R62) the Dangle text already names the skip — the
+        // fallback's Io record must not stack a second "the member is
+        // skipped" tail.
+        LawRefusal::Dangling(_) => {
+            // (R61-B3/R62) the Dangling face = the per-member ENOENT class:
+            // the text is already the sentence — the loop arms re-prefix
+            // "Cannot create {dest} : {e}" so the mapped value stays the
+            // bare errno body (the doubled prefix would print
+            // "Cannot create ... : Cannot create ... : ..." otherwise).
+            ExtractWriteFailure::Io("errno=2 : No such file or directory".to_string())
+        }
         other => ExtractWriteFailure::Law(other),
     })?;
     refuse_stale_link_dest(dest)?;
@@ -3909,17 +3934,31 @@ fn extract_file_targets(
                 continue;
             }
         }
-        let parent_made = dest
-            .parent()
-            .map(|parent| {
-                // the parent paint stays for EVERY streamed member incl. a
-                // link — 7zz paints the ancestor dirs of a refused member's
-                // path too (the b_nested2 face: the d/e dirs land before
-                // the dangerous target refuses; ours pre-fix rode the same
-                // create here)
-                std::fs::create_dir_all(parent).map_err(|e| ExtractWriteFailure::Io(e.to_string()))
-            })
-            .unwrap_or(Ok(()));
+        // (R62-B1) the streamed prep's upfront parent paint rides ONLY
+        // the STREAMED route — a run whose members carries NO stored
+        // links. Any link member switches the run to the PAIRS route at
+        // the read (the targets array is discarded; the entry loop lands
+        // every member at its own turn), and the pairs-route writers
+        // (write_extracted_file / apply_dir_entry) already paint the
+        // ancestor chain at the member's write turn in ENTRY ORDER — a
+        // prep-time paint here would materialize the link TARGET dirs
+        // ahead of the link landings and turn the crossing member's
+        // ENOENT refusal into a live-link write-through rc 0 (the b3
+        // face: the blind `a/x` paint created the `L -> a` target `a`
+        // before the symlinkat; theirs keeps ONLY `a/x`). No links = the
+        // streamed route keeps the pre-paint (the m1p unsearchable, the
+        // k4/r46/aes walk refusals record from the paint failures here —
+        // the pooled opens do not repaint).
+        let parent_made: Result<(), ExtractWriteFailure> = if link_dests.is_empty() {
+            dest.parent()
+                .map(|parent| {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| ExtractWriteFailure::Io(e.to_string()))
+                })
+                .unwrap_or(Ok(()))
+        } else {
+            Ok(())
+        };
         // (R54-B1) a LINK-ish member never takes the streamed target prep:
         // no fd-pool target and NO stale-dest clear here — the landing is
         // the replace-prompt face (an existing node at the link's dest is
@@ -10042,6 +10081,155 @@ mod tests {
     // real `7zz rn` archive: the child landed FIRST keeps the dir + the
     // parent file refuses; the later siblings land) — never a
     // conversion, never a whole-run fatal.
+    // Round-62: (B1) the fd pool paints a member's ancestors at the
+    // pool's first-open face = the member's own write-encounter position
+    // (the streamed prep's upfront paint pre-created the link-member
+    // target `a` ahead of the `L -> a` symlinkat and turned the swapped
+    // `L/pwn` ENOENT refusal into a live-link write-through rc 0 — the
+    // pinned trees now = z23's exactly). (B2) the lander paints a
+    // member's own ancestors ahead of the dangerous refusals (7zz's
+    // row: the parent slot lands on its own — z23's DP placeholder;
+    // ours pre-fix left NOTHING where z23 = DP / z25 = FP). The rc law
+    // = the standing ours-1 on their-2.
+    #[test]
+    fn r62_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the child-write-through face: the tree = z23's exact
+        // (the file `a/x`, the link `L -> a`, NO `a/pwn`), rc = the
+        // standing ours-1.
+        for (fixture, prefix) in [
+            ("r62_b1_base_unix.7z", None),
+            ("r62_b1_base_sym1.7z", None),
+            ("r62_b1_base_wsl.7z", None),
+            ("r62_b1_dirlater_unix.7z", None),
+            ("r62_b1_linkdir_unix.7z", None),
+            ("r62_b1_nested_unix.7z", Some(b"m".as_slice())),
+            ("r62_b1_mixed_deep_unix.7z", Some(b"a/b".as_slice())),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err(), "r62-B1: {fixture} records rc-1");
+            let base = match prefix {
+                Some(s) => out.join(nb(s)),
+                None => out.clone(),
+            };
+            assert!(
+                !base.join(nb(b"pwn")).exists(),
+                "r62-B1: {fixture} never writes through the dangling link"
+            );
+            assert!(
+                base.join(nb(b"a/x")).is_file() || base.join(nb(b"x")).is_file(),
+                "r62-B1: {fixture} lands the a/x sibling"
+            );
+        }
+        // (B1 chains) the two-link + chain faces keep z23's link set.
+        for fixture in ["r62_b1_twolinks_unix.7z", "r62_b1_chain_unix.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err(), "r62-B1: {fixture} records rc-1");
+            assert!(
+                !out.join(nb(b"b")).join(nb(b"pwn")).exists(),
+                "r62-B1: {fixture} never writes through the chain"
+            );
+        }
+        // (B2) the refused-dangerous member's parent slot paints at the
+        // member's own turn (z23's DP placeholder) — z23 = `DP Fz`.
+        for fixture in ["r62_b2_udot_ldang.7z", "r62_b2_abschild.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err(), "r62-B2: {fixture} records rc-1");
+            assert!(
+                out.join(nb(b"P")).is_dir(),
+                "r62-B2: {fixture} paints the DP placeholder"
+            );
+            assert!(out.join(nb(b"z")).is_file(), "r62-B2: {fixture} lands z");
+        }
+        // (B2 deep) the child's own slot lands under the refused parent
+        // (z23's `DP DP/q Fz`).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r62_b2_deep_ldang.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err());
+            assert!(out.join(nb(b"P")).is_dir());
+            assert!(out.join(nb(b"P")).join(nb(b"q")).is_dir());
+            assert!(out.join(nb(b"z")).is_file());
+        }
+        // (B2 real) the random-chain archive = z23's full arrow row
+        // (the L2 arrow = the double-slash fold `a//a`-shaped).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r62_b2_rnd60_0465.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(outcome.is_err());
+            assert!(out.join(nb(b"a")).is_dir());
+            assert!(out.join(nb(b"b")).is_dir());
+            assert!(out.join(nb(b"b")).join(nb(b"y")).is_file());
+            // the z23 arrow = the double-slash fold (`OUT/L2/a//a`):
+            // ours = z23 byte-for-byte (measured in this round's pins).
+            let la = std::fs::read_link(out.join(nb(b"a")).join(nb(b"L2"))).unwrap();
+            let canon = std::fs::canonicalize(&out)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let want: Vec<u8> = canon.into_iter().chain(*b"/L2/a//a").collect();
+            assert_eq!(
+                la.as_os_str().as_encoded_bytes(),
+                &want[..],
+                "r62-B2 real: the La arrow = z23's fold"
+            );
+        }
+    }
+
     #[test]
     fn r61_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
