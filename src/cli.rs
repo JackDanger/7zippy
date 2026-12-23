@@ -1995,7 +1995,11 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
             // the unix symlink: the stored bytes ARE the target text; they
             // ride RAW (R54-B3 — no lossy U+FFFD; the band discipline
             // un-escapes a 7zz-a-crafted target back to its raw bytes).
-            return StoredLinkFace::LinkUnix(crate::container::header::unescape_ef_band(data));
+            // (R58-B1) the LINK TARGET is NOT a member name — the stored
+            // bytes land AS-IS (the band characters survive as their own
+            // UTF-8 on both builds; the r54-B3 fix conflated the
+            // member-name un-escape with the target text).
+            return StoredLinkFace::LinkUnix(data.to_vec());
         }
         if raw & REPARSE_FLAG != 0 && !data.is_empty() {
             // the Windows reparse buffer: Tag u32, len u16, reserve u16,
@@ -2104,7 +2108,9 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
                     if len_field_ok && data.len() >= 12 {
                         let ver = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                         if ver == 2 {
-                            let mut text = crate::container::header::unescape_ef_band(&data[12..]);
+                            // (R58-B1) the WSL target bytes land AS-IS (no
+                            // band un-escape on the target text).
+                            let mut text = data[12..].to_vec();
                             if let Some(nul) = text.iter().position(|&b| b == 0) {
                                 text.truncate(nul);
                             }
@@ -2120,11 +2126,12 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
     StoredLinkFace::NotLink
 }
 
-/// The DANGEROUS-target gate (7zz's refusal, the r53/r54 receipts): bare
-/// dot targets (`.`, `./` — R54-B2, both builds refuse), absolute targets
-/// and any '..' component are refused; safe relative links land. The
-/// target rides as RAW OS bytes (R54-B3).
-fn dangerous_stored_link(target: &[u8]) -> bool {
+/// The DANGEROUS-target gate (7zz's refusal, the r53/r54/r58 receipts):
+/// bare dot targets (`.`, `./` — R54-B2, both builds refuse), absolute
+/// targets and the '..'-count law (R58-B2: ups >= real names) are
+/// refused; safe relative links land. The target rides as RAW OS bytes
+/// (R54-B3).
+fn stored_link_dangerous(target: &[u8]) -> bool {
     // (R55-B1) their rule: a target with NO REAL NAME in it is dangerous
     // — '.'/'./' are only the exact spellings; `./.`, `././`, `.//`,
     // `.//.`, `./././`, `.///` and the real-snl `. /.`-family all refuse
@@ -2140,7 +2147,30 @@ fn dangerous_stored_link(target: &[u8]) -> bool {
     if target.starts_with(b"/") || target.starts_with(b"\\") {
         return true;
     }
-    target.split(|&b| b == b'/').any(|c| c == b"..")
+    // (R58-B2) the '..' gate = 23.01's measured law, TARGET-LOCAL: the
+    // count of '..' components must be strictly less than the count of
+    // REAL-NAME components — `../sub/tgt` (1<2) and `x/../tgt` (1<2)
+    // land (their r58_b2 faces row-for-row); `../tgt` (1>=1), `../esc`
+    // (1>=1) and `sub/../../esc` (2>=1) refuse as the standing escapes
+    // (the member's dir prefix plays no part — their nested face
+    // refuses `../tgt` like their top face does).
+    link_target_escapes_out(target)
+}
+
+/// (R58-B2) the 23.01 measured count law: a `..` target lands only when
+/// the number of '..' components is strictly less than the number of
+/// real-name components in the target text itself.
+fn link_target_escapes_out(target: &[u8]) -> bool {
+    let mut ups = 0usize;
+    let mut names = 0usize;
+    for c in target.split(|&b| b == b'/') {
+        if c == b".." {
+            ups += 1;
+        } else if !c.is_empty() && c != b"." {
+            names += 1;
+        }
+    }
+    ups > 0 && ups >= names
 }
 
 fn realize_stored_link(dest: &Path, target: &[u8]) -> std::io::Result<()> {
@@ -2218,11 +2248,32 @@ fn apply_stored_link_landing(
             if abs_form && !target.starts_with(b"/") {
                 dangerous_target = target.clone();
                 let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
-                target = base
-                    .join(std::ffi::OsStr::from_bytes(&target))
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .to_vec();
+                // (R58-B2) the junction/flags0-ABS join NORMALIZES the dot
+                // components lexically — their `x/../tgt` face lands the
+                // arrow `<OUT>/tgt` (folded), not the raw joined text
+                // (the r58_b2_top_jn_inup face). The base = the resolved
+                // OUT (absolute); '..' pops lexically (the gate above
+                // already refused the true escapes).
+                let mut stack: Vec<Vec<u8>> = base
+                    .components()
+                    .map(|c| c.as_os_str().as_encoded_bytes().to_vec())
+                    .collect();
+                for c in std::path::Path::new(std::ffi::OsStr::from_bytes(&target)).components() {
+                    use std::path::Component::*;
+                    match c {
+                        CurDir => {}
+                        ParentDir => {
+                            stack.pop();
+                        }
+                        RootDir | Prefix(_) => {} // the base carries the root
+                        Normal(n) => stack.push(n.as_encoded_bytes().to_vec()),
+                    }
+                }
+                let mut joined = std::path::PathBuf::new();
+                for seg in &stack {
+                    joined.push(std::ffi::OsStr::from_bytes(seg));
+                }
+                target = joined.as_os_str().as_encoded_bytes().to_vec();
             }
             // (R56-B6) the REPLACE face comes FIRST — their u3 face: the
             // run's own dir entry lands at `a`, then the link member `a ->
@@ -2236,8 +2287,20 @@ fn apply_stored_link_landing(
                     dest.display()
                 ))));
             }
-            if dangerous_stored_link(&target)
-                && (!abs_form || dangerous_stored_link(&dangerous_target))
+            // (R58-B2) the ABS-form (junction/flags0) member whose text
+            // LEADS with '..' refuses the dangerous face like theirs (z23
+            // refuses the nested `..\sub\tgt` junction — the pop would
+            // leave the member's own dir, their d_nest_jn_upsub face)
+            // while the joined lexical resolution of a name-first target
+            // (top_jn_inup) lands `<OUT>/tgt` row-for-row.
+            if abs_form && dangerous_target.starts_with(b"..") {
+                return Err(StoredLandingErr::Keep(format!(
+                    "Dangerous link path was ignored : {name} : {}",
+                    String::from_utf8_lossy(&target)
+                )));
+            }
+            if stored_link_dangerous(&target)
+                && (!abs_form || stored_link_dangerous(&dangerous_target))
             {
                 // the refusal: no landing, the member is skipped, the run
                 // continues (their keep-going law face: even when ALL other
@@ -9725,6 +9788,295 @@ mod tests {
     // word (3/5/7/0x11/0x101/0x10001/0x80000001) makes the ABSOLUTE
     // `<OUT>/<text>` face on both builds (ours pre-57 tested bit 0 and
     // made those relative, with the nested face resolving sub/tgt).
+    // ── Round-58 item 1 (M1-P-33 = R58-B1+B2, from the banked round-57
+    // sonnet re-break, study/claude-disproof/round57-rebreak.md):
+    // (B1) a link TARGET that carries band characters lands the STORED
+    // bytes AS-IS on both builds — the R54-B3 band un-escape applies to
+    // MEMBER NAMES only; the unix-typed and the WSL target bytes land
+    // raw on ours' faces (the pre-fix law folded `\uef80` to the raw
+    // byte 0x80 and landed `c3 a9` over the stored
+    // `ee bf 83 ee be a9`).
+    // (B2) the '..' target law is TARGET-LOCAL: the count of '..'
+    // components must be strictly less than the count of real-name
+    // components — `../sub/tgt` (1<2) and `x/../tgt` (1<2) land with the
+    // stored text verbatim (their r58_b2 fixtures row-for-row), while
+    // `../tgt` (1>=1) refuses as the standing escape; the junction/flags0
+    // ABS-form refuses the '..'-LEADING text and its landing NORMALIZES
+    // lexically (`x/../tgt` folds to `<OUT>/tgt`, their top face).
+    #[test]
+    fn r58_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the unix band face: the stored bytes ride verbatim.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b1_unix_band1.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                [0xeeu8, 0xbe, 0x80],
+                "r58-B1: the unix band target lands the STORED 3-byte UTF-8"
+            );
+        }
+        // (B1) the WSL band face.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b1_wsl_band1.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                [0xeeu8, 0xbe, 0x80],
+                "r58-B1: the WSL band target lands the STORED bytes"
+            );
+        }
+        // (B1) the c3a9 face: theirs = `ee bf 83 ee be a9`.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b1_unix_band_c3a9.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                [0xeeu8, 0xbf, 0x83, 0xee, 0xbe, 0xa9],
+                "r58-B1: the c3a9 face lands THEIR stored bytes"
+            );
+        }
+        // (B1) the cap face: 1361 band chars (4083 stored bytes, under the
+        // 4096-cutoff), every one stored.
+        // The cap face lands a 4083-byte TARGET link: a filesystem whose
+        // symlink-target cap sits below that (macos APFS, ENAMETOOLONG 63)
+        // cannot create it — the capability probe gates the cap face (the
+        // small-band faces above run everywhere).
+        let cap_ok = {
+            let d = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(
+                std::path::Path::new(&"t".repeat(1400)),
+                d.path().join("probe"),
+            )
+            .is_ok()
+        };
+        if cap_ok {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b1_wsl_band_cap.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let got = std::fs::read_link(out.join(nb(b"s"))).unwrap();
+            let want = vec![[0xeeu8, 0xbe, 0x80u8]; 1361].concat();
+            assert_eq!(
+                got.as_os_str().as_encoded_bytes(),
+                &want[..],
+                "r58-B1: the cap face lands the stored bytes for every char"
+            );
+        }
+        // (B1 real) the real `7zz a -snl` band-target archive: SOME link
+        // lands with the band bytes intact.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b1_real_band_link.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let _outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            let mut saw_band = false;
+            let mut todo = vec![out.clone()];
+            while let Some(d) = todo.pop() {
+                let Ok(read) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in read.flatten() {
+                    let p = e.path();
+                    if !p
+                        .symlink_metadata()
+                        .map(|md| md.is_symlink())
+                        .unwrap_or(false)
+                    {
+                        if p.is_dir() {
+                            todo.push(p);
+                        }
+                        continue;
+                    }
+                    let t = std::fs::read_link(&p).unwrap();
+                    let b = t.as_os_str().as_encoded_bytes();
+                    if b.windows(3).any(|w| w == [0xeeu8, 0xbe, 0x80u8]) {
+                        saw_band = true;
+                    }
+                }
+            }
+            assert!(
+                saw_band,
+                "r58-B1: the real -snl band-target link lands the stored bytes"
+            );
+        }
+        // (B2) the inside-resolving faces land like z23 row-for-row.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b2_nest_unix_upsub.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"sub")).join(nb(b"s"))).unwrap(),
+                std::ffi::OsString::from("../sub/tgt"),
+                "r58-B2: the unix upsub face lands with the stored text verbatim"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b2_nest_sym1_inup.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"sub")).join(nb(b"s"))).unwrap(),
+                std::ffi::OsString::from("x/../tgt"),
+                "r58-B2: the x/../tgt face lands verbatim (both builds)"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b2_nest_wsl_upsub.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"sub")).join(nb(b"s"))).unwrap(),
+                std::ffi::OsString::from("../sub/tgt"),
+                "r58-B2: the WSL upsub face lands like z23"
+            );
+        }
+        // (B2) the top junction face: the ABS arrow = the normalized
+        // `<OUT>/tgt` (the 'x/..' folds), not the raw joined text.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b2_top_jn_inup.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out).unwrap().join("tgt");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                want,
+                "r58-B2: the junction ABS arrow folds to <OUT>/tgt (z23's normalized row)"
+            );
+        }
+        // (B2) the escape faces stay refused: `../tgt` (1>=1) keeps the
+        // dangerous wording + the inclined rc law.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r58_b2_nest_unix_uptgt.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink() || md.is_file())
+                    .unwrap_or(false),
+                "r58-B2: nothing lands at the member path on the refused face"
+            );
+            match outcome {
+                Ok(c) => panic!("r58-B2: the escape face records: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : ../tgt"),
+                    "r58-B2: the escape wording rides: {text}"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn r57_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
