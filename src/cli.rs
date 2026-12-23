@@ -2126,12 +2126,12 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
     StoredLinkFace::NotLink
 }
 
-/// The DANGEROUS-target gate (7zz's refusal, the r53/r54/r58 receipts):
-/// bare dot targets (`.`, `./` — R54-B2, both builds refuse), absolute
-/// targets and the '..'-count law (R58-B2: ups >= real names) are
+/// The DANGEROUS-target gate (7zz's refusal, the r53-r59 receipts): bare
+/// dot targets (`.`, `./` — R54-B2, both builds refuse), absolute targets
+/// and the '..'-ESCAPE walk (R59-B1/B2: 23.01's fitted low-water law) are
 /// refused; safe relative links land. The target rides as RAW OS bytes
 /// (R54-B3).
-fn stored_link_dangerous(target: &[u8]) -> bool {
+fn stored_link_dangerous(target: &[u8], prefix_depth: usize, abs_form: bool) -> bool {
     // (R55-B1) their rule: a target with NO REAL NAME in it is dangerous
     // — '.'/'./' are only the exact spellings; `./.`, `././`, `.//`,
     // `.//.`, `./././`, `.///` and the real-snl `. /.`-family all refuse
@@ -2147,30 +2147,41 @@ fn stored_link_dangerous(target: &[u8]) -> bool {
     if target.starts_with(b"/") || target.starts_with(b"\\") {
         return true;
     }
-    // (R58-B2) the '..' gate = 23.01's measured law, TARGET-LOCAL: the
-    // count of '..' components must be strictly less than the count of
-    // REAL-NAME components — `../sub/tgt` (1<2) and `x/../tgt` (1<2)
-    // land (their r58_b2 faces row-for-row); `../tgt` (1>=1), `../esc`
-    // (1>=1) and `sub/../../esc` (2>=1) refuse as the standing escapes
-    // (the member's dir prefix plays no part — their nested face
-    // refuses `../tgt` like their top face does).
-    link_target_escapes_out(target)
+    // (R59-B1/B2) the '..' gate = 23.01's measured WALK (the sonnet's
+    // 510/510 low-water fit, replacing the r58 order-blind count): empty
+    // and '.' components walk as 0, '..' -1, any real name +1; the link
+    // LANDS only when the walk never floors below 0 — the RELATIVE faces
+    // (unix, sym1, WSL) walk from the member's own folder depth, the ABS
+    // forms (sym0/junction) are joined to OUT and walk from 0 — AND the
+    // target's own final level stays above 0. `../sub/tgt` on `sub/s`
+    // (1-1 = 0 at the low, final +1) lands; the same text on a top member
+    // (0-1 = -1) refuses; a target ending at 0 (e.g. `../tgt` from any
+    // depth) refuses with the dangerous face.
+    let (low, final_level) = link_walk_lowwater_final(target);
+    if (abs_form && low < 0) || (!abs_form && prefix_depth as i64 + low < 0) {
+        return true;
+    }
+    final_level <= 0
 }
 
-/// (R58-B2) the 23.01 measured count law: a `..` target lands only when
-/// the number of '..' components is strictly less than the number of
-/// real-name components in the target text itself.
-fn link_target_escapes_out(target: &[u8]) -> bool {
-    let mut ups = 0usize;
-    let mut names = 0usize;
+/// (R59) the walk: the low water of the LEVEL over the target's
+/// components (the start level 0 participates; empty and '.' walk as 0,
+/// `..` -1, any real name +1) plus the target's own final level.
+fn link_walk_lowwater_final(target: &[u8]) -> (i64, i64) {
+    let mut level = 0i64;
+    let mut low = 0i64;
     for c in target.split(|&b| b == b'/') {
-        if c == b".." {
-            ups += 1;
-        } else if !c.is_empty() && c != b"." {
-            names += 1;
+        if c.is_empty() || c == b"." {
+            continue;
         }
+        if c == b".." {
+            level -= 1;
+        } else {
+            level += 1;
+        }
+        low = low.min(level);
     }
-    ups > 0 && ups >= names
+    (low, level)
 }
 
 fn realize_stored_link(dest: &Path, target: &[u8]) -> std::io::Result<()> {
@@ -2198,6 +2209,7 @@ fn apply_stored_link_landing(
     out_dir: &Path,
     dest: &Path,
     name: &str,
+    member_dir_depth: usize,
     attrs: Option<u32>,
     stored_data: &[u8],
 ) -> Result<Option<&'static str>, StoredLandingErr> {
@@ -2236,24 +2248,61 @@ fn apply_stored_link_landing(
             // `<OUT>/<text>` link (r5/r5n/r8 measured row-for-row; the
             // arrow text = the RESOLVED absolute out_dir path, theirs
             // prints the canonical form even when -o is relative). The
-            // DANGEROUS gate rides the ORIGINAL rootless text (their
-            // absolute resolution is inside OUT by construction; a
-            // `..`-storeform target still refuses as dangerous, the
-            // unmeasured-but-lawful face).
-            let mut dangerous_target = target.clone();
+            // DANGEROUS gate rides the ORIGINAL rootless text (R59: the
+            // fitted low-water walk runs from 0 — a `..`-storeform target
+            // that floors below OUT refuses the dangerous face).
+            let dangerous_target = target.clone();
             let abs_form = matches!(
                 stored_link_face(attrs, stored_data),
                 StoredLinkFace::LinkAbs(_)
             );
+            // (R59) the member's own folder depth = the stored member
+            // path's dir components below the archive root (`sub/s` walks
+            // from 1) — NOT the on-disk dest depth: the e route flattens
+            // the landing to OUT (depth 0) while 23's law reads the
+            // member's dir prefix (their e faces land on the stored-path
+            // depth), so the depth rides the member name the callers pass.
+            // The ABS forms (sym0/junction) are joined to OUT and walk
+            // from 0.
+            let prefix_depth = member_dir_depth;
+            // (R56-B6) the REPLACE face comes FIRST — their u3 face: the
+            // run's own dir entry lands at `a`, then the link member `a ->
+            // ..` (a DANGEROUS target) still prompts at the replace face:
+            // "the replace prompt comes before the dangerous refusal".
+            // Ours pre-56 checked the dangerous gate first and kept going
+            // (losing the prompt's stop semantics, with a/x landing).
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(StoredLandingErr::Law(LawRefusal::Link(format!(
+                    "Cannot replace {} : the destination already exists : 7zz prompts for the replace; ours refuses non-interactively",
+                    dest.display()
+                ))));
+            }
+            // (R59-B1/B2) the '..' gate = 23.01's fitted WALK on the RAW
+            // rootless text: the RELATIVE faces run the prefix depth, the
+            // ABS forms walk from 0 — the r58 ABS lead-'..' special case
+            // is a sub-case of the low-water rule now (their d_nest_jn_upsub
+            // face refuses, the top_jn_inup arrow lands).
+            if stored_link_dangerous(&dangerous_target, prefix_depth, abs_form) {
+                // the refusal: no landing, the member is skipped, the run
+                // continues (their keep-going law face: even when ALL other
+                // members landed the run exits with the error set). The
+                // EMPTY windows face rides here too (R57-B1: the no-real
+                // -name gate fires with the EMPTY target, the wording '
+                // ... ignored : s : ' = theirs' exact line).
+                return Err(StoredLandingErr::Keep(format!(
+                    "Dangerous link path was ignored : {name} : {}",
+                    String::from_utf8_lossy(&dangerous_target)
+                )));
+            }
             if abs_form && !target.starts_with(b"/") {
-                dangerous_target = target.clone();
-                let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
-                // (R58-B2) the junction/flags0-ABS join NORMALIZES the dot
-                // components lexically — their `x/../tgt` face lands the
-                // arrow `<OUT>/tgt` (folded), not the raw joined text
+                // (R58-B2/R59) the junction/flags0-ABS join NORMALIZES the
+                // dot components lexically — their `x/../tgt` face lands
+                // the arrow `<OUT>/tgt` (folded), not the raw joined text
                 // (the r58_b2_top_jn_inup face). The base = the resolved
-                // OUT (absolute); '..' pops lexically (the gate above
-                // already refused the true escapes).
+                // OUT (absolute); '..' pops lexically — the gate above
+                // already refused every walk that would floor below OUT,
+                // so the pop cannot underflow the base.
+                let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
                 let mut stack: Vec<Vec<u8>> = base
                     .components()
                     .map(|c| c.as_os_str().as_encoded_bytes().to_vec())
@@ -2274,44 +2323,6 @@ fn apply_stored_link_landing(
                     joined.push(std::ffi::OsStr::from_bytes(seg));
                 }
                 target = joined.as_os_str().as_encoded_bytes().to_vec();
-            }
-            // (R56-B6) the REPLACE face comes FIRST — their u3 face: the
-            // run's own dir entry lands at `a`, then the link member `a ->
-            // ..` (a DANGEROUS target) still prompts at the replace face:
-            // "the replace prompt comes before the dangerous refusal".
-            // Ours pre-56 checked the dangerous gate first and kept going
-            // (losing the prompt's stop semantics, with a/x landing).
-            if std::fs::symlink_metadata(dest).is_ok() {
-                return Err(StoredLandingErr::Law(LawRefusal::Link(format!(
-                    "Cannot replace {} : the destination already exists : 7zz prompts for the replace; ours refuses non-interactively",
-                    dest.display()
-                ))));
-            }
-            // (R58-B2) the ABS-form (junction/flags0) member whose text
-            // LEADS with '..' refuses the dangerous face like theirs (z23
-            // refuses the nested `..\sub\tgt` junction — the pop would
-            // leave the member's own dir, their d_nest_jn_upsub face)
-            // while the joined lexical resolution of a name-first target
-            // (top_jn_inup) lands `<OUT>/tgt` row-for-row.
-            if abs_form && dangerous_target.starts_with(b"..") {
-                return Err(StoredLandingErr::Keep(format!(
-                    "Dangerous link path was ignored : {name} : {}",
-                    String::from_utf8_lossy(&target)
-                )));
-            }
-            if stored_link_dangerous(&target)
-                && (!abs_form || stored_link_dangerous(&dangerous_target))
-            {
-                // the refusal: no landing, the member is skipped, the run
-                // continues (their keep-going law face: even when ALL other
-                // members landed the run exits with the error set). The
-                // EMPTY windows face rides here too (R57-B1: the no-real
-                // -name gate fires with the EMPTY target, the wording '
-                // ... ignored : s : ' = theirs' exact line).
-                return Err(StoredLandingErr::Keep(format!(
-                    "Dangerous link path was ignored : {name} : {}",
-                    String::from_utf8_lossy(&target)
-                )));
             }
             std::path::Path::new(dest)
                 .parent()
@@ -2551,6 +2562,7 @@ fn cmd_extract(
                     out_dir,
                     &dest,
                     &String::from_utf8_lossy(&name),
+                    name.iter().filter(|&&b| b == b'/').count(),
                     a.header().files[idx].attributes,
                     &bytes,
                 ) {
@@ -3311,6 +3323,7 @@ fn cmd_extract(
                 out_dir,
                 &dest,
                 &String::from_utf8_lossy(stored),
+                stored.iter().filter(|&&b| b == b'/').count(),
                 files[i].attributes,
                 &pairs[i].1,
             ) {
@@ -9803,6 +9816,240 @@ mod tests {
     // `../tgt` (1>=1) refuses as the standing escape; the junction/flags0
     // ABS-form refuses the '..'-LEADING text and its landing NORMALIZES
     // lexically (`x/../tgt` folds to `<OUT>/tgt`, their top face).
+    // Round-59: the fitted low-water WALK replaces the r58 count law.
+    // The link target walks one component at a time (empty and '.' as 0,
+    // `..` as -1, any real name as +1): the link LANDS only when the walk
+    // never floors below 0 AND the target's own final level is above 0 —
+    // relative faces (unix/sym1/WSL) walk from the MEMBER'S ARCHIVE dir
+    // depth (sub/s starts at 1 — the e route's flat dest must not read 0),
+    // ABS faces (sym0/junction) walk from 0 (joined to OUT). Every face
+    // measured on 7zz 23 (+ 25 for the split rc note); ours = z23
+    // row-for-row. The ERR faces print the dangerous wording for the raw
+    // target and land NOTHING; the through face lands the pwn sibling.
+    #[test]
+    fn r59_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) top unix upsub: `s -> ../sub/tgt` at depth 0 (0-1 = -1)
+        // refuses; the sibling tgt still lands. 23: refuse rc 2; 25:
+        // 0-byte rc 2; the r58 law landed it (the regression).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_top_unix_upsub.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s")).symlink_metadata().is_ok(),
+                "r59-B1: the top upsub face leaves NOTHING at the member path"
+            );
+            assert!(out.join(nb(b"tgt")).is_file(), "r59-B1: the sibling lands");
+            match outcome {
+                Ok(c) => panic!("r59-B1: the top escape face lands: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : ../sub/tgt"),
+                    "r59-B1: the escape wording rides: {text}"
+                ),
+            }
+        }
+        // (B1) nested upupab: `sub/s -> ../../a/b/c` (1-2 = -1) refuses.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_n1_sym1_upupab.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(!out
+                .join(nb(b"sub"))
+                .join(nb(b"s"))
+                .symlink_metadata()
+                .is_ok());
+            match outcome {
+                Ok(c) => panic!("r59-B1: the nested double-up face lands: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : sub/s : ../../a/b/c"),
+                    "r59-B1: the nested escape wording rides: {text}"
+                ),
+            }
+        }
+        // (B1) top dipback: `s -> a/../../b/c` (1-2 = -1) refuses; the E
+        // route same law.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_top_unix_dipback.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(!out.join(nb(b"s")).symlink_metadata().is_ok());
+            match outcome {
+                Ok(c) => panic!("r59-B1: the top dipback face lands: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : "),
+                    "r59-B1: the top dipback wording rides: {text}"
+                ),
+            }
+        }
+        // (B1) the sym1 relative face and the WSL up face run the SAME
+        // walk (their flags==1 law = relative; `../sub/tgt` and `../x/y/z`
+        // at top refuse).
+        for fixture in ["r59_top_sym1_upsub.7z", "r59_top_wsl_updown3.7z"] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s")).symlink_metadata().is_ok(),
+                "r59-B1: {fixture} leaves nothing at the member path"
+            );
+            assert!(
+                matches!(outcome, Err(ref t) if t.contains("Dangerous link path was ignored : s : ")),
+                "r59-B1: {fixture} refuses with the dangerous wording"
+            );
+        }
+        // (B1) the deep /tmp escape: refused with its raw target in the
+        // wording; nothing materializes.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_escape_deep_tmp.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(!out.join(nb(b"s")).symlink_metadata().is_ok());
+            match outcome {
+                Ok(c) => panic!("r59-B1: the deep escape face lands: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : "),
+                    "r59-B1: the deep escape wording rides: {text}"
+                ),
+            }
+        }
+        // (B1) the THROUGH face: the link `s -> ../VIC/a/b` refuses and
+        // the pwn member still LANDS as a file at OUT/s/pwn (z23's tree:
+        // no link, the pwn bytes landed under the fresh dir).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_neighbor_through.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s"))
+                    .symlink_metadata()
+                    .map(|md| md.is_symlink())
+                    .unwrap_or(false),
+                "r59-B1: the through face leaves NO link at the path"
+            );
+            assert!(
+                outcome.is_err(),
+                "r59-B1: the through face records the dangerous refusal"
+            );
+            assert!(
+                out.join(nb(b"s")).join(nb(b"pwn")).is_file(),
+                "r59-B1: the pwn member lands at its own path (z23's tree)"
+            );
+        }
+        // (B2) the ABS faces (junction + sym0 + the dotsl-mid nested
+        // form): the walk from 0 refuses every dip below OUT — the r58
+        // lead-'..' special case rides as a sub-case (their z23 faces).
+        for fixture in [
+            "r59_top_jn_dipback.7z",
+            "r59_n1_jn_dipback.7z",
+            "r59_top_sym0_slup.7z",
+            "r59_n3_sym0_dotsl_mid.7z",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fixture)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            let res = match outcome {
+                Ok(c) => panic!("r59-B2: {fixture} lands: {c:?}"),
+                Err(text) => text,
+            };
+            assert!(
+                res.contains("Dangerous link path was ignored"),
+                "r59-B2: {fixture} refuses the dangerous face: {res}"
+            );
+        }
+        // (B2 route) the -f probe face on the dipback member (s = index 1)
+        // refuses with the dangerous wording — the ABS walk rides the
+        // probe route too.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r59_top_unix_dipback.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: Some(1),
+            });
+            assert!(
+                !out.join(nb(b"s")).symlink_metadata().is_ok(),
+                "r59-B2: the -f dipback face lands NOTHING"
+            );
+            match outcome {
+                Ok(c) => panic!("r59-B2: the -f escape face succeeds: {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored"),
+                    "r59-B2: the -f escape wording rides: {text}"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn r58_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
