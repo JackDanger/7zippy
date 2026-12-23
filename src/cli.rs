@@ -1928,6 +1928,11 @@ fn stored_attr_mode(attrs: Option<u32>, umask: u32) -> Option<u32> {
 enum StoredLinkFace {
     /// a real link: the target OS bytes (raw; the band unescapes applied)
     Link(Vec<u8>),
+    /// a UNIX-typed link (the 0x8000/ty face) — the R55-B2 empty-target
+    /// law (the invalid face + the raw bytes landing) is unix-typed ONLY
+    /// (R57-B1: the windows/junction/WSL empty faces take the dangerous
+    /// law like the builds' split, theirs = 23.01's face)
+    LinkUnix(Vec<u8>),
     /// a real link whose ROOTLESS stored text resolves against OUT
     /// (the R56-B2 flags=0 / junction law): the landing joins out_dir
     LinkAbs(Vec<u8>),
@@ -1990,7 +1995,7 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
             // the unix symlink: the stored bytes ARE the target text; they
             // ride RAW (R54-B3 — no lossy U+FFFD; the band discipline
             // un-escapes a 7zz-a-crafted target back to its raw bytes).
-            return StoredLinkFace::Link(crate::container::header::unescape_ef_band(data));
+            return StoredLinkFace::LinkUnix(crate::container::header::unescape_ef_band(data));
         }
         if raw & REPARSE_FLAG != 0 && !data.is_empty() {
             // the Windows reparse buffer: Tag u32, len u16, reserve u16,
@@ -2020,12 +2025,15 @@ fn stored_link_face(attrs: Option<u32>, data: &[u8]) -> StoredLinkFace {
                     // the ROOTLESS target at <OUT>/..., like the
                     // flags=0 symlink face (r8/r6b measured).
                     let body_prefix: usize = if raw_tag == 0xA000000C { 12 } else { 8 };
+                    // (R57-B2) the RELATIVE flag = the flags word EXACTLY
+                    // 1 — theirs lands <OUT>/<text> for every other word
+                    // (the 3/5/7/0x11/0x101/0x10001/0x80000001 faces: both
+                    // builds land the absolute `<OUT>/tgt`); ours pre-57
+                    // tested bit 0 and made 3/5/7/... relative.
                     let abs_form = raw_tag == 0xA0000003
-                        || (raw_tag == 0xA000000C && {
-                            data.len() >= 20
-                                && u32::from_le_bytes([data[16], data[17], data[18], data[19]]) & 1
-                                    == 0
-                        });
+                        || (raw_tag == 0xA000000C
+                            && data.len() >= 20
+                            && u32::from_le_bytes([data[16], data[17], data[18], data[19]]) != 1);
                     if len_field_ok && data.len() >= 8 + body_prefix {
                         if let (Some(so), Some(sl), Some(po), Some(pl)) = (
                             data.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]])),
@@ -2166,10 +2174,12 @@ fn apply_stored_link_landing(
     match stored_link_face(attrs, stored_data) {
         StoredLinkFace::NotLink => Ok(None),
         StoredLinkFace::ReparseErr => Ok(Some("Incorrect reparse stream")),
-        StoredLinkFace::Link(mut target) | StoredLinkFace::LinkAbs(mut target) => {
-            let abs_form = matches!(
+        StoredLinkFace::LinkUnix(mut target)
+        | StoredLinkFace::Link(mut target)
+        | StoredLinkFace::LinkAbs(mut target) => {
+            let unix = matches!(
                 stored_link_face(attrs, stored_data),
-                StoredLinkFace::LinkAbs(_)
+                StoredLinkFace::LinkUnix(_)
             );
             // (R54-B7) the target cuts at the first NUL — their law
             // ('tg\x00t' lands the link 'tg' at rc 0; symlink() itself
@@ -2178,13 +2188,17 @@ fn apply_stored_link_landing(
             if let Some(nul) = target.iter().position(|&b| b == 0) {
                 target.truncate(nul);
             }
-            // (R55-B2/B3) the EMPTY-target face (a NUL-LEADED target cut
-            // to nothing, an all-dot-empty decode, a zero-length
-            // substitute name): their measured law = "Incorrect reparse
-            // stream" + the member's RAW bytes land as a regular file —
-            // the same Ok(Some(msg)) route the bad-reparse face rides, so
-            // the wiring lands the bytes + records the line.
-            if target.is_empty() {
+            // (R57-B1) the EMPTY-target face is unix-TYPED ONLY: the unix
+            // member takes the r55-B2 law (the "Incorrect reparse stream"
+            // face + the member's RAW bytes landing — the r55 fixtures
+            // are all unix-typed); a WINDOWS reparse face (0xC/0x3/0x1D)
+            // whose decoded target is EMPTY takes the dangerous law like
+            // both builds' split (ours = 23.01's face: 'Dangerous link
+            // path was ignored : s : ' with the empty tail — the
+            // no-real-name gate below fires; z25 skips silently — the
+            // standing one-build law banks ours = 23.01, the split noted).
+            // The reparse-error route recedes for the windows faces.
+            if target.is_empty() && unix {
                 return Ok(Some("Incorrect reparse stream"));
             }
             // (R56-B2) the flags=0 / junction ROOTLESS face resolves the
@@ -2197,6 +2211,10 @@ fn apply_stored_link_landing(
             // `..`-storeform target still refuses as dangerous, the
             // unmeasured-but-lawful face).
             let mut dangerous_target = target.clone();
+            let abs_form = matches!(
+                stored_link_face(attrs, stored_data),
+                StoredLinkFace::LinkAbs(_)
+            );
             if abs_form && !target.starts_with(b"/") {
                 dangerous_target = target.clone();
                 let base = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
@@ -2223,7 +2241,10 @@ fn apply_stored_link_landing(
             {
                 // the refusal: no landing, the member is skipped, the run
                 // continues (their keep-going law face: even when ALL other
-                // members landed the run exits with the error set)
+                // members landed the run exits with the error set). The
+                // EMPTY windows face rides here too (R57-B1: the no-real
+                // -name gate fires with the EMPTY target, the wording '
+                // ... ignored : s : ' = theirs' exact line).
                 return Err(StoredLandingErr::Keep(format!(
                     "Dangerous link path was ignored : {name} : {}",
                     String::from_utf8_lossy(&target)
@@ -9688,6 +9709,188 @@ mod tests {
     // the link member prompts on its replace, the dangerous gate rides
     // after). The real-order controls (t4_real/u3_real) put the folders
     // first and match both builds row-for-row.
+    // ── Round-57 item 1 (M1-P-32 = R57-B1+B2, from the banked round-56
+    // sonnet re-break, study/claude-disproof/round56-rebreak.md): all
+    // faces measured row-for-row on 7zz 23 AND 25 first.
+    // (B1) the EMPTY-target face is unix-TYPED ONLY — the windows,
+    // junction and WSL members whose decoded target comes out EMPTY
+    // (the NUL-leading target, a name-at-buffer-end, an empty body,
+    // an empty WSL name) take the dangerous law like the builds' split
+    // (z23 prints 'Dangerous link path was ignored : s : ' with the
+    // EMPTY tail, rc 2, nothing at the path; z25 skips silently rc 0 —
+    // the standing one-build law banks ours = 23.01's face, the split
+    // noted); ours pre-57 rode the r55 unix law and answered 'Incorrect
+    // reparse stream' with the raw buffer landing.
+    // (B2) the RELATIVE flag = the flags word EXACTLY 1 — every other
+    // word (3/5/7/0x11/0x101/0x10001/0x80000001) makes the ABSOLUTE
+    // `<OUT>/<text>` face on both builds (ours pre-57 tested bit 0 and
+    // made those relative, with the nested face resolving sub/tgt).
+    #[test]
+    fn r57_faces() {
+        let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
+        // (B1) the windows empty faces (the symlink/junction/WSL types):
+        // the dangerous refusal with the empty tail, the member skipped,
+        // nothing landed, rc = the standing ours-on-their-2.
+        for fx in [
+            "r57_b1_sym_nullead.7z",
+            "r57_b1_wsl_empty.7z",
+            "r57_b1_jn_nullead.7z",
+            "r57_b1_sym_sl0.7z",
+            "r57_b1_sym_body_empty.7z",
+            "r57_b1_sym_flags0_empty.7z",
+            "r57_b1_wsl_nullead.7z",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture(fx)).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive: archive.clone(),
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert!(
+                !out.join(nb(b"s")).exists(),
+                "r57-B1: {fx} nothing lands at the member path (the dangerous face)"
+            );
+            assert!(
+                !out.join(nb(b"s"))
+                    .symlink_metadata()
+                    .map(|md| md.is_file() || md.is_symlink())
+                    .unwrap_or(false),
+                "r57-B1: {fx} the raw buffer does NOT land (the pre-57 face recedes)"
+            );
+            match outcome {
+                Ok(c) => panic!("r57-B1: {fx} the dangerous face records (theirs rc 2): {c:?}"),
+                Err(text) => assert!(
+                    text.contains("Dangerous link path was ignored : s : "),
+                    "r57-B1: {fx} the empty-tail wording rides: {text}"
+                ),
+            }
+        }
+        // (B1) the empty_+_after face: the later member still lands
+        // through the member-skip keep-going law.
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r57_b1_empty_plus_after.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let outcome = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            });
+            assert_eq!(
+                std::fs::read(out.join(nb(b"z"))).unwrap_or_default(),
+                b"T",
+                "r57-B1: the later member lands through the skip"
+            );
+            assert!(outcome.is_err(), "r57-B1: the skip records the run rc");
+        }
+        // (B2) the flags word EXACTLY 1 = relative; the other words = the
+        // ABSOLUTE `<OUT>/<text>` faces (both builds).
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r57_b2_flags7.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out).unwrap().join("tgt");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                want,
+                "r57-B2: the flags=7 face lands the ABSOLUTE <OUT>/tgt"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r57_b2_flags80000001.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out).unwrap().join("tgt");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                want,
+                "r57-B2: the flags=0x80000001 face lands the ABSOLUTE <OUT>/tgt"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r57_b2_flags101.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let want = std::fs::canonicalize(&out).unwrap().join("tgt");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"s"))).unwrap(),
+                want,
+                "r57-B2: the flags=0x101 face lands the ABSOLUTE <OUT>/tgt"
+            );
+        }
+        {
+            let dir = TempDir::new().unwrap();
+            let archive = dir.path().join("t.7z");
+            std::fs::write(&archive, load_r37_fixture("r57_b2_flags3_nested.7z")).unwrap();
+            let out = dir.path().join("OUT");
+            std::fs::create_dir_all(&out).unwrap();
+            let code = exec_cmd(Command::Extract {
+                archive,
+                out_dir: out.clone(),
+                flat: false,
+                password: None,
+                member: None,
+            })
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            // the nested face: theirs resolves to <OUT>/tgt (the ABS), not
+            // sub-relative.
+            let want = std::fs::canonicalize(&out).unwrap().join("tgt");
+            assert_eq!(
+                std::fs::read_link(out.join(nb(b"sub")).join(nb(b"s"))).unwrap(),
+                want,
+                "r57-B2: the nested flags=3 face resolves <OUT>/tgt (z23/z25's arrow)"
+            );
+            assert!(
+                out.join(nb(b"sub")).join(nb(b"tgt")).is_file(),
+                "r57-B2: the sibling member lands"
+            );
+        }
+    }
+
     #[test]
     fn r56_faces() {
         let nb = |v: &[u8]| std::ffi::OsStr::from_bytes(v).to_owned();
